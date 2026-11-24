@@ -6,7 +6,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import type { RuntimeConfig } from './src/shared/types.ts';
 import { clampRiskPct, loadRuntimeConfigFromEnv } from './src/server/config/runtimeConfig.ts';
 import { SqliteStoreV7 } from './src/server/db/sqliteStoreV7.ts';
-import { BybitV5Client } from './src/server/execution/bybitV5Client.ts';
+import { BybitV5Client, type BybitEnvironment } from './src/server/execution/bybitV5Client.ts';
 import { ExecutionEngineV7 } from './src/server/execution/executionEngineV7.ts';
 import { hasPathTraversal } from './src/server/execution/ownerPinAuth.ts';
 import { ReconcilerWatchdog } from './src/server/execution/reconcilerWatchdog.ts';
@@ -54,11 +54,18 @@ export async function createApexV7Server(
     runtimeConfig = next;
   };
 
+  const rawBybitEnv = process.env.BYBIT_ENV?.trim().toUpperCase();
+  const bybitEnvironment: BybitEnvironment | undefined =
+    rawBybitEnv === 'DEMO' || rawBybitEnv === 'TESTNET' || rawBybitEnv === 'MAINNET'
+      ? rawBybitEnv
+      : undefined;
+
   const client =
     options.client ??
     new BybitV5Client({
       apiKey: process.env.BYBIT_API_KEY,
       apiSecret: process.env.BYBIT_API_SECRET,
+      environment: bybitEnvironment,
       testnet: runtimeConfig.bybitTestnet,
     });
 
