@@ -1,0 +1,231 @@
+import { useEffect, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
+import type {
+  ApiConfigUpdateRequest,
+  ApiStateResponse,
+  BreadthMode,
+  ExecutionMode,
+} from '../shared/types.ts';
+
+interface SafetySettingsTabProps {
+  state: ApiStateResponse | null;
+  authenticated: boolean;
+  authConfigured: boolean;
+  onSaveConfig: (patch: ApiConfigUpdateRequest) => Promise<string | null>;
+  onOpenPinModal: () => void;
+  busyAction: string | null;
+}
+
+export function SafetySettingsTab({
+  state,
+  authenticated,
+  authConfigured,
+  onSaveConfig,
+  onOpenPinModal,
+  busyAction,
+}: SafetySettingsTabProps) {
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('SHADOW');
+  const [breadthMode, setBreadthMode] = useState<BreadthMode>('ALL40_40PCT');
+  const [riskPct, setRiskPct] = useState<string>('1.0');
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (state) {
+      setExecutionMode(state.config.executionMode);
+      setBreadthMode(state.config.breadthMode);
+      setRiskPct(String(state.config.riskPct));
+    }
+  }, [state]);
+
+  if (!state) {
+    return (
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-8 text-center text-sm text-slate-400">
+        Lade Sicherheits-Konfiguration...
+      </div>
+    );
+  }
+
+  const { config, safety } = state;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authenticated) {
+      onOpenPinModal();
+      return;
+    }
+    const parsedRisk = Number(riskPct);
+    const clampedRisk = Number.isFinite(parsedRisk)
+      ? Math.max(0.1, Math.min(config.maxRiskPct, parsedRisk))
+      : config.riskPct;
+
+    const err = await onSaveConfig({
+      executionMode,
+      breadthMode,
+      riskPct: clampedRisk,
+    });
+    if (err) {
+      setFeedback({ type: 'err', text: err });
+    } else {
+      setFeedback({ type: 'ok', text: 'Konfiguration gespeichert & persistiert.' });
+    }
+  };
+
+  const checklist = [
+    {
+      label: 'Owner-PIN & Vault-Secret konfiguriert',
+      ok: authConfigured,
+    },
+    {
+      label: 'Foreign-Bot-Guard (keine fremden apex-* Orders/Positionen)',
+      ok: !safety.foreignBotDetected,
+    },
+    {
+      label: 'Isolated Margin (Zero-Liq 1x..10x) verifiziert',
+      ok: safety.isolatedMarginVerified,
+    },
+    {
+      label: `SAFE-04 aktiv (-4.0R 24h Cap / 25% DD Kill-Switch)`,
+      ok: !safety.safeModeHalted,
+    },
+    {
+      label: 'GATE-01 US-Makro-Stand-Down (-60m/+30m CPI/FOMC/NFP) frei',
+      ok: !state.macroStandDown.active,
+    },
+  ];
+
+  return (
+    <div className="grid gap-5 lg:grid-cols-3">
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-2"
+      >
+        <div className="flex items-center justify-between">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <ShieldCheck className="h-4 w-4 text-emerald-400" />
+            Betriebsmodus & Risiko-Parameter (PIN-geschützt)
+          </h2>
+          {!authenticated && (
+            <button
+              type="button"
+              onClick={onOpenPinModal}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/40"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              PIN entsperren
+            </button>
+          )}
+        </div>
+
+        {safety.foreignBotDetected && (
+          <div className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-950/30 p-3 text-xs text-rose-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <div>
+              <div className="font-semibold">Foreign-Bot-Kollision erkannt — AUTO_LIVE gesperrt</div>
+              <div className="mt-0.5 text-rose-300/90">{safety.foreignBotDetails}</div>
+            </div>
+          </div>
+        )}
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-300">
+              Execution Mode
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {(['SHADOW', 'AUTO_LIVE'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setExecutionMode(mode)}
+                  className={`rounded-lg border px-3 py-2 font-mono text-xs font-semibold transition ${
+                    executionMode === mode
+                      ? mode === 'AUTO_LIVE'
+                        ? 'border-rose-500 bg-rose-500/20 text-rose-200'
+                        : 'border-emerald-500 bg-emerald-500/20 text-emerald-200'
+                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-300">
+              20d Market Breadth Profil
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {(['ALL40_40PCT', 'MAJ10_50PCT'] as const).map((bm) => (
+                <button
+                  key={bm}
+                  type="button"
+                  onClick={() => setBreadthMode(bm)}
+                  className={`rounded-lg border px-2.5 py-2 font-mono text-xs font-semibold transition ${
+                    breadthMode === bm
+                      ? 'border-sky-500 bg-sky-500/20 text-sky-200'
+                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
+                  }`}
+                >
+                  {bm === 'ALL40_40PCT' ? 'ALL40 ≥40%' : 'MAJ10 ≥50%'}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1.5 block text-xs font-medium text-slate-300">
+            Risiko pro Trade (% Equity, hart gedeckelt auf max {config.maxRiskPct.toFixed(1)}%)
+          </label>
+          <input
+            type="number"
+            min="0.1"
+            max={config.maxRiskPct}
+            step="0.1"
+            value={riskPct}
+            onChange={(e) => setRiskPct(e.target.value)}
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none sm:w-48"
+          />
+        </div>
+
+        {feedback && (
+          <div
+            className={`rounded-lg border px-3 py-2 text-xs ${
+              feedback.type === 'ok'
+                ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+                : 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+            }`}
+          >
+            {feedback.text}
+          </div>
+        )}
+
+        <button
+          type="submit"
+          disabled={busyAction === 'config'}
+          className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+        >
+          {busyAction === 'config' ? 'Speichere...' : 'Einstellungen übernehmen'}
+        </button>
+      </form>
+
+      {/* Pre-Flight Checklist */}
+      <aside className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+        <h3 className="mb-3 text-sm font-semibold text-slate-100">Pre-Flight Safety Checklist</h3>
+        <ul className="space-y-2.5 text-xs">
+          {checklist.map((item) => (
+            <li key={item.label} className="flex items-start gap-2">
+              {item.ok ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              )}
+              <span className={item.ok ? 'text-slate-200' : 'text-amber-200'}>{item.label}</span>
+            </li>
+          ))}
+        </ul>
+      </aside>
+    </div>
+  );
+}

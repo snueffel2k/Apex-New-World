@@ -1,0 +1,323 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Lock, LogOut, Radar, Shield, Terminal, Unlock } from 'lucide-react';
+import { LiveCockpitTab } from './components/LiveCockpitTab.tsx';
+import { SafetySettingsTab } from './components/SafetySettingsTab.tsx';
+import { ScannerForensicsTab } from './components/ScannerForensicsTab.tsx';
+import type {
+  ApiConfigResponse,
+  ApiConfigUpdateRequest,
+  ApiPositionsResponse,
+  ApiScanResponse,
+  ApiStateResponse,
+  PureSignalV7,
+} from './shared/types.ts';
+
+type TabId = 'cockpit' | 'forensics' | 'safety';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<TabId>('cockpit');
+  const [state, setState] = useState<ApiStateResponse | null>(null);
+  const [positions, setPositions] = useState<ApiPositionsResponse | null>(null);
+  const [signals, setSignals] = useState<PureSignalV7[]>([]);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [authConfigured, setAuthConfigured] = useState(true);
+  const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [scanMessage, setScanMessage] = useState<string | null>(null);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [stateRes, posRes, sigRes, authRes] = await Promise.all([
+        fetch('/api/state', { credentials: 'include' }),
+        fetch('/api/positions', { credentials: 'include' }),
+        fetch('/api/signals?limit=100', { credentials: 'include' }),
+        fetch('/api/auth/status', { credentials: 'include' }),
+      ]);
+      if (stateRes.ok) setState((await stateRes.json()) as ApiStateResponse);
+      if (posRes.ok) setPositions((await posRes.json()) as ApiPositionsResponse);
+      if (sigRes.ok) {
+        const data = (await sigRes.json()) as { ok: boolean; signals: PureSignalV7[] };
+        setSignals(data.signals ?? []);
+      }
+      if (authRes.ok) {
+        const authData = (await authRes.json()) as {
+          authenticated: boolean;
+          authConfigured: boolean;
+        };
+        setAuthenticated(authData.authenticated);
+        setAuthConfigured(authData.authConfigured);
+      }
+    } catch {
+      // Keep last known UI state on transient poll error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAll();
+    const timer = setInterval(() => void refreshAll(), 15_000);
+    return () => clearInterval(timer);
+  }, [refreshAll]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError(null);
+    setBusyAction('login');
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ pin: pinInput }),
+      });
+      const data = (await res.json()) as { ok: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        setPinError(data.error ?? 'PIN ungültig');
+        return;
+      }
+      setAuthenticated(true);
+      setPinInput('');
+      setPinModalOpen(false);
+    } catch {
+      setPinError('Netzwerkfehler bei PIN-Prüfung');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    setAuthenticated(false);
+  };
+
+  const handleToggleKillSwitch = async () => {
+    setBusyAction('kill');
+    try {
+      await fetch('/api/kill-switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      await refreshAll();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleTriggerScan = async () => {
+    setBusyAction('scan');
+    setScanMessage(null);
+    try {
+      const res = await fetch('/api/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json()) as ApiScanResponse & { error?: string };
+      if (!res.ok || !data.ok) {
+        setScanMessage(`Scan fehlgeschlagen: ${data.error ?? res.statusText}`);
+      } else {
+        setScanMessage(
+          `Scan abgeschlossen: ${data.scannedSymbols} Symbole geprüft · ${data.signalsFound} frische E1_PURE Signale`
+        );
+        await refreshAll();
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveConfig = async (patch: ApiConfigUpdateRequest): Promise<string | null> => {
+    setBusyAction('config');
+    try {
+      const res = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json()) as ApiConfigResponse;
+      if (!res.ok || !data.ok) {
+        return data.error ?? 'Speichern fehlgeschlagen';
+      }
+      await refreshAll();
+      return null;
+    } catch {
+      return 'Netzwerkfehler beim Speichern';
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const mode = state?.config.executionMode ?? 'SHADOW';
+  const tabs: Array<{ id: TabId; label: string; icon: typeof Terminal }> = [
+    { id: 'cockpit', label: 'Live-Cockpit', icon: Terminal },
+    { id: 'forensics', label: 'Signal- & Fill-Forensik', icon: Radar },
+    { id: 'safety', label: 'Sicherheits- & Betriebs-Konsole', icon: Shield },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      <header className="border-b border-slate-800 bg-slate-950/90 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 font-mono text-sm font-bold text-emerald-400 ring-1 ring-emerald-500/30">
+              v7
+            </div>
+            <div>
+              <h1 className="text-sm font-bold tracking-tight text-slate-100">
+                Apex v7.0 <span className="font-normal text-slate-400">Pure Quant</span>
+              </h1>
+              <p className="font-mono text-[11px] text-slate-500">
+                1h E1_PURE · 4h SuperTrend · 20d Breadth · 1.4R Hardware-Chandelier
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`rounded-full px-3 py-1 font-mono text-xs font-bold ring-1 ${
+                mode === 'AUTO_LIVE'
+                  ? 'bg-rose-500/20 text-rose-300 ring-rose-500/50'
+                  : 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/40'
+              }`}
+            >
+              {mode}
+            </span>
+
+            {authenticated ? (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-600"
+              >
+                <Unlock className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Owner</span>
+                <LogOut className="h-3 w-3 text-slate-500" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setPinModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>PIN Login</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 3-Tab Bar */}
+        <nav className="mx-auto flex max-w-7xl gap-1 px-4">
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-xs font-semibold transition ${
+                  active
+                    ? 'border-emerald-400 text-emerald-300'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-4 py-5">
+        {!authConfigured && (
+          <div className="mb-4 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200">
+            Hinweis: <code className="font-mono">OWNER_PIN</code> und{' '}
+            <code className="font-mono">APEX_VAULT_SECRET</code> sind noch auf Platzhalter-Werten.
+          </div>
+        )}
+
+        {activeTab === 'cockpit' && (
+          <LiveCockpitTab
+            state={state}
+            authenticated={authenticated}
+            onToggleKillSwitch={handleToggleKillSwitch}
+            onOpenPinModal={() => setPinModalOpen(true)}
+            busyAction={busyAction}
+          />
+        )}
+        {activeTab === 'forensics' && (
+          <ScannerForensicsTab
+            breadth={state?.breadth ?? null}
+            signals={signals}
+            positions={positions}
+            authenticated={authenticated}
+            onTriggerScan={handleTriggerScan}
+            onOpenPinModal={() => setPinModalOpen(true)}
+            busyAction={busyAction}
+            scanMessage={scanMessage}
+          />
+        )}
+        {activeTab === 'safety' && (
+          <SafetySettingsTab
+            state={state}
+            authenticated={authenticated}
+            authConfigured={authConfigured}
+            onSaveConfig={handleSaveConfig}
+            onOpenPinModal={() => setPinModalOpen(true)}
+            busyAction={busyAction}
+          />
+        )}
+      </main>
+
+      {/* Owner PIN Modal */}
+      {pinModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+          <form
+            onSubmit={(e) => void handleLogin(e)}
+            className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl"
+          >
+            <h2 className="flex items-center gap-2 text-sm font-bold text-slate-100">
+              <Lock className="h-4 w-4 text-emerald-400" />
+              Owner PIN Authentifizierung
+            </h2>
+            <p className="mt-1 text-xs text-slate-400">
+              Erforderlich für Scan, Modus-Wechsel (SHADOW/AUTO_LIVE), Risiko-% und Kill-Switch.
+            </p>
+            <input
+              type="password"
+              autoFocus
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value)}
+              placeholder="Owner PIN eingeben..."
+              className="mt-4 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
+            />
+            {pinError && <p className="mt-2 text-xs text-rose-400">{pinError}</p>}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPinModalOpen(false)}
+                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                Abbrechen
+              </button>
+              <button
+                type="submit"
+                disabled={busyAction === 'login' || !pinInput}
+                className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {busyAction === 'login' ? 'Prüfe...' : 'Entsperren'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

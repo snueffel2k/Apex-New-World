@@ -1,0 +1,394 @@
+import crypto from 'node:crypto';
+import type { BybitInstrumentSpec, SignalDirection } from '../../shared/types.ts';
+import { clampRiskPct, DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
+import {
+  BybitApiError,
+  type BybitOpenOrderItem,
+  type BybitPositionItem,
+  type BybitV5Client,
+} from './bybitV5Client.ts';
+
+export class SymbolOrderMutex {
+  private readonly lockedSymbols = new Set<string>();
+
+  public tryAcquire(symbol: string): boolean {
+    if (this.lockedSymbols.has(symbol)) {
+      return false;
+    }
+    this.lockedSymbols.add(symbol);
+    return true;
+  }
+
+  public release(symbol: string): void {
+    this.lockedSymbols.delete(symbol);
+  }
+
+  public isLocked(symbol: string): boolean {
+    return this.lockedSymbols.has(symbol);
+  }
+
+  public async withLock<T>(symbol: string, fn: () => Promise<T>): Promise<T> {
+    if (!this.tryAcquire(symbol)) {
+      throw new Error(`SymbolOrderMutex: ${symbol} is already locked by an in-flight order operation`);
+    }
+    try {
+      return await fn();
+    } finally {
+      this.release(symbol);
+    }
+  }
+}
+
+export function buildV7OrderLinkId(signalId: string): string {
+  const sanitized = signalId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const candidate = `v7-${sanitized}`;
+  if (candidate.length <= 36) {
+    return candidate;
+  }
+  const hash = crypto.createHash('sha256').update(signalId).digest('hex').slice(0, 8);
+  return `v7-${sanitized.slice(0, 24)}_${hash}`;
+}
+
+export interface IsolatedMarginVerification {
+  ok: true;
+  mode: 'UTA' | 'CLASSIC';
+  marginMode: 'ISOLATED_MARGIN';
+}
+
+export async function ensureIsolatedMarginFailClosed(
+  client: Pick<BybitV5Client, 'getAccountInfo' | 'setMarginMode' | 'switchIsolated'>,
+  symbol: string,
+  targetLeverage: number
+): Promise<IsolatedMarginVerification> {
+  const lev = Math.max(1, Math.min(10, Math.floor(targetLeverage)));
+
+  let accountInfoError: unknown = null;
+  try {
+    const info = await client.getAccountInfo();
+    if (info.marginMode === 'ISOLATED_MARGIN') {
+      return { ok: true, mode: 'UTA', marginMode: 'ISOLATED_MARGIN' };
+    }
+
+    if (info.unifiedMarginStatus !== 1 && info.marginMode !== '') {
+      const setRes = await client.setMarginMode('ISOLATED_MARGIN');
+      if (setRes.reasons.length > 0) {
+        const reasonSummary = setRes.reasons
+          .map((r) => `${r.reasonCode}:${r.reasonMsg}`)
+          .join('; ');
+        throw new Error(
+          `ISOLATED_MARGIN fail-closed: UTA setMarginMode rejected for ${symbol}: ${reasonSummary}`
+        );
+      }
+
+      const recheck = await client.getAccountInfo();
+      if (recheck.marginMode !== 'ISOLATED_MARGIN') {
+        throw new Error(
+          `ISOLATED_MARGIN fail-closed: UTA verification failed for ${symbol} (marginMode=${recheck.marginMode})`
+        );
+      }
+      return { ok: true, mode: 'UTA', marginMode: 'ISOLATED_MARGIN' };
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('ISOLATED_MARGIN fail-closed:')) {
+      throw err;
+    }
+    accountInfoError = err;
+  }
+
+  // Classic account fallback: /v5/position/switch-isolated (tradeMode: 1 = isolated)
+  try {
+    const classicRes = await client.switchIsolated(symbol, 1, lev, lev);
+    if (classicRes.retCode === 0 || classicRes.retCode === 110026) {
+      return { ok: true, mode: 'CLASSIC', marginMode: 'ISOLATED_MARGIN' };
+    }
+    throw new Error(
+      `ISOLATED_MARGIN fail-closed: Classic switchIsolated returned retCode=${classicRes.retCode} (${classicRes.retMsg})`
+    );
+  } catch (classicErr) {
+    const utaMsg =
+      accountInfoError instanceof BybitApiError
+        ? `[${accountInfoError.retCode}] ${accountInfoError.retMsg}`
+        : accountInfoError instanceof Error
+          ? accountInfoError.message
+          : 'none';
+    const classicMsg = classicErr instanceof Error ? classicErr.message : String(classicErr);
+    throw new Error(
+      `ISOLATED_MARGIN fail-closed for ${symbol}: unable to verify isolated margin (UTA: ${utaMsg}; Classic: ${classicMsg})`
+    );
+  }
+}
+
+export function computeZeroLiqLeverage(slDistPct: number, maxLeverage = 10): number {
+  if (!Number.isFinite(slDistPct) || slDistPct <= 0) {
+    throw new Error(`computeZeroLiqLeverage: slDistPct must be > 0 (got ${slDistPct})`);
+  }
+  const zeroLiqCap = Math.floor(65 / slDistPct);
+  const hardMax = Number.isFinite(maxLeverage) && maxLeverage > 0 ? Math.min(10, Math.floor(maxLeverage)) : 10;
+  return Math.max(1, Math.min(hardMax, zeroLiqCap));
+}
+
+function decimalsForStep(step: number): number {
+  if (!Number.isFinite(step) || step <= 0) return 8;
+  const s = step.toString().toLowerCase();
+  if (s.includes('e-')) {
+    const exp = Number(s.split('e-')[1]);
+    return Number.isFinite(exp) ? exp : 8;
+  }
+  const dot = s.indexOf('.');
+  return dot === -1 ? 0 : s.length - dot - 1;
+}
+
+export function floorToStep(value: number, step: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (!Number.isFinite(step) || step <= 0) return value;
+  const decimals = decimalsForStep(step);
+  const scale = 10 ** decimals;
+  const scaledVal = Math.floor(value * scale + 1e-9);
+  const scaledStep = Math.round(step * scale);
+  if (scaledStep <= 0) return value;
+  const floored = Math.floor(scaledVal / scaledStep) * scaledStep;
+  return Number((floored / scale).toFixed(decimals));
+}
+
+export function roundToTick(value: number, tickSize: number): number {
+  if (!Number.isFinite(value)) {
+    throw new Error(`roundToTick: value must be finite (got ${value})`);
+  }
+  if (!Number.isFinite(tickSize) || tickSize <= 0) return value;
+  const decimals = decimalsForStep(tickSize);
+  const ticks = Math.round(value / tickSize);
+  return Number((ticks * tickSize).toFixed(decimals));
+}
+
+export type OneShotSizingResult =
+  | {
+      ok: true;
+      qty: number;
+      riskUsd: number;
+      riskPct: number;
+      notionalUsd: number;
+      slAbsDist: number;
+      slDistPct: number;
+      leverage: number;
+    }
+  | {
+      ok: false;
+      reason: string;
+    };
+
+export function computeOneShotSizing(params: {
+  equityUsd: number;
+  riskPct: number;
+  maxRiskPct?: number;
+  entryPrice: number;
+  slPrice: number;
+  instrument: BybitInstrumentSpec;
+}): OneShotSizingResult {
+  const { equityUsd, riskPct, entryPrice, slPrice, instrument } = params;
+  if (!Number.isFinite(equityUsd) || equityUsd <= 0) {
+    return { ok: false, reason: `Invalid equityUsd (${equityUsd})` };
+  }
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(slPrice) || slPrice <= 0) {
+    return { ok: false, reason: `Invalid entryPrice (${entryPrice}) or slPrice (${slPrice})` };
+  }
+
+  const slAbsDist = Math.abs(entryPrice - slPrice);
+  if (slAbsDist <= 0) {
+    return { ok: false, reason: 'Stop distance must be > 0' };
+  }
+
+  const clampedRiskPct = clampRiskPct(riskPct, params.maxRiskPct ?? DEFAULT_RUNTIME_CONFIG.maxRiskPct);
+  const riskUsd = Number(((equityUsd * clampedRiskPct) / 100).toFixed(4));
+  if (riskUsd <= 0) {
+    return { ok: false, reason: `Computed riskUsd must be > 0 (got ${riskUsd})` };
+  }
+
+  const rawQty = riskUsd / slAbsDist;
+  const qty = floorToStep(rawQty, instrument.qtyStep);
+  if (qty <= 0 || qty < instrument.minQty) {
+    return {
+      ok: false,
+      reason: `Computed qty ${qty} below minQty ${instrument.minQty} for ${instrument.symbol}`,
+    };
+  }
+
+  const notionalUsd = qty * entryPrice;
+  if (notionalUsd < instrument.minNotionalUsd) {
+    return {
+      ok: false,
+      reason: `Notional $${notionalUsd.toFixed(2)} below minNotionalUsd $${instrument.minNotionalUsd} for ${instrument.symbol}`,
+    };
+  }
+
+  const slDistPct = (slAbsDist / entryPrice) * 100;
+  const leverage = computeZeroLiqLeverage(slDistPct, instrument.maxLeverage ?? 10);
+
+  return {
+    ok: true,
+    qty,
+    riskUsd,
+    riskPct: clampedRiskPct,
+    notionalUsd: Number(notionalUsd.toFixed(4)),
+    slAbsDist,
+    slDistPct,
+    leverage,
+  };
+}
+
+export function assertNeverWidenSl(params: {
+  side: SignalDirection;
+  currentSl: number | null;
+  newSl: number;
+  markPrice: number;
+  tickSize: number;
+}): number {
+  const { side, currentSl, newSl, markPrice, tickSize } = params;
+  if (!Number.isFinite(newSl) || newSl <= 0) {
+    throw new Error(`INV-02 violation: newSl must be > 0 (got ${newSl})`);
+  }
+  if (!Number.isFinite(markPrice) || markPrice <= 0) {
+    throw new Error(`INV-02 violation: markPrice must be > 0 (got ${markPrice})`);
+  }
+  if (!Number.isFinite(tickSize) || tickSize <= 0) {
+    throw new Error(`INV-02 violation: tickSize must be > 0 (got ${tickSize})`);
+  }
+
+  const alignedNewSl = roundToTick(newSl, tickSize);
+  const minDist = 3 * tickSize;
+
+  if (side === 'LONG') {
+    if (alignedNewSl > markPrice - minDist + 1e-12) {
+      throw new Error(
+        `INV-02 violation: LONG SL ${alignedNewSl} must be >= 3*tickSize (${minDist}) below markPrice ${markPrice}`
+      );
+    }
+    if (currentSl !== null && currentSl > 0 && alignedNewSl < currentSl - 1e-12) {
+      throw new Error(
+        `INV-02 violation: cannot widen LONG SL from ${currentSl} down to ${alignedNewSl}`
+      );
+    }
+  } else {
+    if (alignedNewSl < markPrice + minDist - 1e-12) {
+      throw new Error(
+        `INV-02 violation: SHORT SL ${alignedNewSl} must be >= 3*tickSize (${minDist}) above markPrice ${markPrice}`
+      );
+    }
+    if (currentSl !== null && currentSl > 0 && alignedNewSl > currentSl + 1e-12) {
+      throw new Error(
+        `INV-02 violation: cannot widen SHORT SL from ${currentSl} up to ${alignedNewSl}`
+      );
+    }
+  }
+
+  return alignedNewSl;
+}
+
+export interface Safe04Evaluation {
+  safeModeHalted: boolean;
+  haltReason: string | null;
+  rolling24hR: number;
+  rolling24hLossCapR: number;
+  drawdownPct: number;
+  maxEquityDdPct: number;
+  consecutiveLossLockEnabled: false;
+}
+
+export function evaluateSafe04(params: {
+  closedTrades24h: Array<{ trueR: number; closedAtMs: number }>;
+  nowMs?: number;
+  peakEquityUsd: number;
+  currentEquityUsd: number;
+  rolling24hLossCapR?: number;
+  maxEquityDdPct?: number;
+}): Safe04Evaluation {
+  const nowMs = params.nowMs ?? Date.now();
+  const cutoffMs = nowMs - 24 * 3600_000;
+  const rolling24hLossCapR = params.rolling24hLossCapR ?? DEFAULT_RUNTIME_CONFIG.rolling24hLossCapR;
+  const maxEquityDdPct = params.maxEquityDdPct ?? DEFAULT_RUNTIME_CONFIG.maxEquityDdPct;
+
+  let rolling24hR = 0;
+  for (const t of params.closedTrades24h) {
+    if (t.closedAtMs >= cutoffMs && t.closedAtMs <= nowMs && Number.isFinite(t.trueR)) {
+      rolling24hR += t.trueR;
+    }
+  }
+  rolling24hR = Number(rolling24hR.toFixed(4));
+
+  const drawdownPct =
+    params.peakEquityUsd > 0 && params.currentEquityUsd < params.peakEquityUsd
+      ? Number((((params.peakEquityUsd - params.currentEquityUsd) / params.peakEquityUsd) * 100).toFixed(4))
+      : 0;
+
+  let haltReason: string | null = null;
+  if (rolling24hR <= rolling24hLossCapR) {
+    haltReason = `SAFE-04: 24h rolling loss ${rolling24hR.toFixed(2)}R breached cap ${rolling24hLossCapR.toFixed(2)}R`;
+  } else if (drawdownPct >= maxEquityDdPct) {
+    haltReason = `SAFE-04: Equity drawdown ${drawdownPct.toFixed(2)}% breached kill-switch ${maxEquityDdPct.toFixed(2)}%`;
+  }
+
+  return {
+    safeModeHalted: haltReason !== null,
+    haltReason,
+    rolling24hR,
+    rolling24hLossCapR,
+    drawdownPct,
+    maxEquityDdPct,
+    consecutiveLossLockEnabled: false,
+  };
+}
+
+export function computeTrueR(realisedPnlUsd: number, riskUsd: number): number {
+  if (!Number.isFinite(riskUsd) || riskUsd <= 0) {
+    throw new Error(`computeTrueR: mandatory risk_usd > 0 violated (got ${riskUsd})`);
+  }
+  if (!Number.isFinite(realisedPnlUsd)) {
+    throw new Error(`computeTrueR: realisedPnlUsd must be finite (got ${realisedPnlUsd})`);
+  }
+  return Number((realisedPnlUsd / riskUsd).toFixed(4));
+}
+
+export interface ForeignBotCollisionResult {
+  collisionDetected: boolean;
+  blockAutoLive: boolean;
+  foreignOrders: BybitOpenOrderItem[];
+  unknownPositions: BybitPositionItem[];
+  warning: string | null;
+}
+
+export function checkForeignBotCollision(
+  openOrders: BybitOpenOrderItem[],
+  openPositions: BybitPositionItem[],
+  knownOpenPositionSymbols: ReadonlySet<string> = new Set()
+): ForeignBotCollisionResult {
+  const foreignOrders = openOrders.filter(
+    (o) => o.orderLinkId.startsWith('apex-') || !o.orderLinkId.startsWith('v7-')
+  );
+  const unknownPositions = openPositions.filter(
+    (p) => p.size > 0 && !knownOpenPositionSymbols.has(p.symbol)
+  );
+
+  const collisionDetected = foreignOrders.length > 0 || unknownPositions.length > 0;
+  let warning: string | null = null;
+  if (collisionDetected) {
+    const parts: string[] = [];
+    if (foreignOrders.length > 0) {
+      parts.push(
+        `${foreignOrders.length} foreign order(s) [${foreignOrders.map((o) => `${o.symbol}:${o.orderLinkId || o.orderId}`).join(', ')}]`
+      );
+    }
+    if (unknownPositions.length > 0) {
+      parts.push(
+        `${unknownPositions.length} untracked open position(s) [${unknownPositions.map((p) => p.symbol).join(', ')}]`
+      );
+    }
+    warning = `AUTO_LIVE blocked: detected ${parts.join(' and ')} on Bybit account. Foreign orders/positions will not be touched.`;
+  }
+
+  return {
+    collisionDetected,
+    blockAutoLive: collisionDetected,
+    foreignOrders,
+    unknownPositions,
+    warning,
+  };
+}

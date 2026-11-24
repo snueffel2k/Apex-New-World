@@ -1,0 +1,544 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
+import { BybitV5Client, type BybitHttpRequest } from '../src/server/execution/bybitV5Client.ts';
+import {
+  assertNeverWidenSl,
+  buildV7OrderLinkId,
+  checkForeignBotCollision,
+  computeOneShotSizing,
+  computeTrueR,
+  computeZeroLiqLeverage,
+  ensureIsolatedMarginFailClosed,
+  evaluateSafe04,
+  SymbolOrderMutex,
+} from '../src/server/execution/safetyKernel.ts';
+import {
+  buildOwnerCookieHeader,
+  DualPinRateLimiter,
+  hasPathTraversal,
+  isSameOriginForCookieMutation,
+  issueOwnerToken,
+  parseCookieValue,
+  verifyOwnerToken,
+  verifyPinConstantTime,
+} from '../src/server/execution/ownerPinAuth.ts';
+
+test('SymbolOrderMutex enforces per-symbol lock and releases on error', async () => {
+  const mutex = new SymbolOrderMutex();
+  assert.equal(mutex.isLocked('BTCUSDT'), false);
+  assert.equal(mutex.tryAcquire('BTCUSDT'), true);
+  assert.equal(mutex.isLocked('BTCUSDT'), true);
+  assert.equal(mutex.tryAcquire('BTCUSDT'), false);
+  assert.equal(mutex.tryAcquire('ETHUSDT'), true);
+
+  mutex.release('BTCUSDT');
+  mutex.release('ETHUSDT');
+
+  await assert.rejects(
+    () =>
+      mutex.withLock('SOLUSDT', async () => {
+        assert.equal(mutex.isLocked('SOLUSDT'), true);
+        await assert.rejects(() => mutex.withLock('SOLUSDT', async () => {}), /already locked/);
+        throw new Error('boom');
+      }),
+    /boom/
+  );
+  assert.equal(mutex.isLocked('SOLUSDT'), false);
+});
+
+test('ensureIsolatedMarginFailClosed handles UTA, Classic fallback, and fail-closed rejection', async () => {
+  // 1. UTA already isolated
+  const utaAlready = await ensureIsolatedMarginFailClosed(
+    {
+      getAccountInfo: async () => ({ marginMode: 'ISOLATED_MARGIN', unifiedMarginStatus: 3 }),
+      setMarginMode: async () => {
+        throw new Error('should not be called');
+      },
+      switchIsolated: async () => {
+        throw new Error('should not be called');
+      },
+    },
+    'BTCUSDT',
+    5
+  );
+  assert.deepEqual(utaAlready, { ok: true, mode: 'UTA', marginMode: 'ISOLATED_MARGIN' });
+
+  // 2. UTA switches REGULAR_MARGIN -> ISOLATED_MARGIN and re-verifies
+  let modeState = 'REGULAR_MARGIN';
+  const utaSwitched = await ensureIsolatedMarginFailClosed(
+    {
+      getAccountInfo: async () => ({ marginMode: modeState, unifiedMarginStatus: 3 }),
+      setMarginMode: async (m) => {
+        modeState = m;
+        return { reasons: [] };
+      },
+      switchIsolated: async () => ({ retCode: 0, retMsg: 'OK' }),
+    },
+    'ETHUSDT',
+    5
+  );
+  assert.deepEqual(utaSwitched, { ok: true, mode: 'UTA', marginMode: 'ISOLATED_MARGIN' });
+
+  // 3. UTA fails verification if reasons non-empty (fail-closed)
+  await assert.rejects(
+    () =>
+      ensureIsolatedMarginFailClosed(
+        {
+          getAccountInfo: async () => ({ marginMode: 'REGULAR_MARGIN', unifiedMarginStatus: 3 }),
+          setMarginMode: async () => ({
+            reasons: [{ reasonCode: '34001', reasonMsg: 'Open orders exist' }],
+          }),
+          switchIsolated: async () => ({ retCode: 0, retMsg: 'OK' }),
+        },
+        'BTCUSDT',
+        5
+      ),
+    /ISOLATED_MARGIN fail-closed/
+  );
+
+  // 4. Classic fallback (unifiedMarginStatus === 1) accepts 0 or 110026
+  const classicOk = await ensureIsolatedMarginFailClosed(
+    {
+      getAccountInfo: async () => ({ marginMode: '', unifiedMarginStatus: 1 }),
+      setMarginMode: async () => ({ reasons: [] }),
+      switchIsolated: async () => ({ retCode: 110026, retMsg: 'Already isolated' }),
+    },
+    'SOLUSDT',
+    4
+  );
+  assert.deepEqual(classicOk, { ok: true, mode: 'CLASSIC', marginMode: 'ISOLATED_MARGIN' });
+
+  // 5. Both UTA and Classic fail -> fail-closed
+  await assert.rejects(
+    () =>
+      ensureIsolatedMarginFailClosed(
+        {
+          getAccountInfo: async () => {
+            throw new Error('network error');
+          },
+          setMarginMode: async () => ({ reasons: [] }),
+          switchIsolated: async () => ({ retCode: 10001, retMsg: 'Rejected' }),
+        },
+        'BTCUSDT',
+        5
+      ),
+    /ISOLATED_MARGIN fail-closed/
+  );
+});
+
+test('INV-02 assertNeverWidenSl blocks widening and enforces 3*tickSize markPrice guard', () => {
+  // LONG: tighten up is allowed and tick-aligned
+  const tightenedLong = assertNeverWidenSl({
+    side: 'LONG',
+    currentSl: 95.0,
+    newSl: 97.124,
+    markPrice: 100.0,
+    tickSize: 0.01,
+  });
+  assert.equal(tightenedLong, 97.12);
+
+  // LONG: widening down throws
+  assert.throws(
+    () =>
+      assertNeverWidenSl({
+        side: 'LONG',
+        currentSl: 95.0,
+        newSl: 94.5,
+        markPrice: 100.0,
+        tickSize: 0.01,
+      }),
+    /INV-02 violation: cannot widen LONG SL/
+  );
+
+  // LONG: within < 3*tickSize of markPrice throws
+  assert.throws(
+    () =>
+      assertNeverWidenSl({
+        side: 'LONG',
+        currentSl: 95.0,
+        newSl: 99.98,
+        markPrice: 100.0,
+        tickSize: 0.01,
+      }),
+    /3\*tickSize/
+  );
+
+  // SHORT: tighten down is allowed
+  const tightenedShort = assertNeverWidenSl({
+    side: 'SHORT',
+    currentSl: 105.0,
+    newSl: 102.5,
+    markPrice: 100.0,
+    tickSize: 0.01,
+  });
+  assert.equal(tightenedShort, 102.5);
+
+  // SHORT: widening up throws
+  assert.throws(
+    () =>
+      assertNeverWidenSl({
+        side: 'SHORT',
+        currentSl: 105.0,
+        newSl: 105.5,
+        markPrice: 100.0,
+        tickSize: 0.01,
+      }),
+    /INV-02 violation: cannot widen SHORT SL/
+  );
+});
+
+test('Zero-Liq leverage and 1-Shot sizing prevent ZKUSDT 2.87x explosion and enforce minQty/minNotional', () => {
+  assert.equal(computeZeroLiqLeverage(2.0), 10);
+  assert.equal(computeZeroLiqLeverage(8.0), 8);
+  assert.equal(computeZeroLiqLeverage(10.0), 6);
+  assert.equal(computeZeroLiqLeverage(70.0), 1);
+
+  const zkSpec = {
+    symbol: 'ZKUSDT',
+    minQty: 10,
+    qtyStep: 1,
+    tickSize: 0.0001,
+    minNotionalUsd: 5,
+    maxLeverage: 10,
+  };
+
+  // $10,000 equity, 1% risk = $100 riskUsd, entry 0.10, SL 0.095 (5% SL) -> exact 1-shot qty = 20000
+  const okSizing = computeOneShotSizing({
+    equityUsd: 10_000,
+    riskPct: 1.0,
+    entryPrice: 0.1,
+    slPrice: 0.095,
+    instrument: zkSpec,
+  });
+  assert.equal(okSizing.ok, true);
+  if (okSizing.ok) {
+    assert.equal(okSizing.riskUsd, 100);
+    assert.equal(okSizing.qty, 20000);
+    assert.equal(okSizing.leverage, 10);
+    assert.ok(Math.abs(okSizing.qty * okSizing.slAbsDist - 100) < 1e-9);
+  }
+
+  // Small equity violating minNotionalUsd
+  const tooSmall = computeOneShotSizing({
+    equityUsd: 10,
+    riskPct: 1.0,
+    entryPrice: 0.1,
+    slPrice: 0.095,
+    instrument: zkSpec,
+  });
+  assert.equal(tooSmall.ok, false);
+});
+
+test('SAFE-04 enforces -4.0R 24h cap, disables consecutive loss lock, and uses 25% DD kill-switch (8% DD does not trip)', () => {
+  const nowMs = Date.UTC(2026, 10, 24, 12, 0, 0);
+
+  // 5 consecutive losses (-0.7R each = -3.5R) AND 8% drawdown -> must NOT trip!
+  const fiveLosses8PctDd = evaluateSafe04({
+    nowMs,
+    peakEquityUsd: 10_000,
+    currentEquityUsd: 9_200, // 8.0% DD (old 8% trap!)
+    closedTrades24h: [
+      { trueR: -0.7, closedAtMs: nowMs - 5 * 3600_000 },
+      { trueR: -0.7, closedAtMs: nowMs - 4 * 3600_000 },
+      { trueR: -0.7, closedAtMs: nowMs - 3 * 3600_000 },
+      { trueR: -0.7, closedAtMs: nowMs - 2 * 3600_000 },
+      { trueR: -0.7, closedAtMs: nowMs - 1 * 3600_000 },
+    ],
+  });
+  assert.equal(fiveLosses8PctDd.consecutiveLossLockEnabled, false);
+  assert.equal(fiveLosses8PctDd.rolling24hR, -3.5);
+  assert.equal(fiveLosses8PctDd.drawdownPct, 8.0);
+  assert.equal(fiveLosses8PctDd.safeModeHalted, false);
+
+  // -4.0R 24h cap trips
+  const capBreach = evaluateSafe04({
+    nowMs,
+    peakEquityUsd: 10_000,
+    currentEquityUsd: 9_500,
+    closedTrades24h: [
+      { trueR: -2.0, closedAtMs: nowMs - 2 * 3600_000 },
+      { trueR: -2.0, closedAtMs: nowMs - 1 * 3600_000 },
+    ],
+  });
+  assert.equal(capBreach.safeModeHalted, true);
+  assert.match(capBreach.haltReason ?? '', /-4\.00R/);
+
+  // 25.0% DD kill-switch trips
+  const ddBreach = evaluateSafe04({
+    nowMs,
+    peakEquityUsd: 10_000,
+    currentEquityUsd: 7_500,
+    closedTrades24h: [],
+  });
+  assert.equal(ddBreach.safeModeHalted, true);
+  assert.match(ddBreach.haltReason ?? '', /25\.00%/);
+});
+
+test('computeTrueR and SqliteStoreV7 enforce mandatory risk_usd > 0 (eliminating $1 = 1R bug)', () => {
+  assert.equal(computeTrueR(250, 100), 2.5);
+  assert.equal(computeTrueR(-80, 100), -0.8);
+  assert.throws(() => computeTrueR(100, 0), /risk_usd > 0/);
+  assert.throws(() => computeTrueR(100, -10), /risk_usd > 0/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-v7-db-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const store = new SqliteStoreV7(dbPath);
+  try {
+    const pragmas = store.getPragmaStatus();
+    assert.equal(pragmas.journalMode.toLowerCase(), 'wal');
+    assert.equal(pragmas.foreignKeys, 1);
+    assert.equal(pragmas.busyTimeout, 5000);
+
+    // Reject order with riskUsd <= 0
+    assert.throws(
+      () =>
+        store.insertOrder({
+          id: 'ord-bad',
+          orderLinkId: 'v7-bad',
+          bybitOrderId: null,
+          signalId: 'sig-1',
+          symbol: 'BTCUSDT',
+          side: 'LONG',
+          qty: 0.1,
+          limitPrice: 50000,
+          slPrice: 49000,
+          trailingStopDist: 1400,
+          activationPrice: 50400,
+          riskUsd: 0,
+          slDistPct: 2,
+          mode: 'SHADOW',
+          status: 'PENDING_LIMIT',
+          createdAtMs: 1000,
+          updatedAtMs: 1000,
+          filledAtMs: null,
+          fillPrice: null,
+          cancelReason: null,
+        }),
+      /riskUsd must be > 0/
+    );
+
+    // Valid order + position persistence
+    const linkId = buildV7OrderLinkId('BTCUSDT-LONG-1700000000000');
+    assert.ok(linkId.startsWith('v7-') && linkId.length <= 36);
+
+    store.insertOrder({
+      id: 'ord-1',
+      orderLinkId: linkId,
+      bybitOrderId: 'bybit-1',
+      signalId: 'BTCUSDT-LONG-1700000000000',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      qty: 0.1,
+      limitPrice: 50000,
+      slPrice: 49000,
+      trailingStopDist: 1400,
+      activationPrice: 50400,
+      riskUsd: 100,
+      slDistPct: 2,
+      mode: 'SHADOW',
+      status: 'PENDING_LIMIT',
+      createdAtMs: 1000,
+      updatedAtMs: 1000,
+      filledAtMs: null,
+      fillPrice: null,
+      cancelReason: null,
+    });
+    assert.equal(store.getPendingOrders().length, 1);
+
+    store.setPeakEquityUsd(12000);
+    store.setPeakEquityUsd(11000); // should not lower peak
+    assert.equal(store.getPeakEquityUsd(), 12000);
+
+    store.setKillSwitchState(true, 'manual test');
+    assert.equal(store.getKillSwitchState().halted, true);
+  } finally {
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('checkForeignBotCollision blocks AUTO_LIVE when apex- orders or unknown positions exist', () => {
+  const longId = buildV7OrderLinkId('VERY_LONG_SYMBOL_SIGNAL_IDENTIFIER_EXCEEDING_36_CHARS_2026');
+  assert.ok(longId.startsWith('v7-'));
+  assert.ok(longId.length <= 36);
+
+  const clean = checkForeignBotCollision(
+    [
+      {
+        orderId: '1',
+        orderLinkId: 'v7-sig-1',
+        symbol: 'BTCUSDT',
+        side: 'Buy',
+        orderType: 'Limit',
+        price: 50000,
+        qty: 0.1,
+        leavesQty: 0.1,
+        cumExecQty: 0,
+        avgPrice: 0,
+        orderStatus: 'New',
+        timeInForce: 'PostOnly',
+        createdTime: 1000,
+        updatedTime: 1000,
+      },
+    ],
+    [],
+    new Set()
+  );
+  assert.equal(clean.collisionDetected, false);
+  assert.equal(clean.blockAutoLive, false);
+
+  const dirty = checkForeignBotCollision(
+    [
+      {
+        orderId: '2',
+        orderLinkId: 'apex-legacy-123',
+        symbol: 'ETHUSDT',
+        side: 'Buy',
+        orderType: 'Limit',
+        price: 3000,
+        qty: 1,
+        leavesQty: 1,
+        cumExecQty: 0,
+        avgPrice: 0,
+        orderStatus: 'New',
+        timeInForce: 'PostOnly',
+        createdTime: 1000,
+        updatedTime: 1000,
+      },
+    ],
+    [],
+    new Set()
+  );
+  assert.equal(dirty.collisionDetected, true);
+  assert.equal(dirty.blockAutoLive, true);
+  assert.match(dirty.warning ?? '', /AUTO_LIVE blocked/);
+});
+
+test('BybitV5Client signs V5 requests, resyncs on 10002, retries on 10006, and accepts 34040 trading-stop', async () => {
+  const seenRequests: BybitHttpRequest[] = [];
+  let nowMs = 1_700_000_000_000;
+  let walletAttempt = 0;
+
+  const client = new BybitV5Client({
+    apiKey: 'test-key',
+    apiSecret: 'test-secret',
+    environment: 'DEMO',
+    retryDelayMs: 0,
+    nowFn: () => nowMs,
+    transport: async (req) => {
+      seenRequests.push(req);
+      const url = new URL(req.url);
+      if (url.pathname === '/v5/market/time') {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            retCode: 0,
+            retMsg: 'OK',
+            result: { timeSecond: '1700000005', timeNano: '1700000005000000000' },
+          }),
+        };
+      }
+      if (url.pathname === '/v5/account/wallet-balance') {
+        walletAttempt++;
+        if (walletAttempt === 1) {
+          return { statusCode: 200, body: JSON.stringify({ retCode: 10002, retMsg: 'invalid timestamp', result: {} }) };
+        }
+        if (walletAttempt === 2) {
+          return { statusCode: 200, body: JSON.stringify({ retCode: 10006, retMsg: 'rate limit', result: {} }) };
+        }
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            retCode: 0,
+            retMsg: 'OK',
+            result: { list: [{ totalEquity: '12345.67', totalAvailableBalance: '10000.00' }] },
+          }),
+        };
+      }
+      if (url.pathname === '/v5/position/trading-stop') {
+        return { statusCode: 200, body: JSON.stringify({ retCode: 34040, retMsg: 'not modified', result: {} }) };
+      }
+      return { statusCode: 404, body: '{}' };
+    },
+  });
+
+  assert.equal(client.baseUrl, 'https://api-demo.bybit.com');
+
+  const balance = await client.getWalletBalance('USDT');
+  assert.equal(balance.totalEquityUsd, 12345.67);
+  assert.equal(client.getServerTimeOffsetMs(), 5000);
+
+  // Verify HMAC signature on the 3rd wallet-balance attempt
+  const signedReq = seenRequests[seenRequests.length - 1];
+  assert.equal(signedReq.headers['X-BAPI-SIGN-TYPE'], '2');
+  const expectedSig = crypto
+    .createHmac('sha256', 'test-secret')
+    .update(`${nowMs + 5000}test-key15000accountType=UNIFIED&coin=USDT`)
+    .digest('hex');
+  assert.equal(signedReq.headers['X-BAPI-SIGN'], expectedSig);
+
+  const stopRes = await client.setTradingStop({
+    symbol: 'BTCUSDT',
+    stopLoss: '49000',
+    activePrice: '50400',
+    trailingStop: '1400',
+  });
+  assert.equal(stopRes.retCode, 34040);
+});
+
+test('ownerPinAuth verifies PIN constant-time, enforces dual rate limiter, CSRF, and path-traversal guard', () => {
+  assert.equal(verifyPinConstantTime('123456', 'REPLACE_WITH_CUSTOM_PIN'), false);
+  assert.equal(verifyPinConstantTime('123456', '654321'), false);
+  assert.equal(verifyPinConstantTime('654321', '654321'), true);
+
+  let now = 1_000_000;
+  const limiter = new DualPinRateLimiter({ perIpMax: 5, globalMax: 20, windowMs: 15 * 60_000, nowFn: () => now });
+  for (let i = 0; i < 5; i++) {
+    assert.equal(limiter.checkAndConsume('1.2.3.4').allowed, true);
+  }
+  assert.equal(limiter.checkAndConsume('1.2.3.4').reason, 'IP_RATE_LIMITED');
+
+  // Spoofed X-Forwarded-For IPs still hit global cap at 20
+  for (let i = 5; i < 20; i++) {
+    assert.equal(limiter.checkAndConsume(`10.0.0.${i}`).allowed, true);
+  }
+  assert.equal(limiter.checkAndConsume('10.0.0.99').reason, 'GLOBAL_RATE_LIMITED');
+
+  // Advances past 15m window -> resets
+  now += 15 * 60_000 + 1;
+  assert.equal(limiter.checkAndConsume('1.2.3.4').allowed, true);
+
+  // Token issue + verify + cookie parse
+  const secret = 'super-strong-secret-key-32-chars!!';
+  const token = issueOwnerToken(secret, 60_000, now);
+  assert.equal(verifyOwnerToken(token, secret, now + 1000), true);
+  assert.equal(verifyOwnerToken(token, secret, now + 60_001), false);
+  assert.equal(verifyOwnerToken(token, 'wrong-secret', now + 1000), false);
+
+  const cookieHeader = buildOwnerCookieHeader(token, true, 60);
+  assert.match(cookieHeader, /HttpOnly;.*Secure; SameSite=None; Partitioned/);
+  assert.equal(parseCookieValue(cookieHeader.split(';')[0]), token);
+
+  // CSRF origin check
+  assert.equal(
+    isSameOriginForCookieMutation({ origin: 'https://apex.example.com', host: 'apex.example.com' }),
+    true
+  );
+  assert.equal(
+    isSameOriginForCookieMutation({ origin: 'https://evil.com', host: 'apex.example.com' }),
+    false
+  );
+  assert.equal(isSameOriginForCookieMutation({ host: 'apex.example.com' }), false);
+
+  // Path traversal guard
+  assert.equal(hasPathTraversal('/api/state'), false);
+  assert.equal(hasPathTraversal('/../etc/passwd'), true);
+  assert.equal(hasPathTraversal('/%2e%2e/secret'), true);
+  assert.equal(hasPathTraversal('/foo\\bar'), true);
+});

@@ -1,0 +1,235 @@
+export interface OhlcvBar {
+  open_time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export type SignalDirection = 'LONG' | 'SHORT';
+export type HtfTrendState = 'BULL' | 'BEAR' | 'NEUTRAL';
+export type SetupNameV7 = 'H-BULL' | 'H-BEAR';
+export type BreadthMode = 'ALL40_40PCT' | 'MAJ10_50PCT';
+export type ExecutionMode = 'SHADOW' | 'AUTO_LIVE';
+
+export interface PureSignalV7 {
+  id: string;
+  symbol: string;
+  action: SignalDirection;
+  setupName: SetupNameV7;
+  entryTsMs: number;
+  signalBarIndex: number;
+  pivotBarIndex: number;
+  entryPrice: number;
+  swing16SlPrice: number;
+  slDistPct: number;
+  rawSlPrice: number;
+  atr14: number;
+  wt1: number;
+  wt2: number;
+  htfTrend: HtfTrendState;
+  htfAdx: number;
+  adx14: number;
+  divBars: number;
+  londonBlocked: boolean;
+  volume30dUsd: number;
+  passesE1Pure: boolean;
+  rejectReasons: string[];
+}
+
+export interface SymbolBreadthStatus {
+  symbol: string;
+  isMaj10: boolean;
+  close: number;
+  ema480: number;
+  aboveEma480: boolean;
+  barOpenTimeMs: number;
+}
+
+export interface BreadthSnapshot {
+  timestampMs: number;
+  mode: BreadthMode;
+  all40BullCount: number;
+  all40TotalCount: number;
+  all40BullShare: number;
+  maj10BullCount: number;
+  maj10TotalCount: number;
+  maj10BullShare: number;
+  longAlignedAll40: number;
+  shortAlignedAll40: number;
+  longAlignedMaj10: number;
+  shortAlignedMaj10: number;
+  passesLongAll40: boolean;
+  passesShortAll40: boolean;
+  passesLongMaj10: boolean;
+  passesShortMaj10: boolean;
+  symbols: SymbolBreadthStatus[];
+}
+
+export type MacroEventType = 'CPI' | 'FOMC' | 'NFP';
+
+export interface MacroEventEntry {
+  id: string;
+  type: MacroEventType;
+  label: string;
+  timestampMs: number;
+}
+
+export interface MacroStandDownStatus {
+  active: boolean;
+  reason: string;
+  currentEvent: MacroEventEntry | null;
+  nextEvent: MacroEventEntry | null;
+  windowStartMs: number | null;
+  windowEndMs: number | null;
+}
+
+export interface BybitInstrumentSpec {
+  symbol: string;
+  minQty: number;
+  qtyStep: number;
+  tickSize?: number;
+  minNotionalUsd: number;
+  maxLeverage?: number;
+}
+
+export type OrderStatus =
+  | 'PENDING_LIMIT'
+  | 'FILLED'
+  | 'CANCELLED'
+  | 'REJECTED'
+  | 'EXPIRED';
+
+export interface OrderRecord {
+  id: string;
+  orderLinkId: string;
+  bybitOrderId: string | null;
+  signalId: string;
+  symbol: string;
+  side: SignalDirection;
+  qty: number;
+  limitPrice: number;
+  slPrice: number;
+  trailingStopDist: number;
+  activationPrice: number;
+  riskUsd: number;
+  slDistPct: number;
+  mode: ExecutionMode;
+  status: OrderStatus;
+  createdAtMs: number;
+  updatedAtMs: number;
+  filledAtMs: number | null;
+  fillPrice: number | null;
+  cancelReason: string | null;
+}
+
+export type PositionStatus = 'OPEN' | 'CLOSED';
+
+export interface PositionRecord {
+  id: string;
+  orderLinkId: string;
+  signalId: string;
+  symbol: string;
+  side: SignalDirection;
+  qty: number;
+  entryPrice: number;
+  slPrice: number;
+  trailingStopDist: number;
+  activationPrice: number;
+  riskUsd: number;
+  slDistPct: number;
+  leverage: number;
+  marginMode: 'ISOLATED_MARGIN';
+  mode: ExecutionMode;
+  status: PositionStatus;
+  openedAtMs: number;
+  closedAtMs: number | null;
+  exitPrice: number | null;
+  realisedPnlUsd: number | null;
+  feesUsd: number;
+  fundingUsd: number;
+  trueR: number | null;
+  closeReason: string | null;
+  hardwareStopVerified: boolean;
+}
+
+export interface SafetyStatus {
+  safeModeHalted: boolean;
+  haltReason: string | null;
+  rolling24hR: number;
+  rolling24hLossCapR: number;
+  peakEquityUsd: number;
+  currentEquityUsd: number;
+  drawdownPct: number;
+  maxEquityDdPct: number;
+  foreignBotDetected: boolean;
+  foreignBotDetails: string | null;
+  isolatedMarginVerified: boolean;
+}
+
+export interface RuntimeConfig {
+  executionMode: ExecutionMode;
+  allowDevLiveTrading: boolean;
+  riskPct: number;
+  maxRiskPct: number;
+  breadthMode: BreadthMode;
+  maxOpenSlots: number;
+  maxSameDir: number;
+  limitTtlMs: number;
+  timeStopHours: number;
+  trailR: number;
+  activationR: number;
+  rolling24hLossCapR: number;
+  maxEquityDdPct: number;
+  htfSuperTrendFactor: number;
+  htfSuperTrendAtrPeriod: number;
+  htfAdxThreshold: number;
+  wt1Threshold: number;
+  shadowEquityUsd: number;
+  bybitTestnet: boolean;
+}
+
+export interface ApiStateResponse {
+  ok: boolean;
+  timestampMs: number;
+  config: RuntimeConfig;
+  safety: SafetyStatus;
+  breadth: BreadthSnapshot | null;
+  macroStandDown: MacroStandDownStatus;
+  openPositions: PositionRecord[];
+  pendingOrders: OrderRecord[];
+  lastScanAtMs: number | null;
+}
+
+export interface ApiScanResponse {
+  ok: boolean;
+  timestampMs: number;
+  scannedSymbols: number;
+  signalsFound: number;
+  signals: PureSignalV7[];
+  breadth: BreadthSnapshot | null;
+  macroStandDown: MacroStandDownStatus;
+}
+
+export interface ApiPositionsResponse {
+  ok: boolean;
+  openPositions: PositionRecord[];
+  closedPositions: PositionRecord[];
+  pendingOrders: OrderRecord[];
+}
+
+export interface ApiConfigUpdateRequest {
+  executionMode?: ExecutionMode;
+  riskPct?: number;
+  breadthMode?: BreadthMode;
+  htfSuperTrendFactor?: number;
+  htfAdxThreshold?: number;
+  safeModeHalted?: boolean;
+}
+
+export interface ApiConfigResponse {
+  ok: boolean;
+  config: RuntimeConfig;
+  error?: string;
+}

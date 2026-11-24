@@ -1,0 +1,5 @@
+{
+  "name": "Apex v7 Pure Quant",
+  "description": "Standalone Pure Quant Bybit V5 trading engine (1h E1_PURE + 4h SuperTrend + 20d Market Breadth + Atomic Hardware Chandelier).",
+  "requestFramePermissions": []
+}
