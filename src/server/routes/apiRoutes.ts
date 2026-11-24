@@ -334,7 +334,26 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       htfAdxThreshold: nextConfig.htfAdxThreshold,
     });
 
+    if (nextMode !== current.executionMode) {
+      let liveEquity: number | null = null;
+      if (nextMode === 'AUTO_LIVE') {
+        try {
+          const wb = await deps.client.getWalletBalance('USDT');
+          if (wb.totalEquityUsd > 0) liveEquity = wb.totalEquityUsd;
+        } catch {
+          // Will re-baseline on first successful wallet sync
+        }
+      }
+      deps.store.resetPeakEquityUsd(liveEquity);
+      if (typeof body.safeModeHalted !== 'boolean') {
+        deps.store.setKillSwitchState(false, null, Date.now());
+      }
+    }
+
     if (typeof body.safeModeHalted === 'boolean') {
+      if (!body.safeModeHalted) {
+        deps.store.resetPeakEquityUsd(null);
+      }
       deps.store.setKillSwitchState(
         body.safeModeHalted,
         body.safeModeHalted ? 'Halted via Owner Config' : null
@@ -355,6 +374,9 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         : 'Manual emergency kill-switch activated by Owner'
       : null;
 
+    if (!nextHalted) {
+      deps.store.resetPeakEquityUsd(null);
+    }
     deps.store.setKillSwitchState(nextHalted, reason, Date.now());
     res.json({
       ok: true,

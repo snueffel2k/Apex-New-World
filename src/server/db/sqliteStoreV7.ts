@@ -492,6 +492,14 @@ export class SqliteStoreV7 {
     }
   }
 
+  public resetPeakEquityUsd(equityUsd?: number | null): void {
+    if (typeof equityUsd === 'number' && Number.isFinite(equityUsd) && equityUsd > 0) {
+      this.setKv('peak_equity_usd', equityUsd);
+      return;
+    }
+    this.db.prepare('DELETE FROM kv WHERE key = ?').run('peak_equity_usd');
+  }
+
   public getKillSwitchState(): KillSwitchState {
     return (
       this.getKv<KillSwitchState>('kill_switch') ?? {
