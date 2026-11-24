@@ -1,0 +1,22 @@
+[Unit]
+Description=Apex v7.0 Pure Quant Trading Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=apex
+Group=apex
+WorkingDirectory=/opt/apex-v7
+EnvironmentFile=/opt/apex-v7/.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node --no-warnings /opt/apex-v7/server.ts
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/apex-v7/data
+
+[Install]
+WantedBy=multi-user.target

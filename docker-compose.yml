@@ -1,0 +1,23 @@
+services:
+  apex-v7:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: apex-v7
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      SQLITE_DB_PATH: /app/data/apex_v7.sqlite
+    ports:
+      # Bound to localhost only: access safely via Tailscale, SSH tunnel, or Caddy HTTPS reverse proxy
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
