@@ -11,6 +11,7 @@ interface SafetySettingsTabProps {
   state: ApiStateResponse | null;
   authenticated: boolean;
   authConfigured: boolean;
+  totpEnabled: boolean;
   onSaveConfig: (patch: ApiConfigUpdateRequest) => Promise<string | null>;
   onOpenPinModal: () => void;
   busyAction: string | null;
@@ -20,6 +21,7 @@ export function SafetySettingsTab({
   state,
   authenticated,
   authConfigured,
+  totpEnabled,
   onSaveConfig,
   onOpenPinModal,
   busyAction,
@@ -90,6 +92,10 @@ export function SafetySettingsTab({
     {
       label: 'Owner-PIN & Vault-Secret konfiguriert',
       ok: authConfigured,
+    },
+    {
+      label: '2FA (Google Authenticator / TOTP) aktiv',
+      ok: totpEnabled,
     },
     {
       label: 'Foreign-Bot-Guard (keine fremden apex-* Orders/Positionen)',

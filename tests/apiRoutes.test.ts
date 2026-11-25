@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { createApexV7Server } from '../server.ts';
 import { BybitV5Client, type BybitTransport } from '../src/server/execution/bybitV5Client.ts';
+import { computeTotpCode, generateTotpSecret } from '../src/server/execution/ownerPinAuth.ts';
 
 function makeMockBybitClient(opts: { foreignOrder?: boolean; unknownPosition?: boolean } = {}): BybitV5Client {
   const transport: BybitTransport = async (req) => {
@@ -325,6 +326,74 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
       headers: { Cookie: cookiePair, Origin: baseUrl },
     });
     assert.equal(logoutRes.status, 200);
+  } finally {
+    await srv.shutdown();
+  }
+});
+
+test('API auth enforces Google Authenticator TOTP 2FA when OWNER_TOTP_SECRET is configured and blocks code replay', async () => {
+  const totpSecret = generateTotpSecret(20);
+  const srv = await createApexV7Server({
+    dbPath: ':memory:',
+    client: makeMockBybitClient(),
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+    env: { NODE_ENV: 'production', BYBIT_ENV: 'DEMO' },
+    getOwnerPin: () => 'StrongOwnerPin2026!',
+    getVaultSecret: () => 'super-strong-test-vault-secret-123456',
+    getTotpSecret: () => totpSecret,
+  });
+
+  const httpSrv = await srv.start(0);
+  const { port } = httpSrv.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const statusRes = await fetch(`${baseUrl}/api/auth/status`);
+    const statusJson = (await statusRes.json()) as {
+      authenticated: boolean;
+      authConfigured: boolean;
+      totpEnabled: boolean;
+    };
+    assert.equal(statusJson.authConfigured, true);
+    assert.equal(statusJson.totpEnabled, true);
+    assert.equal(statusJson.authenticated, false);
+
+    // Missing TOTP code -> 401
+    const missingTotp = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: 'StrongOwnerPin2026!' }),
+    });
+    assert.equal(missingTotp.status, 401);
+
+    // Wrong TOTP code -> 401
+    const wrongTotp = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: 'StrongOwnerPin2026!', totpCode: '000000' }),
+    });
+    assert.equal(wrongTotp.status, 401);
+
+    // Valid PIN + valid TOTP code -> 200 + session cookie
+    const currentCounter = Math.floor(Date.now() / 1000 / 30);
+    const validCode = computeTotpCode(totpSecret, currentCounter);
+    const okLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: 'StrongOwnerPin2026!', totpCode: validCode }),
+    });
+    assert.equal(okLogin.status, 200);
+    assert.ok(okLogin.headers.get('set-cookie')?.includes('apex_v7_owner='));
+
+    // Immediate replay of same 6-digit code -> 401
+    const replayLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: 'StrongOwnerPin2026!', totpCode: validCode }),
+    });
+    assert.equal(replayLogin.status, 401);
   } finally {
     await srv.shutdown();
   }

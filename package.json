@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "node --import tsx --test tests/*.test.ts"
+    "test": "node --import tsx --test tests/*.test.ts",
+    "totp:setup": "node --no-warnings scripts/setup-totp.ts"
   },
   "dependencies": {
     "dotenv": "^17.2.3",

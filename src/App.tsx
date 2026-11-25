@@ -21,8 +21,10 @@ export default function App() {
   const [signals, setSignals] = useState<PureSignalV7[]>([]);
   const [authenticated, setAuthenticated] = useState(false);
   const [authConfigured, setAuthConfigured] = useState(true);
+  const [totpEnabled, setTotpEnabled] = useState(false);
   const [pinModalOpen, setPinModalOpen] = useState(false);
   const [pinInput, setPinInput] = useState('');
+  const [totpInput, setTotpInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -52,9 +54,11 @@ export default function App() {
         const authData = (await authRes.json()) as {
           authenticated: boolean;
           authConfigured: boolean;
+          totpEnabled?: boolean;
         };
         setAuthenticated(authData.authenticated);
         setAuthConfigured(authData.authConfigured);
+        setTotpEnabled(Boolean(authData.totpEnabled));
       }
     } catch {
       setBackendOffline(true);
@@ -76,18 +80,22 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ pin: pinInput }),
+        body: JSON.stringify({
+          pin: pinInput,
+          ...(totpEnabled ? { totpCode: totpInput.trim() } : {}),
+        }),
       });
       const data = (await res.json()) as { ok: boolean; error?: string };
       if (!res.ok || !data.ok) {
-        setPinError(data.error ?? 'PIN ungültig');
+        setPinError(data.error ?? 'PIN oder 2FA-Code ungültig');
         return;
       }
       setAuthenticated(true);
       setPinInput('');
+      setTotpInput('');
       setPinModalOpen(false);
     } catch {
-      setPinError('Netzwerkfehler bei PIN-Prüfung');
+      setPinError('Netzwerkfehler bei Authentifizierung');
     } finally {
       setBusyAction(null);
     }
@@ -337,6 +345,7 @@ export default function App() {
             state={state}
             authenticated={authenticated}
             authConfigured={authConfigured}
+            totpEnabled={totpEnabled}
             onSaveConfig={handleSaveConfig}
             onOpenPinModal={() => setPinModalOpen(true)}
             busyAction={busyAction}
@@ -344,7 +353,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Owner PIN Modal */}
+      {/* Owner PIN + 2FA Modal */}
       {pinModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
           <form
@@ -353,7 +362,7 @@ export default function App() {
           >
             <h2 className="flex items-center gap-2 text-sm font-bold text-slate-100">
               <Lock className="h-4 w-4 text-emerald-400" />
-              Owner PIN Authentifizierung
+              {totpEnabled ? 'Owner PIN + 2FA Login' : 'Owner PIN Authentifizierung'}
             </h2>
             <p className="mt-1 text-xs text-slate-400">
               Erforderlich für Scan, Modus-Wechsel (SHADOW/AUTO_LIVE), Risiko-% und Kill-Switch.
@@ -366,18 +375,34 @@ export default function App() {
               placeholder="Owner PIN eingeben..."
               className="mt-4 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
             />
+            {totpEnabled && (
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                value={totpInput}
+                onChange={(e) => setTotpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6-stelliger Google Authenticator Code"
+                className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm tracking-widest text-slate-100 focus:border-emerald-500 focus:outline-none"
+              />
+            )}
             {pinError && <p className="mt-2 text-xs text-rose-400">{pinError}</p>}
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setPinModalOpen(false)}
+                onClick={() => {
+                  setPinModalOpen(false);
+                  setTotpInput('');
+                  setPinError(null);
+                }}
                 className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
               >
                 Abbrechen
               </button>
               <button
                 type="submit"
-                disabled={busyAction === 'login' || !pinInput}
+                disabled={busyAction === 'login' || !pinInput || (totpEnabled && totpInput.length < 6)}
                 className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
               >
                 {busyAction === 'login' ? 'Prüfe...' : 'Entsperren'}

@@ -27,6 +27,7 @@ export interface ApexV7ServerOptions {
   runInitialScan?: boolean;
   getOwnerPin?: () => string | undefined;
   getVaultSecret?: () => string | undefined;
+  getTotpSecret?: () => string | undefined;
   env?: Record<string, string | undefined>;
 }
 
@@ -150,6 +151,7 @@ export async function createApexV7Server(
       setConfig,
       getOwnerPin: options.getOwnerPin,
       getVaultSecret: options.getVaultSecret,
+      getTotpSecret: options.getTotpSecret ?? (() => env.OWNER_TOTP_SECRET),
     })
   );
 

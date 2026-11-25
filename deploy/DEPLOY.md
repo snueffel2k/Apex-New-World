@@ -51,6 +51,7 @@ Trage in `/opt/apex-v7/.env` deine Werte ein (für `OWNER_PIN` bitte eine starke
   BYBIT_API_SECRET="DEIN_DEMO_SECRET"
   OWNER_PIN="REPLACE_WITH_STRONG_8PLUS_PIN"
   APEX_VAULT_SECRET="<64-zeichen-hex-random>"
+  OWNER_TOTP_SECRET=""
   RISK_PCT="1.0"
   BREADTH_MODE="ALL40_40PCT"
   ```
@@ -58,6 +59,11 @@ Trage in `/opt/apex-v7/.env` deine Werte ein (für `OWNER_PIN` bitte eine starke
   ```bash
   openssl rand -hex 32
   ```
+* **Optional (empfohlen): Google Authenticator 2FA aktivieren (kostenlos, RFC 6238 TOTP):**
+  ```bash
+  docker compose exec apex-v7 node --no-warnings scripts/setup-totp.ts
+  ```
+  Den ausgegebenen `OWNER_TOTP_SECRET` in `/opt/apex-v7/.env` eintragen, den Schlüssel in **Google Authenticator → `+` → „Setup-Schlüssel eingeben“** (zeitbasiert) hinzufügen und `docker compose up -d` ausführen.
 
 ---
 

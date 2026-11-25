@@ -26,10 +26,12 @@ import {
   DualPinRateLimiter,
   extractBearerToken,
   issueOwnerToken,
+  isTotpSecretConfigured,
   OWNER_COOKIE_NAME,
   parseCookieValue,
   verifyOwnerToken,
   verifyPinConstantTime,
+  verifyTotpCode,
 } from '../execution/ownerPinAuth.ts';
 import type { ReconcilerWatchdog } from '../execution/reconcilerWatchdog.ts';
 import { checkForeignBotCollision, evaluateSafe04 } from '../execution/safetyKernel.ts';
@@ -44,6 +46,7 @@ export interface ApiRoutesDeps {
   setConfig: (next: RuntimeConfig) => void;
   getOwnerPin?: () => string | undefined;
   getVaultSecret?: () => string | undefined;
+  getTotpSecret?: () => string | undefined;
   rateLimiter?: DualPinRateLimiter;
 }
 
@@ -70,6 +73,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   const router = express.Router();
   const getOwnerPin = deps.getOwnerPin ?? (() => process.env.OWNER_PIN);
   const getVaultSecret = deps.getVaultSecret ?? (() => process.env.APEX_VAULT_SECRET);
+  const getTotpSecret = deps.getTotpSecret ?? (() => process.env.OWNER_TOTP_SECRET);
   const rateLimiter = deps.rateLimiter ?? new DualPinRateLimiter();
   const requireOwnerPin = createOwnerAuthMiddleware({ getVaultSecret });
 
@@ -94,6 +98,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   router.get('/auth/status', (req: Request, res: Response) => {
     const pin = getOwnerPin();
     const secret = getVaultSecret();
+    const totpSecret = getTotpSecret();
     const bearer = extractBearerToken(req.headers.authorization);
     const cookieToken = parseCookieValue(req.headers.cookie, OWNER_COOKIE_NAME);
     const authenticated =
@@ -103,6 +108,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       ok: true,
       authenticated,
       authConfigured: isAuthConfigured(pin, secret),
+      totpEnabled: isTotpSecretConfigured(totpSecret),
     });
   });
 
@@ -120,6 +126,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
     const pin = getOwnerPin();
     const secret = getVaultSecret();
+    const totpSecret = getTotpSecret();
     if (!isAuthConfigured(pin, secret) || !secret) {
       res.status(503).json({
         ok: false,
@@ -128,9 +135,26 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       return;
     }
 
-    const body = (req.body ?? {}) as { pin?: unknown };
+    const body = (req.body ?? {}) as { pin?: unknown; totpCode?: unknown };
     const inputPin = typeof body.pin === 'string' ? body.pin : '';
-    if (!verifyPinConstantTime(inputPin, pin)) {
+    const totpRequired = isTotpSecretConfigured(totpSecret);
+    const inputTotp = typeof body.totpCode === 'string' ? body.totpCode.trim() : '';
+
+    if (totpRequired && !inputTotp) {
+      res.status(401).json({ ok: false, error: '2FA code required (Google Authenticator)' });
+      return;
+    }
+
+    const pinValid = verifyPinConstantTime(inputPin, pin);
+    if (totpRequired) {
+      const lastUsedCounter = deps.store.getKv<number>('owner_totp_last_counter');
+      const totpCheck = verifyTotpCode(inputTotp, totpSecret, { lastUsedCounter });
+      if (!pinValid || !totpCheck.valid || totpCheck.matchedCounter === null) {
+        res.status(401).json({ ok: false, error: 'Invalid Owner PIN or 2FA code' });
+        return;
+      }
+      deps.store.setKv('owner_totp_last_counter', totpCheck.matchedCounter, Date.now());
+    } else if (!pinValid) {
       res.status(401).json({ ok: false, error: 'Invalid Owner PIN' });
       return;
     }
@@ -138,7 +162,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     rateLimiter.resetIp(clientIp);
     const token = issueOwnerToken(secret);
     res.setHeader('Set-Cookie', buildOwnerCookieHeader(token, isRequestSecure(req)));
-    res.json({ ok: true, authenticated: true });
+    res.json({ ok: true, authenticated: true, totpEnabled: totpRequired });
   });
 
   router.post('/auth/logout', (req: Request, res: Response) => {

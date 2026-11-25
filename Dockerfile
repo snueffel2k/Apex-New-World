@@ -12,6 +12,7 @@ RUN npm ci
 
 COPY tsconfig.json vite.config.ts index.html server.ts ./
 COPY src ./src
+COPY scripts ./scripts
 RUN npm run build
 
 FROM node:22-slim AS runner
@@ -29,6 +30,7 @@ COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/server.ts ./
 COPY --from=builder --chown=node:node /app/src/server ./src/server
 COPY --from=builder --chown=node:node /app/src/shared ./src/shared
+COPY --from=builder --chown=node:node /app/scripts ./scripts
 
 USER node
 EXPOSE 3000

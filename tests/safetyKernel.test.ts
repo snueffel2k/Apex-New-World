@@ -19,14 +19,21 @@ import {
   SymbolOrderMutex,
 } from '../src/server/execution/safetyKernel.ts';
 import {
+  base32Decode,
+  base32Encode,
+  buildOtpAuthUri,
   buildOwnerCookieHeader,
+  computeTotpCode,
   DualPinRateLimiter,
+  generateTotpSecret,
   hasPathTraversal,
   isSameOriginForCookieMutation,
   issueOwnerToken,
+  isTotpSecretConfigured,
   parseCookieValue,
   verifyOwnerToken,
   verifyPinConstantTime,
+  verifyTotpCode,
 } from '../src/server/execution/ownerPinAuth.ts';
 
 test('SymbolOrderMutex enforces per-symbol lock and releases on error', async () => {
@@ -675,4 +682,39 @@ test('ownerPinAuth verifies PIN constant-time, enforces dual rate limiter, SameS
   assert.equal(hasPathTraversal('/../etc/passwd'), true);
   assert.equal(hasPathTraversal('/%2e%2e/secret'), true);
   assert.equal(hasPathTraversal('/foo\\bar'), true);
+});
+
+test('TOTP 2FA matches RFC 6238 SHA-1 test vectors, builds Google Authenticator URI, and blocks replay', () => {
+  // RFC 6238 / RFC 4226 SHA-1 secret: ASCII "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+  const rfcSecret = base32Encode(Buffer.from('12345678901234567890', 'ascii'));
+  assert.equal(rfcSecret, 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+  assert.equal(base32Decode(rfcSecret)?.toString('ascii'), '12345678901234567890');
+
+  // RFC 6238 Table 1 (6-digit truncation of SHA-1): t=59s (counter=1) -> 287082, t=1111111109s (counter=37037036) -> 081804
+  assert.equal(computeTotpCode(rfcSecret, 1), '287082');
+  assert.equal(computeTotpCode(rfcSecret, Math.floor(1111111109 / 30)), '081804');
+
+  const generated = generateTotpSecret(20);
+  assert.equal(isTotpSecretConfigured(generated), true);
+  assert.equal(isTotpSecretConfigured(''), false);
+  assert.equal(isTotpSecretConfigured('REPLACE_WITH_TOTP_SECRET'), false);
+  assert.equal(isTotpSecretConfigured('NOT!VALID!BASE32'), false);
+
+  const uri = buildOtpAuthUri({ secret: generated });
+  assert.match(uri, /^otpauth:\/\/totp\/Apex%20v7%20Pure%20Quant:owner\?secret=[A-Z2-7]+&issuer=Apex%20v7%20Pure%20Quant&algorithm=SHA1&digits=6&period=30$/);
+
+  const nowMs = 1_764_000_000_000;
+  const counter = Math.floor(nowMs / 1000 / 30);
+  const validCode = computeTotpCode(generated, counter);
+
+  const okCheck = verifyTotpCode(validCode, generated, { nowMs });
+  assert.equal(okCheck.valid, true);
+  assert.equal(okCheck.matchedCounter, counter);
+
+  // Replay of same code with lastUsedCounter === counter must be rejected
+  const replayCheck = verifyTotpCode(validCode, generated, { nowMs, lastUsedCounter: counter });
+  assert.equal(replayCheck.valid, false);
+
+  // Wrong code rejected
+  assert.equal(verifyTotpCode('000000', generated, { nowMs }).valid, false);
 });
