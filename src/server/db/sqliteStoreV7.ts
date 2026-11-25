@@ -338,6 +338,13 @@ export class SqliteStoreV7 {
     return row ? this.mapOrderRow(row) : null;
   }
 
+  public getOrderBySignalId(signalId: string): OrderRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM orders WHERE signal_id = ? ORDER BY created_at_ms DESC LIMIT 1')
+      .get(signalId) as Record<string, unknown> | undefined;
+    return row ? this.mapOrderRow(row) : null;
+  }
+
   public getPendingOrders(mode?: ExecutionMode): OrderRecord[] {
     const rows = mode
       ? (this.db

@@ -54,9 +54,18 @@ export interface BybitOpenOrderItem {
   cumExecQty: number;
   avgPrice: number;
   orderStatus: string;
+  rejectReason?: string;
   timeInForce: string;
   createdTime: number;
   updatedTime: number;
+}
+
+export interface BybitTickerBbo {
+  symbol: string;
+  bid1Price: number;
+  ask1Price: number;
+  lastPrice: number;
+  markPrice: number;
 }
 
 export interface BybitClosedPnlItem {
@@ -650,6 +659,7 @@ export class BybitV5Client {
           cumExecQty: parseBybitNumber(o.cumExecQty) ?? 0,
           avgPrice: parseBybitNumber(o.avgPrice) ?? 0,
           orderStatus: String(o.orderStatus ?? ''),
+          rejectReason: typeof o.rejectReason === 'string' && o.rejectReason ? o.rejectReason : undefined,
           timeInForce: String(o.timeInForce ?? ''),
           createdTime: parseBybitNumber(o.createdTime) ?? 0,
           updatedTime: parseBybitNumber(o.updatedTime) ?? 0,
@@ -663,6 +673,29 @@ export class BybitV5Client {
     }
 
     return items;
+  }
+
+  public async getTickerBbo(symbol: string): Promise<BybitTickerBbo | null> {
+    const res = await this.rawRequest<{ list?: Array<Record<string, unknown>> }>(
+      'GET',
+      '/v5/market/tickers',
+      { category: 'linear', symbol },
+      false
+    );
+    const item = res.result?.list?.[0];
+    if (!item) return null;
+    const bid1Price = parseBybitPositiveNumber(item.bid1Price) ?? 0;
+    const ask1Price = parseBybitPositiveNumber(item.ask1Price) ?? 0;
+    const lastPrice = parseBybitPositiveNumber(item.lastPrice) ?? 0;
+    const markPrice = parseBybitPositiveNumber(item.markPrice) ?? 0;
+    if (bid1Price <= 0 || ask1Price <= 0) return null;
+    return {
+      symbol: String(item.symbol ?? symbol),
+      bid1Price,
+      ask1Price,
+      lastPrice,
+      markPrice,
+    };
   }
 
   public async getClosedPnl(

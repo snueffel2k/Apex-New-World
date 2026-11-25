@@ -9,6 +9,7 @@ import {
 } from '../src/server/execution/bybitV5Client.ts';
 import {
   checkPortfolioSlots,
+  clampPostOnlyLimitToBbo,
   ExecutionEngineV7,
   rankCandidates,
 } from '../src/server/execution/executionEngineV7.ts';
@@ -759,4 +760,190 @@ test('Hourly scan delay helper targets XX:00:05 UTC and ntfy is a safe no-op whe
 
   const sent = await sendNtfyNotification({ topic: '', title: 'Test', message: 'No-op' });
   assert.equal(sent, false);
+});
+
+test('BBO Maker-Clamp improves entry without chasing, enforces Drift Guard, and retries volatile EC_PostOnlyWillTakeLiquidity', async () => {
+  // 1. SHORT: price ticked UP (better short entry!) -> clamps to ask1Price instead of crossing book
+  const shortBetter = clampPostOnlyLimitToBbo({
+    signalLimitPrice: 92.87,
+    slPrice: 96.11,
+    side: 'SHORT',
+    tickSize: 0.01,
+    bid1Price: 92.95,
+    ask1Price: 92.96,
+  });
+  assert.equal(shortBetter.ok, true);
+  if (shortBetter.ok) {
+    assert.equal(shortBetter.limitPrice, 92.96);
+    assert.equal(shortBetter.clampedToBbo, true);
+  }
+
+  // 2. SHORT: price already dropped away -> stays at signalLimitPrice (ZERO chasing!)
+  const shortNoChase = clampPostOnlyLimitToBbo({
+    signalLimitPrice: 92.87,
+    slPrice: 96.11,
+    side: 'SHORT',
+    tickSize: 0.01,
+    bid1Price: 92.4,
+    ask1Price: 92.41,
+  });
+  assert.equal(shortNoChase.ok, true);
+  if (shortNoChase.ok) {
+    assert.equal(shortNoChase.limitPrice, 92.87);
+    assert.equal(shortNoChase.clampedToBbo, false);
+  }
+
+  // 3. LONG: price dipped (better long entry!) -> clamps to bid1Price
+  const longBetter = clampPostOnlyLimitToBbo({
+    signalLimitPrice: 100.0,
+    slPrice: 96.0,
+    side: 'LONG',
+    tickSize: 0.01,
+    bid1Price: 99.85,
+    ask1Price: 99.86,
+  });
+  assert.equal(longBetter.ok, true);
+  if (longBetter.ok) {
+    assert.equal(longBetter.limitPrice, 99.85);
+    assert.equal(longBetter.clampedToBbo, true);
+  }
+
+  // 4. Drift Guard: price moved > 50% toward SL -> aborts instead of entering next to stop
+  const tooCloseToSl = clampPostOnlyLimitToBbo({
+    signalLimitPrice: 92.87,
+    slPrice: 96.11, // dist = 3.24 -> 50% drift = 94.49
+    side: 'SHORT',
+    tickSize: 0.01,
+    bid1Price: 94.9,
+    ask1Price: 94.91,
+  });
+  assert.equal(tooCloseToSl.ok, false);
+  if (!tooCloseToSl.ok) {
+    assert.match(tooCloseToSl.reason, /ENTRY_DRIFT_TOWARD_SL/);
+  }
+
+  // 5. Full AUTO_LIVE volatile market test: attempt 0 gets EC_PostOnlyWillTakeLiquidity, attempt 1 succeeds with +1 tick buffer
+  const store = new SqliteStoreV7(':memory:');
+  const createPrices: string[] = [];
+  let tickerCall = 0;
+  let createAttempt = 0;
+  const orderStatuses = new Map<string, { orderId: string; status: string; rejectReason?: string }>();
+
+  const transport: BybitTransport = async (req) => {
+    const url = new URL(req.url);
+    const body = req.body ? (JSON.parse(req.body) as Record<string, unknown>) : {};
+    const jsonOk = (result: Record<string, unknown>) => ({
+      statusCode: 200,
+      body: JSON.stringify({ retCode: 0, retMsg: 'OK', result }),
+    });
+
+    if (url.pathname === '/v5/account/info') {
+      return jsonOk({ marginMode: 'ISOLATED_MARGIN', unifiedMarginStatus: 6 });
+    }
+    if (url.pathname === '/v5/position/set-leverage') return jsonOk({});
+    if (url.pathname === '/v5/market/instruments-info') {
+      return jsonOk({
+        list: [
+          {
+            symbol: 'AAVEUSDT',
+            lotSizeFilter: { minOrderQty: '0.01', qtyStep: '0.01', minNotionalValue: '5' },
+            priceFilter: { tickSize: '0.01' },
+            leverageFilter: { maxLeverage: '10' },
+          },
+        ],
+      });
+    }
+    if (url.pathname === '/v5/market/tickers') {
+      tickerCall++;
+      // Price moves up slightly between attempt 0 and attempt 1
+      const bid = tickerCall === 1 ? '92.95' : '93.02';
+      const ask = tickerCall === 1 ? '92.96' : '93.03';
+      return jsonOk({
+        list: [{ symbol: 'AAVEUSDT', bid1Price: bid, ask1Price: ask, lastPrice: ask, markPrice: ask }],
+      });
+    }
+    if (url.pathname === '/v5/order/create') {
+      createAttempt++;
+      const orderId = `ord_${createAttempt}`;
+      const linkId = String(body.orderLinkId);
+      createPrices.push(String(body.price));
+      if (createAttempt === 1) {
+        orderStatuses.set(linkId, {
+          orderId,
+          status: 'Cancelled',
+          rejectReason: 'EC_PostOnlyWillTakeLiquidity',
+        });
+      } else {
+        orderStatuses.set(linkId, { orderId, status: 'New' });
+      }
+      return jsonOk({ orderId, orderLinkId: linkId });
+    }
+    if (url.pathname === '/v5/order/realtime') {
+      const linkId = url.searchParams.get('orderLinkId') ?? '';
+      const entry = orderStatuses.get(linkId);
+      return jsonOk({
+        list: entry
+          ? [
+              {
+                orderId: entry.orderId,
+                orderLinkId: linkId,
+                symbol: 'AAVEUSDT',
+                side: 'Sell',
+                orderType: 'Limit',
+                price: createPrices[createPrices.length - 1],
+                qty: '1.85',
+                leavesQty: entry.status === 'New' ? '1.85' : '0',
+                cumExecQty: '0',
+                avgPrice: '0',
+                orderStatus: entry.status,
+                rejectReason: entry.rejectReason ?? '',
+                timeInForce: 'PostOnly',
+                createdTime: String(Date.now()),
+                updatedTime: String(Date.now()),
+              },
+            ]
+          : [],
+      });
+    }
+    return jsonOk({ list: [] });
+  };
+
+  const client = new BybitV5Client({ apiKey: 'k', apiSecret: 's', transport, retryDelayMs: 0 });
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
+    riskPct: 2.0,
+  };
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+
+  const sig = makeSignal({
+    id: 'AAVEUSDT_1795575600000_H-BEAR',
+    symbol: 'AAVEUSDT',
+    action: 'SHORT',
+    setupName: 'H-BEAR',
+    entryPrice: 92.87,
+    swing16SlPrice: 96.11,
+    slDistPct: 3.49,
+  });
+
+  const outcome = await engine.placeOneShotPostOnlyEntry({
+    signal: sig,
+    equityUsd: 300,
+    nowMs: 1_795_575_605_000,
+    postOnlyVerifyDelayMs: 0,
+  });
+  assert.equal(outcome.placed, true);
+  assert.deepEqual(createPrices, ['92.96', '93.04']); // Attempt 0: ask 92.96; Attempt 1: ask 93.03 + 1 tick = 93.04
+  assert.equal(outcome.order?.limitPrice, 93.04);
+
+  // Deduplication prevents re-placing the same signal even though retry used _r1 orderLinkId
+  const dup = await engine.placeOneShotPostOnlyEntry({
+    signal: sig,
+    equityUsd: 300,
+    nowMs: 1_795_575_660_000,
+    postOnlyVerifyDelayMs: 0,
+  });
+  assert.equal(dup.placed, false);
+  store.close();
 });

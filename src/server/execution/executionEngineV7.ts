@@ -124,6 +124,97 @@ export function roundLimitToMakerSide(
   return Number((ticks * tickSize).toFixed(decimals));
 }
 
+export type BboClampResult =
+  | {
+      ok: true;
+      limitPrice: number;
+      clampedToBbo: boolean;
+    }
+  | {
+      ok: false;
+      reason: string;
+    };
+
+/**
+ * Clamps a PostOnly limit price to the passive Maker side of live BBO WITHOUT ever chasing:
+ * - SHORT: `max(signalLimitPrice, ask1Price + extraMakerTicks * tickSize)` (only improves entry upwards)
+ * - LONG:  `min(signalLimitPrice, bid1Price - extraMakerTicks * tickSize)` (only improves entry downwards)
+ * Rejects if price drifted too far toward SL (> 50% of original SL distance consumed, or < 1.0% SL remaining).
+ */
+export function clampPostOnlyLimitToBbo(params: {
+  signalLimitPrice: number;
+  slPrice: number;
+  side: SignalDirection;
+  tickSize: number;
+  bid1Price: number;
+  ask1Price: number;
+  extraMakerTicks?: number;
+  maxDriftTowardSlFraction?: number;
+  minRemainingSlDistPct?: number;
+}): BboClampResult {
+  const { signalLimitPrice, slPrice, side, tickSize, bid1Price, ask1Price } = params;
+  const extraTicks = Math.max(0, Math.floor(params.extraMakerTicks ?? 0));
+  const maxDriftFrac = params.maxDriftTowardSlFraction ?? 0.5;
+  const minSlPct = params.minRemainingSlDistPct ?? 1.0;
+
+  if (
+    !Number.isFinite(bid1Price) ||
+    bid1Price <= 0 ||
+    !Number.isFinite(ask1Price) ||
+    ask1Price <= 0
+  ) {
+    return { ok: true, limitPrice: signalLimitPrice, clampedToBbo: false };
+  }
+
+  const origSlDist = Math.abs(signalLimitPrice - slPrice);
+  let target = signalLimitPrice;
+  let clampedToBbo = false;
+
+  if (side === 'SHORT') {
+    const makerFloor = roundLimitToMakerSide(ask1Price + extraTicks * tickSize, 'SHORT', tickSize);
+    if (makerFloor > signalLimitPrice + 1e-12) {
+      target = makerFloor;
+      clampedToBbo = true;
+    }
+    if (target >= slPrice - 3 * tickSize) {
+      return {
+        ok: false,
+        reason: `ENTRY_DRIFT_TOWARD_SL: SHORT BBO ${target} breached/too close to SL ${slPrice}`,
+      };
+    }
+  } else {
+    const makerCeiling = roundLimitToMakerSide(
+      Math.max(tickSize, bid1Price - extraTicks * tickSize),
+      'LONG',
+      tickSize
+    );
+    if (makerCeiling < signalLimitPrice - 1e-12) {
+      target = makerCeiling;
+      clampedToBbo = true;
+    }
+    if (target <= slPrice + 3 * tickSize) {
+      return {
+        ok: false,
+        reason: `ENTRY_DRIFT_TOWARD_SL: LONG BBO ${target} breached/too close to SL ${slPrice}`,
+      };
+    }
+  }
+
+  if (clampedToBbo && origSlDist > 0) {
+    const remainingSlDist = Math.abs(target - slPrice);
+    const consumedFrac = 1 - remainingSlDist / origSlDist;
+    const remainingSlPct = (remainingSlDist / target) * 100;
+    if (consumedFrac > maxDriftFrac || remainingSlPct < minSlPct) {
+      return {
+        ok: false,
+        reason: `ENTRY_DRIFT_TOWARD_SL: price drifted ${(consumedFrac * 100).toFixed(1)}% toward SL (remaining SL ${remainingSlPct.toFixed(2)}%)`,
+      };
+    }
+  }
+
+  return { ok: true, limitPrice: target, clampedToBbo };
+}
+
 export function filterClosedBars(
   bars: readonly OhlcvBar[],
   intervalMs: number,
@@ -699,13 +790,13 @@ export class ExecutionEngineV7 {
     for (const candidate of rankedCandidates) {
       const sig = candidate.signal;
       const orderLinkId = buildV7OrderLinkId(sig.id);
-      if (this.store.getOrderByLinkId(orderLinkId)) {
+      if (this.store.getOrderByLinkId(orderLinkId) || this.store.getOrderBySignalId(sig.id)) {
         outcomes.push({
           signalId: sig.id,
           symbol: sig.symbol,
           action: sig.action,
           placed: false,
-          reason: `Duplicate orderLinkId ${orderLinkId}`,
+          reason: `Duplicate order for signal ${sig.id}`,
         });
         continue;
       }
@@ -787,11 +878,13 @@ export class ExecutionEngineV7 {
     nowMs?: number;
     config?: RuntimeConfig;
     instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
+    postOnlyVerifyDelayMs?: number;
   }): Promise<OrderPlacementOutcome> {
     const { signal, equityUsd } = params;
     const nowMs = params.nowMs ?? Date.now();
     const config = params.config ?? this.getConfig();
-    const orderLinkId = buildV7OrderLinkId(signal.id);
+    const baseOrderLinkId = buildV7OrderLinkId(signal.id);
+    const verifyDelayMs = Math.max(0, params.postOnlyVerifyDelayMs ?? 150);
 
     if (
       config.executionMode === 'AUTO_LIVE' &&
@@ -809,14 +902,13 @@ export class ExecutionEngineV7 {
     }
 
     return this.symbolMutex.withLock(signal.symbol, async () => {
-      const existingOrder = this.store.getOrderByLinkId(orderLinkId);
-      if (existingOrder) {
+      if (this.store.getOrderByLinkId(baseOrderLinkId) || this.store.getOrderBySignalId(signal.id)) {
         return {
           signalId: signal.id,
           symbol: signal.symbol,
           action: signal.action,
           placed: false,
-          reason: `Duplicate orderLinkId ${orderLinkId}`,
+          reason: `Duplicate orderLinkId ${baseOrderLinkId}`,
         };
       }
 
@@ -825,10 +917,11 @@ export class ExecutionEngineV7 {
         params.instrumentOverrides
       );
       const tickSize = resolveTickSize(instrument, signal.entryPrice);
-      const limitPrice = roundLimitToMakerSide(signal.entryPrice, signal.action, tickSize);
+      const signalLimitPrice = roundLimitToMakerSide(signal.entryPrice, signal.action, tickSize);
       const slPrice = roundToTick(signal.swing16SlPrice, tickSize);
 
-      const sizing = computeOneShotSizing({
+      let limitPrice = signalLimitPrice;
+      let sizing = computeOneShotSizing({
         equityUsd,
         riskPct: config.riskPct,
         maxRiskPct: config.maxRiskPct,
@@ -848,6 +941,155 @@ export class ExecutionEngineV7 {
         };
       }
 
+      let activeOrderLinkId = baseOrderLinkId;
+      let bybitOrderId: string | null = null;
+
+      if (config.executionMode === 'AUTO_LIVE') {
+        const maxPostOnlyAttempts = 3; // initial + up to 2 volatile-market reprices
+        let lastPreparedLeverage = 0;
+        let marginEnsured = false;
+
+        for (let attempt = 0; attempt < maxPostOnlyAttempts; attempt++) {
+          // Fetch fresh live BBO and clamp strictly to passive Maker side (never chasing!)
+          try {
+            const bbo = await this.client.getTickerBbo(signal.symbol);
+            if (bbo) {
+              const clamped = clampPostOnlyLimitToBbo({
+                signalLimitPrice,
+                slPrice,
+                side: signal.action,
+                tickSize,
+                bid1Price: bbo.bid1Price,
+                ask1Price: bbo.ask1Price,
+                extraMakerTicks: attempt,
+              });
+              if (!clamped.ok) {
+                return {
+                  signalId: signal.id,
+                  symbol: signal.symbol,
+                  action: signal.action,
+                  placed: false,
+                  reason: clamped.reason,
+                };
+              }
+              limitPrice = clamped.limitPrice;
+            }
+          } catch {
+            // If public ticker lookup fails transiently, keep current limitPrice
+          }
+
+          sizing = computeOneShotSizing({
+            equityUsd,
+            riskPct: config.riskPct,
+            maxRiskPct: config.maxRiskPct,
+            entryPrice: limitPrice,
+            slPrice,
+            instrument,
+            availableBalanceUsd: params.availableBalanceUsd,
+          });
+          if (!sizing.ok) {
+            return {
+              signalId: signal.id,
+              symbol: signal.symbol,
+              action: signal.action,
+              placed: false,
+              reason: sizing.reason,
+            };
+          }
+
+          if (!marginEnsured) {
+            await ensureIsolatedMarginFailClosed(this.client, signal.symbol, sizing.leverage);
+            marginEnsured = true;
+          }
+          if (sizing.leverage !== lastPreparedLeverage) {
+            await this.client.setLeverage(signal.symbol, sizing.leverage);
+            lastPreparedLeverage = sizing.leverage;
+          }
+
+          activeOrderLinkId =
+            attempt === 0 ? baseOrderLinkId : buildV7OrderLinkId(`${signal.id}_r${attempt}`);
+
+          try {
+            const placed = await this.client.placePostOnlyLimitOrder({
+              symbol: signal.symbol,
+              side: signal.action === 'LONG' ? 'Buy' : 'Sell',
+              qty: formatFixedDecimal(sizing.qty, instrument.qtyStep),
+              price: formatFixedDecimal(limitPrice, tickSize),
+              orderLinkId: activeOrderLinkId,
+              stopLoss: formatFixedDecimal(slPrice, tickSize),
+              positionIdx: 0,
+            });
+            bybitOrderId = placed.orderId || null;
+          } catch (err) {
+            // P1-3: Handle 110072 duplicate orderLinkId after retryable socket timeout
+            if (err instanceof BybitApiError && err.retCode === 110072) {
+              const existingOnExchange = await this.client.getOpenOrders(signal.symbol, {
+                openOnly: 0,
+                orderLinkId: activeOrderLinkId,
+              });
+              const matched =
+                existingOnExchange.find((o) => o.orderLinkId === activeOrderLinkId) ??
+                (
+                  await this.client.getOpenOrders(signal.symbol, {
+                    openOnly: 1,
+                    orderLinkId: activeOrderLinkId,
+                  })
+                ).find((o) => o.orderLinkId === activeOrderLinkId);
+              if (matched) {
+                bybitOrderId = matched.orderId || null;
+              } else {
+                throw err;
+              }
+            } else {
+              throw err;
+            }
+          }
+
+          // Check whether Bybit immediately auto-cancelled the PostOnly order due to volatile price tick
+          if (verifyDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
+          }
+          let postOnlyRejected = false;
+          let rejectReasonText = '';
+          try {
+            const statusList = await this.client.getOpenOrders(signal.symbol, {
+              openOnly: 1,
+              orderLinkId: activeOrderLinkId,
+            });
+            const statusItem = statusList.find(
+              (o) =>
+                o.orderLinkId === activeOrderLinkId ||
+                (bybitOrderId !== null && o.orderId === bybitOrderId)
+            );
+            if (
+              statusItem &&
+              statusItem.cumExecQty <= 0 &&
+              (statusItem.orderStatus === 'Cancelled' || statusItem.orderStatus === 'Rejected') &&
+              statusItem.rejectReason === 'EC_PostOnlyWillTakeLiquidity'
+            ) {
+              postOnlyRejected = true;
+              rejectReasonText = statusItem.rejectReason;
+            }
+          } catch {
+            // Verification lookup is best-effort; reconciler handles subsequent tracking
+          }
+
+          if (!postOnlyRejected) {
+            break;
+          }
+
+          if (attempt === maxPostOnlyAttempts - 1) {
+            return {
+              signalId: signal.id,
+              symbol: signal.symbol,
+              action: signal.action,
+              placed: false,
+              reason: `POST_ONLY_REJECTED_AFTER_${maxPostOnlyAttempts}_ATTEMPTS (${rejectReasonText})`,
+            };
+          }
+        }
+      }
+
       const trailingStopDist = roundToTick(config.trailR * sizing.slAbsDist, tickSize);
       const activationPrice = roundToTick(
         signal.action === 'LONG'
@@ -856,47 +1098,9 @@ export class ExecutionEngineV7 {
         tickSize
       );
 
-      let bybitOrderId: string | null = null;
-      if (config.executionMode === 'AUTO_LIVE') {
-        await ensureIsolatedMarginFailClosed(this.client, signal.symbol, sizing.leverage);
-        await this.client.setLeverage(signal.symbol, sizing.leverage);
-        try {
-          const placed = await this.client.placePostOnlyLimitOrder({
-            symbol: signal.symbol,
-            side: signal.action === 'LONG' ? 'Buy' : 'Sell',
-            qty: formatFixedDecimal(sizing.qty, instrument.qtyStep),
-            price: formatFixedDecimal(limitPrice, tickSize),
-            orderLinkId,
-            stopLoss: formatFixedDecimal(slPrice, tickSize),
-            positionIdx: 0,
-          });
-          bybitOrderId = placed.orderId || null;
-        } catch (err) {
-          // P1-3: Handle 110072 duplicate orderLinkId after retryable socket timeout
-          if (err instanceof BybitApiError && err.retCode === 110072) {
-            const existingOnExchange = await this.client.getOpenOrders(signal.symbol, {
-              openOnly: 0,
-              orderLinkId,
-            });
-            const matched =
-              existingOnExchange.find((o) => o.orderLinkId === orderLinkId) ??
-              (await this.client.getOpenOrders(signal.symbol, { openOnly: 1, orderLinkId })).find(
-                (o) => o.orderLinkId === orderLinkId
-              );
-            if (matched) {
-              bybitOrderId = matched.orderId || null;
-            } else {
-              throw err;
-            }
-          } else {
-            throw err;
-          }
-        }
-      }
-
       const order: OrderRecord = {
-        id: `ord_${orderLinkId}`,
-        orderLinkId,
+        id: `ord_${activeOrderLinkId}`,
+        orderLinkId: activeOrderLinkId,
         bybitOrderId,
         signalId: signal.id,
         symbol: signal.symbol,

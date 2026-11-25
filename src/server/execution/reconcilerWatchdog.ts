@@ -1074,11 +1074,29 @@ export class ReconcilerWatchdog {
           return;
         }
 
+        let cancelReason = 'EXTERNAL_CANCEL_OR_REJECT';
+        try {
+          const history = await this.client.getOpenOrders(order.symbol, {
+            openOnly: 1,
+            orderLinkId: order.orderLinkId,
+          });
+          const histMatch = history.find(
+            (o) =>
+              o.orderLinkId === order.orderLinkId ||
+              (order.bybitOrderId !== null && o.orderId === order.bybitOrderId)
+          );
+          if (histMatch?.rejectReason) {
+            cancelReason = `BYBIT_REJECT:${histMatch.rejectReason}`;
+          }
+        } catch {
+          // Best-effort forensic enrichment
+        }
+
         this.store.updateOrderStatus({
           orderLinkId: order.orderLinkId,
           status: 'CANCELLED',
           updatedAtMs: nowMs,
-          cancelReason: 'EXTERNAL_CANCEL_OR_REJECT',
+          cancelReason,
         });
       });
     }
