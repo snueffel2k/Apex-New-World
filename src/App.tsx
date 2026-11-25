@@ -19,6 +19,7 @@ export default function App() {
   const [state, setState] = useState<ApiStateResponse | null>(null);
   const [positions, setPositions] = useState<ApiPositionsResponse | null>(null);
   const [signals, setSignals] = useState<PureSignalV7[]>([]);
+  const [rejectedSignals, setRejectedSignals] = useState<PureSignalV7[]>([]);
   const [authenticated, setAuthenticated] = useState(false);
   const [authConfigured, setAuthConfigured] = useState(true);
   const [totpEnabled, setTotpEnabled] = useState(false);
@@ -47,8 +48,13 @@ export default function App() {
       if (stateRes.ok) setState((await stateRes.json()) as ApiStateResponse);
       if (posRes.ok) setPositions((await posRes.json()) as ApiPositionsResponse);
       if (sigRes.ok) {
-        const data = (await sigRes.json()) as { ok: boolean; signals: PureSignalV7[] };
+        const data = (await sigRes.json()) as {
+          ok: boolean;
+          signals: PureSignalV7[];
+          rejectedSignals?: PureSignalV7[];
+        };
         setSignals(data.signals ?? []);
+        setRejectedSignals(data.rejectedSignals ?? []);
       }
       if (authRes.ok) {
         const authData = (await authRes.json()) as {
@@ -332,7 +338,9 @@ export default function App() {
           <ScannerForensicsTab
             breadth={state?.breadth ?? null}
             signals={signals}
+            rejectedSignals={rejectedSignals}
             positions={positions}
+            lastScanAtMs={state?.lastScanAtMs ?? null}
             authenticated={authenticated}
             onTriggerScan={handleTriggerScan}
             onOpenPinModal={() => setPinModalOpen(true)}

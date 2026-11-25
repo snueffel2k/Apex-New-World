@@ -555,6 +555,7 @@ export class ExecutionEngineV7 {
           htfSuperTrendAtrPeriod: config.htfSuperTrendAtrPeriod,
           htfAdxThreshold: config.htfAdxThreshold,
           wt1Threshold: config.wt1Threshold,
+          includeRejected: true,
         },
       });
       for (const sig of found) {

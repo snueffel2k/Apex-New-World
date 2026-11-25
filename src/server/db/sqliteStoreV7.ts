@@ -205,10 +205,17 @@ export class SqliteStoreV7 {
     });
   }
 
-  public getRecentSignals(limit = 100): PureSignalV7[] {
-    const rows = this.db
-      .prepare('SELECT payload_json FROM signals ORDER BY entry_ts_ms DESC, created_at_ms DESC LIMIT ?')
-      .all(limit) as Array<{ payload_json: string }>;
+  public getRecentSignals(
+    limit = 100,
+    passesFilter: 'PASSED' | 'REJECTED' | 'ALL' = 'ALL'
+  ): PureSignalV7[] {
+    const sql =
+      passesFilter === 'PASSED'
+        ? 'SELECT payload_json FROM signals WHERE passes_e1_pure = 1 ORDER BY entry_ts_ms DESC, created_at_ms DESC LIMIT ?'
+        : passesFilter === 'REJECTED'
+          ? 'SELECT payload_json FROM signals WHERE passes_e1_pure = 0 ORDER BY entry_ts_ms DESC, created_at_ms DESC LIMIT ?'
+          : 'SELECT payload_json FROM signals ORDER BY entry_ts_ms DESC, created_at_ms DESC LIMIT ?';
+    const rows = this.db.prepare(sql).all(limit) as Array<{ payload_json: string }>;
     return rows.map((row) => JSON.parse(row.payload_json) as PureSignalV7);
   }
 
@@ -353,6 +360,17 @@ export class SqliteStoreV7 {
       : (this.db
           .prepare("SELECT * FROM orders WHERE status = 'PENDING_LIMIT' ORDER BY created_at_ms ASC")
           .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapOrderRow(r));
+  }
+
+  public getRecentOrders(limit = 50, mode?: ExecutionMode): OrderRecord[] {
+    const rows = mode
+      ? (this.db
+          .prepare('SELECT * FROM orders WHERE mode = ? ORDER BY created_at_ms DESC LIMIT ?')
+          .all(mode, limit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM orders ORDER BY created_at_ms DESC LIMIT ?')
+          .all(limit) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapOrderRow(r));
   }
 

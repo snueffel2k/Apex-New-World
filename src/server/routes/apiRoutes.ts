@@ -305,6 +305,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       openPositions: deps.store.getOpenPositions(modeFilter),
       closedPositions: deps.store.getClosedPositions(100, modeFilter),
       pendingOrders: deps.store.getPendingOrders(modeFilter),
+      recentOrders: deps.store.getRecentOrders(50, modeFilter),
     };
     res.json(payload);
   });
@@ -314,7 +315,8 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(300, Math.floor(rawLimit))) : 120;
     res.json({
       ok: true,
-      signals: deps.store.getRecentSignals(limit),
+      signals: deps.store.getRecentSignals(limit, 'PASSED'),
+      rejectedSignals: deps.store.getRecentSignals(limit, 'REJECTED'),
     });
   });
 

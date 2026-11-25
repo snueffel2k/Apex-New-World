@@ -1,14 +1,18 @@
-import { RefreshCw, Radar, Table2 } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { ArrowDownUp, ClipboardList, Filter, Radar, RefreshCw, Table2 } from 'lucide-react';
 import type {
   ApiPositionsResponse,
   BreadthSnapshot,
+  OrderRecord,
   PureSignalV7,
 } from '../shared/types.ts';
 
 interface ScannerForensicsTabProps {
   breadth: BreadthSnapshot | null;
   signals: PureSignalV7[];
+  rejectedSignals: PureSignalV7[];
   positions: ApiPositionsResponse | null;
+  lastScanAtMs: number | null;
   authenticated: boolean;
   onTriggerScan: () => Promise<void>;
   onOpenPinModal: () => void;
@@ -26,18 +30,103 @@ function formatPrice(val: number | null | undefined): string {
   return val.toFixed(7);
 }
 
+function formatUtcShort(tsMs: number | null): string {
+  if (!tsMs) return '—';
+  return new Date(tsMs).toISOString().slice(5, 16).replace('T', ' ');
+}
+
+function formatUtcFull(tsMs: number | null): string {
+  if (!tsMs) return '—';
+  return new Date(tsMs).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+function getHeatmapStyle(distPct: number): { backgroundColor: string; borderColor: string } {
+  const clamped = Math.max(-25, Math.min(25, distPct));
+  const intensity = Math.min(1, Math.abs(clamped) / 22);
+  const bgAlpha = 0.1 + intensity * 0.48;
+  const borderAlpha = 0.22 + intensity * 0.58;
+  if (distPct >= 0) {
+    return {
+      backgroundColor: `rgba(16, 185, 129, ${bgAlpha.toFixed(3)})`,
+      borderColor: `rgba(52, 211, 153, ${borderAlpha.toFixed(3)})`,
+    };
+  }
+  return {
+    backgroundColor: `rgba(244, 63, 94, ${bgAlpha.toFixed(3)})`,
+    borderColor: `rgba(251, 113, 133, ${borderAlpha.toFixed(3)})`,
+  };
+}
+
+function formatRejectBadge(reason: string): { label: string; className: string } {
+  if (reason === 'LONDON_SWEEP_WINDOW') {
+    return {
+      label: 'London Sweep (07–13 UTC)',
+      className: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+    };
+  }
+  if (reason.startsWith('HTF_TREND_')) {
+    return {
+      label: reason.replace('HTF_TREND_', '4h ST: ').replace('_NEQ_', ' ≠ '),
+      className: 'border-sky-500/40 bg-sky-500/15 text-sky-300',
+    };
+  }
+  if (reason.startsWith('WT1_SAME_SIDE_FAIL_')) {
+    return {
+      label: `WT1 < 24 (${reason.replace('WT1_SAME_SIDE_FAIL_', '')})`,
+      className: 'border-violet-500/40 bg-violet-500/15 text-violet-300',
+    };
+  }
+  return {
+    label: reason,
+    className: 'border-slate-700 bg-slate-800/80 text-slate-300',
+  };
+}
+
+function orderStatusBadge(status: OrderRecord['status']): string {
+  switch (status) {
+    case 'FILLED':
+      return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300';
+    case 'PENDING_LIMIT':
+      return 'border-amber-500/40 bg-amber-500/15 text-amber-300';
+    case 'EXPIRED':
+      return 'border-slate-600 bg-slate-800 text-slate-300';
+    case 'CANCELLED':
+    case 'REJECTED':
+      return 'border-rose-500/40 bg-rose-500/15 text-rose-300';
+  }
+}
+
 export function ScannerForensicsTab({
   breadth,
   signals,
+  rejectedSignals,
   positions,
+  lastScanAtMs,
   authenticated,
   onTriggerScan,
   onOpenPinModal,
   busyAction,
   scanResult,
 }: ScannerForensicsTabProps) {
+  const [sortByHeat, setSortByHeat] = useState(true);
+  const [signalView, setSignalView] = useState<'passed' | 'rejected'>('passed');
+
   const closed = positions?.closedPositions ?? [];
-  const e1Signals = signals.filter((s) => s.passesE1Pure).slice(0, 20);
+  const recentOrders = positions?.recentOrders ?? [];
+  const e1Signals = signals.filter((s) => s.passesE1Pure).slice(0, 25);
+  const blockedSignals = rejectedSignals.slice(0, 30);
+
+  const heatmapTiles = useMemo(() => {
+    if (!breadth) return [];
+    const enriched = breadth.symbols.map((sym) => {
+      const distPct = sym.ema480 > 0 ? ((sym.close - sym.ema480) / sym.ema480) * 100 : 0;
+      return { ...sym, distPct };
+    });
+    if (sortByHeat) {
+      enriched.sort((a, b) => b.distPct - a.distPct);
+    }
+    return enriched;
+  }, [breadth, sortByHeat]);
 
   return (
     <div className="space-y-5">
@@ -49,7 +138,8 @@ export function ScannerForensicsTab({
             40-Coin Pure Sensor Scanner & Forensik
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Stündlicher Close-Scan (XX:00:05 UTC) · E1_PURE + 4h SuperTrend + Same-Side WT1 ≥ 24
+            Stündlicher Close-Scan (XX:00:05 UTC) · E1_PURE + 4h SuperTrend + Same-Side WT1 ≥ 24 ·{' '}
+            <span className="font-mono text-slate-300">Letzter Scan: {formatUtcFull(lastScanAtMs)}</span>
           </p>
         </div>
         <button
@@ -75,34 +165,59 @@ export function ScannerForensicsTab({
         </div>
       )}
 
-      {/* 40-Coin Universe Matrix */}
+      {/* 40-Coin EMA480 Heatmap */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-100">
-            40-Coin Universe Matrix ({breadth?.symbols.length ?? 0} Symbole · EMA 480)
-          </h3>
-          <span className="font-mono text-xs text-slate-400">Grün = über EMA480 · Rot = darunter</span>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">
+              40-Coin Universe Heatmap ({heatmapTiles.length} Symbole · Abstand zur 20d EMA 480)
+            </h3>
+            <p className="mt-0.5 font-mono text-[11px] text-slate-400">
+              Farbintensität = % Abstand zur EMA 480 · Hover zeigt exakten Close & EMA 480
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <div className="hidden items-center gap-1.5 font-mono text-[10px] text-slate-400 sm:flex">
+              <span className="text-rose-300">-20%</span>
+              <span className="h-2.5 w-24 rounded-full bg-gradient-to-r from-rose-500/80 via-slate-800 to-emerald-500/80 ring-1 ring-slate-700" />
+              <span className="text-emerald-300">+20%</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSortByHeat((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-slate-300 transition hover:border-slate-500"
+            >
+              <ArrowDownUp className="h-3 w-3 text-emerald-400" />
+              {sortByHeat ? 'Sortiert: % Abstand' : 'Sortiert: Standard'}
+            </button>
+          </div>
         </div>
-        {!breadth || breadth.symbols.length === 0 ? (
+        {heatmapTiles.length === 0 ? (
           <div className="py-6 text-center text-xs text-slate-500">Keine Symbol-Daten geladen.</div>
         ) : (
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-8">
-            {breadth.symbols.map((sym) => (
+            {heatmapTiles.map((sym) => (
               <div
                 key={sym.symbol}
-                className={`rounded-lg border px-2.5 py-2 font-mono text-[11px] ${
-                  sym.aboveEma480
-                    ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-200'
-                    : 'border-rose-500/30 bg-rose-950/20 text-rose-200'
-                }`}
+                style={getHeatmapStyle(sym.distPct)}
+                title={`${sym.symbol}\nClose: ${formatPrice(sym.close)}\nEMA 480: ${formatPrice(sym.ema480)}\nAbstand: ${sym.distPct >= 0 ? '+' : ''}${sym.distPct.toFixed(2)}%`}
+                className="rounded-lg border px-2.5 py-2 font-mono text-[11px] transition hover:brightness-125"
               >
-                <div className="flex items-center justify-between font-bold">
+                <div className="flex items-center justify-between font-bold text-slate-100">
                   <span>{sym.symbol.replace('USDT', '')}</span>
                   {sym.isMaj10 && (
-                    <span className="rounded bg-slate-800 px-1 text-[9px] text-sky-300">M10</span>
+                    <span className="rounded bg-slate-950/60 px-1 text-[9px] text-sky-300">M10</span>
                   )}
                 </div>
-                <div className="mt-0.5 truncate text-[10px] text-slate-400">
+                <div
+                  className={`mt-1 text-xs font-bold ${
+                    sym.distPct >= 0 ? 'text-emerald-200' : 'text-rose-200'
+                  }`}
+                >
+                  {sym.distPct >= 0 ? '+' : ''}
+                  {sym.distPct.toFixed(1)}%
+                </div>
+                <div className="mt-0.5 truncate text-[10px] text-slate-300/80">
                   {formatPrice(sym.close)}
                 </div>
               </div>
@@ -111,13 +226,88 @@ export function ScannerForensicsTab({
         )}
       </section>
 
-      {/* Recent E1_PURE Signals */}
+      {/* Signal & Gate Forensics (E1_PURE Passed vs. Intercepted/Blocked) */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <h3 className="mb-3 text-sm font-semibold text-slate-100">
-          Letzte E1_PURE Signale ({e1Signals.length})
-        </h3>
-        {e1Signals.length === 0 ? (
-          <div className="py-4 text-center text-xs text-slate-500">Noch keine E1_PURE Signale gespeichert.</div>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <Filter className="h-4 w-4 text-emerald-400" />
+            Signal- & Gate-Forensik
+          </h3>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSignalView('passed')}
+              className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-semibold transition ${
+                signalView === 'passed'
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                  : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              E1_PURE Freigegeben ({e1Signals.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSignalView('rejected')}
+              className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-semibold transition ${
+                signalView === 'rejected'
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                  : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Abgefangen / Geblockt ({blockedSignals.length})
+            </button>
+          </div>
+        </div>
+
+        {signalView === 'passed' ? (
+          e1Signals.length === 0 ? (
+            <div className="py-4 text-center text-xs text-slate-500">
+              Noch keine freigegebenen E1_PURE Signale gespeichert.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left font-mono text-xs">
+                <thead className="border-b border-slate-800 text-[11px] text-slate-400">
+                  <tr>
+                    <th className="py-2 pr-3">Zeit (UTC)</th>
+                    <th className="py-2 pr-3">Symbol</th>
+                    <th className="py-2 pr-3">Setup</th>
+                    <th className="py-2 pr-3">4h ST</th>
+                    <th className="py-2 pr-3">WT1</th>
+                    <th className="py-2 pr-3">Entry</th>
+                    <th className="py-2 pr-3">Swing16 SL</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {e1Signals.map((sig) => (
+                    <tr key={sig.id} className="text-slate-200">
+                      <td className="py-2 pr-3 text-slate-400">{formatUtcShort(sig.entryTsMs)}</td>
+                      <td className="py-2 pr-3 font-bold">{sig.symbol}</td>
+                      <td className="py-2 pr-3">
+                        <span
+                          className={
+                            sig.action === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
+                          }
+                        >
+                          {sig.action} ({sig.setupName})
+                        </span>
+                      </td>
+                      <td className="py-2 pr-3">{sig.htfTrend}</td>
+                      <td className="py-2 pr-3">{sig.wt1.toFixed(1)}</td>
+                      <td className="py-2 pr-3">{formatPrice(sig.entryPrice)}</td>
+                      <td className="py-2 pr-3 text-rose-300">
+                        {formatPrice(sig.swing16SlPrice)} ({sig.slDistPct.toFixed(2)}%)
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : blockedSignals.length === 0 ? (
+          <div className="py-4 text-center text-xs text-slate-500">
+            Noch keine abgefangenen Signale protokolliert — starte einen Scan oder warte auf den nächsten XX:00:05 UTC Close.
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left font-mono text-xs">
@@ -125,35 +315,98 @@ export function ScannerForensicsTab({
                 <tr>
                   <th className="py-2 pr-3">Zeit (UTC)</th>
                   <th className="py-2 pr-3">Symbol</th>
-                  <th className="py-2 pr-3">Setup</th>
+                  <th className="py-2 pr-3">Roh-Setup</th>
                   <th className="py-2 pr-3">4h ST</th>
                   <th className="py-2 pr-3">WT1</th>
-                  <th className="py-2 pr-3">Entry</th>
-                  <th className="py-2 pr-3">Swing16 SL</th>
+                  <th className="py-2">Abgefangen durch Gate</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {e1Signals.map((sig) => (
-                  <tr key={sig.id} className="text-slate-200">
-                    <td className="py-2 pr-3 text-slate-400">
-                      {new Date(sig.entryTsMs).toISOString().slice(5, 16).replace('T', ' ')}
-                    </td>
-                    <td className="py-2 pr-3 font-bold">{sig.symbol}</td>
+                {blockedSignals.map((sig) => (
+                  <tr key={sig.id} className="text-slate-300">
+                    <td className="py-2 pr-3 text-slate-400">{formatUtcShort(sig.entryTsMs)}</td>
+                    <td className="py-2 pr-3 font-bold text-slate-200">{sig.symbol}</td>
                     <td className="py-2 pr-3">
                       <span
-                        className={
-                          sig.action === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
-                        }
+                        className={sig.action === 'LONG' ? 'text-emerald-400/80' : 'text-rose-400/80'}
                       >
                         {sig.action} ({sig.setupName})
                       </span>
                     </td>
                     <td className="py-2 pr-3">{sig.htfTrend}</td>
                     <td className="py-2 pr-3">{sig.wt1.toFixed(1)}</td>
-                    <td className="py-2 pr-3">{formatPrice(sig.entryPrice)}</td>
-                    <td className="py-2 pr-3 text-rose-300">
-                      {formatPrice(sig.swing16SlPrice)} ({sig.slDistPct.toFixed(2)}%)
+                    <td className="py-2">
+                      <div className="flex flex-wrap gap-1">
+                        {sig.rejectReasons.map((reason) => {
+                          const badge = formatRejectBadge(reason);
+                          return (
+                            <span
+                              key={reason}
+                              className={`rounded border px-1.5 py-0.5 text-[10px] ${badge.className}`}
+                            >
+                              {badge.label}
+                            </span>
+                          );
+                        })}
+                      </div>
                     </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Order History Log */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+        <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-100">
+          <ClipboardList className="h-4 w-4 text-amber-400" />
+          Order-Protokoll ({recentOrders.length} Orders)
+        </h3>
+        {recentOrders.length === 0 ? (
+          <div className="py-4 text-center text-xs text-slate-500">
+            Noch keine Orders im aktuellen Modus platziert.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left font-mono text-xs">
+              <thead className="border-b border-slate-800 text-[11px] text-slate-400">
+                <tr>
+                  <th className="py-2 pr-3">Zeit (UTC)</th>
+                  <th className="py-2 pr-3">Symbol</th>
+                  <th className="py-2 pr-3">Side</th>
+                  <th className="py-2 pr-3">Limit / Fill</th>
+                  <th className="py-2 pr-3">SL</th>
+                  <th className="py-2 pr-3">Risk (1R)</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2">Grund / Detail</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {recentOrders.map((ord) => (
+                  <tr key={ord.id} className="text-slate-200">
+                    <td className="py-2 pr-3 text-slate-400">{formatUtcShort(ord.createdAtMs)}</td>
+                    <td className="py-2 pr-3 font-bold">{ord.symbol}</td>
+                    <td className="py-2 pr-3">
+                      <span className={ord.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}>
+                        {ord.side}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3">
+                      {formatPrice(ord.limitPrice)}
+                      {ord.fillPrice ? ` → ${formatPrice(ord.fillPrice)}` : ''}
+                    </td>
+                    <td className="py-2 pr-3 text-rose-300">{formatPrice(ord.slPrice)}</td>
+                    <td className="py-2 pr-3">${ord.riskUsd.toFixed(2)}</td>
+                    <td className="py-2 pr-3">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${orderStatusBadge(ord.status)}`}
+                      >
+                        {ord.status}
+                      </span>
+                    </td>
+                    <td className="py-2 text-slate-400">{ord.cancelReason ?? '—'}</td>
                   </tr>
                 ))}
               </tbody>

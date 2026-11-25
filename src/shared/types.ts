@@ -235,6 +235,7 @@ export interface ApiPositionsResponse {
   openPositions: PositionRecord[];
   closedPositions: PositionRecord[];
   pendingOrders: OrderRecord[];
+  recentOrders?: OrderRecord[];
 }
 
 export interface ApiConfigUpdateRequest {
