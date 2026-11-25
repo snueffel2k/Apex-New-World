@@ -11,6 +11,8 @@ import { computeEmaSeries } from './indicators.ts';
 export const BREADTH_EMA_LENGTH = 480; // 20 days on 1h candles
 export const BREADTH_THRESHOLD_ALL40 = 0.4;
 export const BREADTH_THRESHOLD_MAJ10 = 0.5;
+export const BREADTH_MIN_QUORUM_ALL40 = 32;
+export const BREADTH_MIN_QUORUM_MAJ10 = 8;
 
 /**
  * Computes causal 20d (EMA 480 on 1h closed bars) Market Breadth across ALL40 and MAJ10.
@@ -94,6 +96,9 @@ export function computeCausalBreadthSnapshot(
   const longAlignedMaj10 = maj10BullShare;
   const shortAlignedMaj10 = maj10TotalCount > 0 ? 1 - maj10BullShare : 0;
 
+  const all40QuorumMet = all40TotalCount >= BREADTH_MIN_QUORUM_ALL40;
+  const maj10QuorumMet = maj10TotalCount >= BREADTH_MIN_QUORUM_MAJ10;
+
   return {
     timestampMs: latestBarOpenTimeMs > 0 ? latestBarOpenTimeMs + 3_600_000 : Date.now(),
     mode,
@@ -107,10 +112,10 @@ export function computeCausalBreadthSnapshot(
     shortAlignedAll40,
     longAlignedMaj10,
     shortAlignedMaj10,
-    passesLongAll40: all40TotalCount > 0 && longAlignedAll40 >= BREADTH_THRESHOLD_ALL40,
-    passesShortAll40: all40TotalCount > 0 && shortAlignedAll40 >= BREADTH_THRESHOLD_ALL40,
-    passesLongMaj10: maj10TotalCount > 0 && longAlignedMaj10 >= BREADTH_THRESHOLD_MAJ10,
-    passesShortMaj10: maj10TotalCount > 0 && shortAlignedMaj10 >= BREADTH_THRESHOLD_MAJ10,
+    passesLongAll40: all40QuorumMet && longAlignedAll40 >= BREADTH_THRESHOLD_ALL40,
+    passesShortAll40: all40QuorumMet && shortAlignedAll40 >= BREADTH_THRESHOLD_ALL40,
+    passesLongMaj10: maj10QuorumMet && longAlignedMaj10 >= BREADTH_THRESHOLD_MAJ10,
+    passesShortMaj10: maj10QuorumMet && shortAlignedMaj10 >= BREADTH_THRESHOLD_MAJ10,
     symbols,
   };
 }
@@ -122,10 +127,14 @@ export function passesBreadthGate(
 ): { passes: boolean; alignedShare: number; threshold: number } {
   if (mode === 'MAJ10_50PCT') {
     const alignedShare = action === 'LONG' ? snapshot.longAlignedMaj10 : snapshot.shortAlignedMaj10;
-    const passes = action === 'LONG' ? snapshot.passesLongMaj10 : snapshot.passesShortMaj10;
+    const passes =
+      snapshot.maj10TotalCount >= BREADTH_MIN_QUORUM_MAJ10 &&
+      (action === 'LONG' ? snapshot.passesLongMaj10 : snapshot.passesShortMaj10);
     return { passes, alignedShare, threshold: BREADTH_THRESHOLD_MAJ10 };
   }
   const alignedShare = action === 'LONG' ? snapshot.longAlignedAll40 : snapshot.shortAlignedAll40;
-  const passes = action === 'LONG' ? snapshot.passesLongAll40 : snapshot.passesShortAll40;
+  const passes =
+    snapshot.all40TotalCount >= BREADTH_MIN_QUORUM_ALL40 &&
+    (action === 'LONG' ? snapshot.passesLongAll40 : snapshot.passesShortAll40);
   return { passes, alignedShare, threshold: BREADTH_THRESHOLD_ALL40 };
 }

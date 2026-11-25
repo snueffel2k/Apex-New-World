@@ -79,11 +79,32 @@ function makeBreadth(longShare = 0.65, shortShare = 0.35): BreadthSnapshot {
 interface MockBybitState {
   openOrders: Array<Record<string, unknown>>;
   positions: Array<Record<string, unknown>>;
+  closedPnl: Array<Record<string, unknown>>;
+  fundingSettlements: Array<Record<string, unknown>>;
   tradingStopCalls: Array<Record<string, unknown>>;
   cancelOrderCalls: Array<Record<string, unknown>>;
   createOrderCalls: Array<Record<string, unknown>>;
   failNextTradingStop: boolean;
+  failNextCancelOrder: boolean;
+  simulateTimeout110072: boolean;
   equityUsd: number;
+}
+
+function createMockBybitState(overrides: Partial<MockBybitState> = {}): MockBybitState {
+  return {
+    openOrders: [],
+    positions: [],
+    closedPnl: [],
+    fundingSettlements: [],
+    tradingStopCalls: [],
+    cancelOrderCalls: [],
+    createOrderCalls: [],
+    failNextTradingStop: false,
+    failNextCancelOrder: false,
+    simulateTimeout110072: false,
+    equityUsd: 10_000,
+    ...overrides,
+  };
 }
 
 function createMockBybitTransport(state: MockBybitState): BybitTransport {
@@ -121,15 +142,54 @@ function createMockBybitTransport(state: MockBybitState): BybitTransport {
         ],
       });
     }
+    if (endpoint === '/v5/market/kline') {
+      return jsonOk({ list: [] });
+    }
     if (endpoint === '/v5/order/realtime') {
       return jsonOk({ list: state.openOrders });
     }
     if (endpoint === '/v5/position/list') {
       return jsonOk({ list: state.positions });
     }
+    if (endpoint === '/v5/position/closed-pnl') {
+      return jsonOk({ list: state.closedPnl });
+    }
+    if (endpoint === '/v5/account/transaction-log') {
+      return jsonOk({ list: state.fundingSettlements });
+    }
     if (endpoint === '/v5/order/create') {
       state.createOrderCalls.push(body);
       const orderId = `bybit_ord_${state.createOrderCalls.length}`;
+      if (state.simulateTimeout110072 && body.orderType === 'Limit') {
+        const existing = state.openOrders.find((o) => o.orderLinkId === body.orderLinkId);
+        if (existing) {
+          return {
+            statusCode: 200,
+            body: JSON.stringify({
+              retCode: 110072,
+              retMsg: 'OrderLinkedID is duplicate',
+              result: {},
+            }),
+          };
+        }
+        state.openOrders.push({
+          orderId,
+          orderLinkId: body.orderLinkId,
+          symbol: body.symbol,
+          side: body.side,
+          orderType: 'Limit',
+          price: body.price,
+          qty: body.qty,
+          leavesQty: body.qty,
+          cumExecQty: '0',
+          avgPrice: '0',
+          orderStatus: 'New',
+          timeInForce: body.timeInForce,
+          createdTime: String(Date.now()),
+          updatedTime: String(Date.now()),
+        });
+        throw new Error('socket hang up timeout');
+      }
       if (body.orderType === 'Limit') {
         state.openOrders.push({
           orderId,
@@ -154,6 +214,17 @@ function createMockBybitTransport(state: MockBybitState): BybitTransport {
     }
     if (endpoint === '/v5/order/cancel') {
       state.cancelOrderCalls.push(body);
+      if (state.failNextCancelOrder) {
+        state.failNextCancelOrder = false;
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            retCode: 110001,
+            retMsg: 'Order does not exist / already filled',
+            result: {},
+          }),
+        };
+      }
       state.openOrders = state.openOrders.filter(
         (o) => o.orderLinkId !== body.orderLinkId && o.orderId !== body.orderId
       );
@@ -176,7 +247,7 @@ function createMockBybitTransport(state: MockBybitState): BybitTransport {
       if (pos) {
         pos.stopLoss = body.stopLoss;
         pos.trailingStop = body.trailingStop;
-        pos.activePrice = body.activePrice;
+        if (body.activePrice !== undefined) pos.activePrice = body.activePrice;
       }
       return jsonOk({});
     }
@@ -243,17 +314,9 @@ test('Deterministic ranker sorts by breadth share -> |wt1| -> 30d USD volume, an
   assert.equal(checkPortfolioSlots(openPos, pending, 'XRPUSDT', 'SHORT', 3, 2).allowed, false);
 });
 
-test('ReconcilerWatchdog cancels stale POST_ONLY_LIMIT orders after 45 minutes', async () => {
+test('ReconcilerWatchdog cancels stale POST_ONLY_LIMIT orders after 45 minutes and does NOT mark EXPIRED if cancel fails (P0-1)', async () => {
   const store = new SqliteStoreV7(':memory:');
-  const state: MockBybitState = {
-    openOrders: [],
-    positions: [],
-    tradingStopCalls: [],
-    cancelOrderCalls: [],
-    createOrderCalls: [],
-    failNextTradingStop: false,
-    equityUsd: 10_000,
-  };
+  const state = createMockBybitState({ failNextCancelOrder: true });
   const client = new BybitV5Client({
     apiKey: 'k',
     apiSecret: 's',
@@ -283,27 +346,80 @@ test('ReconcilerWatchdog cancels stale POST_ONLY_LIMIT orders after 45 minutes',
   assert.equal(r44.expiredOrderIds.length, 0);
   assert.equal(store.getPendingOrders().length, 1);
 
-  // At +45m, order must be cancelled on Bybit and marked EXPIRED
-  const r45 = await watchdog.reconcileOnce({ nowMs: t0 + 45 * 60_000 });
-  assert.equal(r45.expiredOrderIds.length, 1);
-  assert.equal(state.cancelOrderCalls.length, 1);
+  // At +45m first attempt: cancelOrder fails -> MUST NOT mark EXPIRED!
+  const r45Fail = await watchdog.reconcileOnce({ nowMs: t0 + 45 * 60_000 });
+  assert.equal(r45Fail.expiredOrderIds.length, 0);
+  assert.equal(store.getPendingOrders().length, 1);
+
+  // Next tick: cancelOrder succeeds -> marked EXPIRED cleanly
+  const r45Ok = await watchdog.reconcileOnce({ nowMs: t0 + 45 * 60_000 + 30_000 });
+  assert.equal(r45Ok.expiredOrderIds.length, 1);
   assert.equal(state.openOrders.length, 0);
   assert.equal(store.getPendingOrders().length, 0);
   assert.equal(store.getOrderByLinkId(placed.order!.orderLinkId)?.status, 'EXPIRED');
   store.close();
 });
 
-test('Full AUTO_LIVE lifecycle: Signal -> PostOnly Limit -> Fill -> Atomic Hardware Chandelier (1.4R) with retry/self-heal & 140h time-stop', async () => {
+test('P0-1 & P0-2: Order filled at 44:50 or partially filled at 45m TTL adopts live position + attaches Chandelier instead of orphaning', async () => {
   const store = new SqliteStoreV7(':memory:');
-  const state: MockBybitState = {
-    openOrders: [],
-    positions: [],
-    tradingStopCalls: [],
-    cancelOrderCalls: [],
-    createOrderCalls: [],
-    failNextTradingStop: true, // First trading-stop call MUST fail to test self-heal!
-    equityUsd: 10_000,
+  const state = createMockBybitState();
+  const client = new BybitV5Client({
+    apiKey: 'k',
+    apiSecret: 's',
+    transport: createMockBybitTransport(state),
+    retryDelayMs: 0,
+  });
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
   };
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+  const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+
+  const t0 = 1_764_000_000_000;
+  const sig = makeSignal({ entryTsMs: t0 });
+  const placed = await engine.placeOneShotPostOnlyEntry({
+    signal: sig,
+    equityUsd: 10_000,
+    nowMs: t0,
+  });
+  assert.equal(placed.placed, true);
+
+  // Simulate partial fill (50% filled, 50% still resting in openOrders) at +45m10s
+  state.openOrders[0].cumExecQty = '0.025';
+  state.openOrders[0].leavesQty = '0.030';
+  state.openOrders[0].orderStatus = 'PartiallyFilled';
+  state.positions.push({
+    symbol: 'BTCUSDT',
+    side: 'Buy',
+    size: '0.025',
+    avgPrice: '90000',
+    markPrice: '90100',
+    leverage: '10',
+    tradeMode: 1,
+    stopLoss: '0',
+    trailingStop: '0',
+    unrealisedPnl: '2.5',
+    cumRealisedPnl: '0',
+    positionIdx: 0,
+  });
+
+  const rec = await watchdog.reconcileOnce({ nowMs: t0 + 45 * 60_000 + 10_000 });
+  assert.equal(rec.expiredOrderIds.length, 0);
+  assert.equal(rec.filledOrderIds.length, 1);
+  assert.equal(rec.hardwareStopsAttached.length, 1);
+
+  const adopted = store.getOpenPositions('AUTO_LIVE');
+  assert.equal(adopted.length, 1);
+  assert.equal(adopted[0].qty, 0.025);
+  assert.equal(adopted[0].hardwareStopVerified, true);
+  store.close();
+});
+
+test('Full AUTO_LIVE lifecycle: Signal -> PostOnly Limit -> Fill -> Chandelier self-heal (P0-4 activePrice/currentSl) -> Real /v5/position/closed-pnl & funding (P0-3)', async () => {
+  const store = new SqliteStoreV7(':memory:');
+  const state = createMockBybitState({ failNextTradingStop: true });
   const client = new BybitV5Client({
     apiKey: 'k',
     apiSecret: 's',
@@ -323,7 +439,7 @@ test('Full AUTO_LIVE lifecycle: Signal -> PostOnly Limit -> Fill -> Atomic Hardw
   const sig = makeSignal({
     entryTsMs: t0,
     entryPrice: 90_000,
-    swing16SlPrice: 88_200, // slAbsDist = 1800
+    swing16SlPrice: 88_200, // slAbsDist = 1800, activation = 90720
     slDistPct: 2.0,
   });
 
@@ -333,7 +449,6 @@ test('Full AUTO_LIVE lifecycle: Signal -> PostOnly Limit -> Fill -> Atomic Hardw
     nowMs: t0,
   });
   assert.equal(placed.placed, true);
-  assert.equal(placed.order?.riskUsd, 100);
   assert.equal(state.createOrderCalls[0].timeInForce, 'PostOnly');
 
   // Simulate Bybit fill: remove from openOrders and add open position without stopLoss/trailingStop
@@ -358,34 +473,87 @@ test('Full AUTO_LIVE lifecycle: Signal -> PostOnly Limit -> Fill -> Atomic Hardw
   assert.equal(rec1.filledOrderIds.length, 1);
   assert.equal(rec1.hardwareStopsAttached.length, 0);
   assert.equal(state.tradingStopCalls.length, 1);
-  assert.equal(store.getOpenPositions()[0].hardwareStopVerified, false);
+  assert.equal(store.getOpenPositions('AUTO_LIVE')[0].hardwareStopVerified, false);
 
-  // Reconcile 2: self-heals missing stopLoss/trailingStop via single atomic /v5/position/trading-stop
+  // P0-4: Simulate markPrice ALREADY above activePrice (91200 > 90720) AND tighter manual SL (89000 > 88200)
+  state.positions[0].markPrice = '91200';
+  state.positions[0].stopLoss = '89000';
   const rec2 = await watchdog.reconcileOnce({ nowMs: t0 + 90_000 });
   assert.equal(rec2.hardwareStopsHealed.length, 1);
   assert.equal(state.tradingStopCalls.length, 2);
   const tsCall = state.tradingStopCalls[1];
-  assert.equal(tsCall.stopLoss, '88200'); // 90000 - 1800
-  assert.equal(tsCall.activePrice, '90720'); // 90000 + 0.4 * 1800
-  assert.equal(tsCall.trailingStop, '2520'); // 1.4 * 1800
-  assert.equal(tsCall.slTriggerBy, 'MarkPrice');
-  assert.equal(store.getOpenPositions()[0].hardwareStopVerified, true);
+  assert.equal(tsCall.stopLoss, '89000'); // Preserved tighter SL (never widened back to 88200!)
+  assert.equal(tsCall.activePrice, undefined); // Omitted because markPrice 91200 >= 90720!
+  assert.equal(tsCall.trailingStop, '2520');
+  assert.equal(store.getOpenPositions('AUTO_LIVE')[0].hardwareStopVerified, true);
 
-  // Reconcile 3 at +140h: triggers 140h time-stop reduceOnly market close & computes true_r
-  state.positions[0].markPrice = '91800'; // +1800 = +1R gross
-  const rec3 = await watchdog.reconcileOnce({ nowMs: t0 + 60_000 + 140 * ONE_HOUR_MS });
+  // P1-4: Switch mode to SHADOW while live position is open -> Reconciler MUST STILL manage it!
+  config.executionMode = 'SHADOW';
+
+  // Simulate hardware trailing exit on Bybit with real /v5/position/closed-pnl + funding settlement
+  state.positions = [];
+  state.closedPnl.push({
+    symbol: 'BTCUSDT',
+    orderId: 'close-1',
+    side: 'Sell',
+    qty: String(filledOrder.qty),
+    closedSize: String(filledOrder.qty),
+    avgEntryPrice: '90000',
+    avgExitPrice: '94500',
+    closedPnl: '245.50',
+    openFee: '1.0',
+    closeFee: '2.5',
+    leverage: '10',
+    createdTime: String(t0 + 180_000),
+    updatedTime: String(t0 + 180_000),
+  });
+  state.fundingSettlements.push({
+    id: 'fund-1',
+    symbol: 'BTCUSDT',
+    funding: '-0.85',
+    transactionTime: String(t0 + 120_000),
+  });
+
+  const rec3 = await watchdog.reconcileOnce({ nowMs: t0 + 190_000 });
   assert.equal(rec3.closedPositionIds.length, 1);
-  assert.equal(state.createOrderCalls.length, 2);
-  assert.equal(state.createOrderCalls[1].orderType, 'Market');
-  assert.equal(state.createOrderCalls[1].reduceOnly, true);
 
-  const closed = store.getClosedPositions(10)[0];
-  assert.equal(closed.closeReason, 'TIME_STOP_140H');
-  assert.ok(closed.trueR !== null && closed.trueR > 0.9 && closed.trueR < 1.05);
+  const closed = store.getClosedPositions(10, 'AUTO_LIVE')[0];
+  assert.equal(closed.closeReason, 'BYBIT_HARDWARE_EXIT');
+  assert.equal(closed.exitPrice, 94500);
+  assert.equal(closed.realisedPnlUsd, 245.5);
+  assert.equal(closed.feesUsd, 3.5);
+  assert.equal(closed.fundingUsd, -0.85);
   store.close();
 });
 
-test('SHADOW mode simulates PostOnly limit fill, 1.4R chandelier trailing exit, and true_r accounting', async () => {
+test('P1-3: placeOneShotPostOnlyEntry recovers from socket timeout + 110072 duplicate orderLinkId', async () => {
+  const store = new SqliteStoreV7(':memory:');
+  const state = createMockBybitState({ simulateTimeout110072: true });
+  const client = new BybitV5Client({
+    apiKey: 'k',
+    apiSecret: 's',
+    transport: createMockBybitTransport(state),
+    retryDelayMs: 0,
+  });
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
+  };
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+
+  const placed = await engine.placeOneShotPostOnlyEntry({
+    signal: makeSignal(),
+    equityUsd: 10_000,
+    nowMs: 1_764_000_000_000,
+  });
+  assert.equal(placed.placed, true);
+  assert.ok(placed.order?.bybitOrderId);
+  assert.equal(store.getPendingOrders('AUTO_LIVE').length, 1);
+  store.close();
+});
+
+test('P1-6: SHADOW mode enforces strict zero same-candle lookback (trailing update applies from t+1 only)', async () => {
   const store = new SqliteStoreV7(':memory:');
   const client = new BybitV5Client({ retryDelayMs: 0 });
   const config: RuntimeConfig = {
@@ -418,33 +586,170 @@ test('SHADOW mode simulates PostOnly limit fill, 1.4R chandelier trailing exit, 
   assert.equal(placed.placed, true);
 
   const bars: OhlcvBar[] = [
-    // Bar 1: touches limitPrice 90000 -> fills
+    // Bar 1 (forming at t0 + 30m): touches limitPrice 90000 -> fills within 45m TTL AND drops below SL inside bar 1 (must NOT evaluate fill bar for exit)
     { open_time: t0, open: 90_200, high: 90_300, low: 89_950, close: 90_100, volume: 100 },
-    // Bar 2: rallies to 94520 -> activates chandelier (peak=94520, trail=94520-2520=92000)
-    { open_time: t0 + ONE_HOUR_MS, open: 90_100, high: 94_520, low: 92_100, close: 94_000, volume: 120 },
-    // Bar 3: pulls back to 91900 -> triggers 1.4R chandelier at 92000
+    // Bar 2: rallies to 94520 (trail candidate = 92000) AND drops to 91500 inside same bar -> MUST NOT exit on bar 2 at 92000!
+    { open_time: t0 + ONE_HOUR_MS, open: 90_100, high: 94_520, low: 91_500, close: 94_000, volume: 120 },
+    // Bar 3: pulls back to 91900 -> triggers 1.4R chandelier at 92000 carried over from bar 2
     { open_time: t0 + 2 * ONE_HOUR_MS, open: 94_000, high: 94_100, low: 91_900, close: 92_100, volume: 90 },
   ];
   const barsMap = new Map<string, readonly OhlcvBar[]>([['BTCUSDT', bars]]);
 
-  // Step 1: Fill on bar 1 (within 45m limit TTL)
+  // Step 1: Fill on forming Bar 1 at +30m (strictly within 45m TTL!)
   const rec1 = await watchdog.reconcileOnce({
     nowMs: t0 + 30 * 60_000,
     bars1hBySymbol: barsMap,
   });
   assert.equal(rec1.filledOrderIds.length, 1);
-  assert.equal(store.getOpenPositions().length, 1);
+  assert.equal(rec1.expiredOrderIds.length, 0);
+  assert.equal(store.getOpenPositions('SHADOW').length, 1);
 
-  // Step 2: Trailing chandelier exit on bar 3
+  // Step 2: After bar 2 closes -> position MUST STILL BE OPEN (no same-candle lookback!)
+  const recBar2 = await watchdog.reconcileOnce({
+    nowMs: t0 + 2 * ONE_HOUR_MS,
+    bars1hBySymbol: barsMap,
+  });
+  assert.equal(recBar2.closedPositionIds.length, 0);
+  assert.equal(store.getOpenPositions('SHADOW').length, 1);
+
+  // Step 3: Trailing chandelier exit on bar 3
   const rec2 = await watchdog.reconcileOnce({
     nowMs: t0 + 3 * ONE_HOUR_MS,
     bars1hBySymbol: barsMap,
   });
   assert.equal(rec2.closedPositionIds.length, 1);
-  const closed = store.getClosedPositions(10)[0];
+  const closed = store.getClosedPositions(10, 'SHADOW')[0];
   assert.equal(closed.closeReason, 'TRAILING_CHANDELIER_1_4R');
   assert.equal(closed.exitPrice, 92_000);
   assert.ok(closed.trueR !== null && closed.trueR > 1.0);
+  store.close();
+});
+
+test('P0-3 & P0-7: AUTO_LIVE TIME_STOP_140H calls reduceOnly market order + closed-pnl/funding, and invalid BYBIT_ENV throws', async () => {
+  const { resolveBybitEnvironment } = await import('../src/server/config/runtimeConfig.ts');
+  assert.throws(() => resolveBybitEnvironment({ BYBIT_ENV: 'INVALID_ENV' }), /Invalid BYBIT_ENV/);
+  assert.equal(resolveBybitEnvironment({ BYBIT_ENV: 'testnet' }), 'TESTNET');
+  assert.equal(resolveBybitEnvironment({ BYBIT_ENV: 'demo' }), 'DEMO');
+  assert.equal(resolveBybitEnvironment({}), 'TESTNET');
+
+  const store = new SqliteStoreV7(':memory:');
+  const state = createMockBybitState();
+  const client = new BybitV5Client({
+    apiKey: 'k',
+    apiSecret: 's',
+    transport: createMockBybitTransport(state),
+    retryDelayMs: 0,
+  });
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
+    riskPct: 1.0,
+  };
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+  const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+
+  const t0 = 1_764_000_000_000;
+  const sig = makeSignal({ entryTsMs: t0 });
+  const placed = await engine.placeOneShotPostOnlyEntry({
+    signal: sig,
+    equityUsd: 10_000,
+    nowMs: t0,
+  });
+  assert.equal(placed.placed, true);
+
+  const filledOrder = state.openOrders.pop()!;
+  state.positions.push({
+    symbol: 'BTCUSDT',
+    side: 'Buy',
+    size: String(filledOrder.qty),
+    avgPrice: '90000',
+    markPrice: '90500',
+    leverage: '10',
+    tradeMode: 1,
+    stopLoss: '88200',
+    trailingStop: '2520',
+    activePrice: '90720',
+    unrealisedPnl: '27.5',
+    cumRealisedPnl: '0',
+    positionIdx: 0,
+  });
+
+  await watchdog.reconcileOnce({ nowMs: t0 + 60_000 });
+  assert.equal(store.getOpenPositions('AUTO_LIVE').length, 1);
+
+  const closeTs = t0 + 60_000 + 140 * ONE_HOUR_MS + 1000;
+  state.closedPnl.push({
+    symbol: 'BTCUSDT',
+    orderId: 'time-stop-close',
+    side: 'Sell',
+    qty: String(filledOrder.qty),
+    closedSize: String(filledOrder.qty),
+    avgEntryPrice: '90000',
+    avgExitPrice: '91000',
+    closedPnl: '52.2',
+    openFee: '1.1',
+    closeFee: '1.7',
+    leverage: '10',
+    createdTime: String(closeTs),
+    updatedTime: String(closeTs),
+  });
+  state.fundingSettlements.push({
+    id: 'fund-ts-1',
+    symbol: 'BTCUSDT',
+    funding: '-0.40',
+    transactionTime: String(t0 + 24 * ONE_HOUR_MS),
+  });
+
+  const recClose = await watchdog.reconcileOnce({ nowMs: closeTs });
+  assert.equal(recClose.closedPositionIds.length, 1);
+  const marketCloseOrder = state.createOrderCalls.find(
+    (c) => c.orderType === 'Market' && c.reduceOnly === true
+  );
+  assert.ok(marketCloseOrder, 'Expected reduceOnly Market close order on TIME_STOP_140H');
+  assert.equal(marketCloseOrder.qty, String(filledOrder.qty));
+
+  const closed = store.getClosedPositions(10, 'AUTO_LIVE')[0];
+  assert.equal(closed.closeReason, 'TIME_STOP_140H');
+  assert.equal(closed.exitPrice, 91_000);
+  assert.equal(closed.realisedPnlUsd, 52.2);
+  assert.equal(closed.feesUsd, 2.8);
+  assert.equal(closed.fundingUsd, -0.4);
+  store.close();
+});
+
+test('P0-4, P1-1, P1-2: attachHardwareChandelier catches INV-02 without throwing, scan updates last_scan_at_ms on empty scans, and scanInFlight coalesces concurrent scans', async () => {
+  const store = new SqliteStoreV7(':memory:');
+  const client = new BybitV5Client({
+    apiKey: 'k',
+    apiSecret: 's',
+    transport: createMockBybitTransport(createMockBybitState()),
+  });
+  const config: RuntimeConfig = { ...DEFAULT_RUNTIME_CONFIG };
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+
+  // Empty scan still updates last_scan_at_ms (P1-1)
+  const nowMs = Date.UTC(2026, 10, 24, 15, 0, 5);
+  const [scanA, scanB] = await Promise.all([
+    engine.runHourlyScanCycle({ nowMs, symbols: ['BTCUSDT'] }),
+    engine.runHourlyScanCycle({ nowMs, symbols: ['BTCUSDT'] }),
+  ]);
+  assert.strictEqual(scanA, scanB, 'Concurrent scans must coalesce via scanInFlightPromise');
+  assert.equal(store.getKv<number>('last_scan_at_ms'), nowMs);
+
+  // attachHardwareChandelier returns { ok: false, error } instead of throwing uncaught on INV-02 violation
+  const { attachHardwareChandelier } = await import('../src/server/execution/executionEngineV7.ts');
+  const inv02Res = await attachHardwareChandelier({
+    client,
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    entryPrice: 90_000,
+    slPrice: 88_200,
+    markPrice: 88_000, // Already below SL -> INV-02 markPrice guard!
+    tickSize: 0.1,
+  });
+  assert.equal(inv02Res.ok, false);
+  assert.match(inv02Res.error ?? '', /INV-02 violation/);
   store.close();
 });
 

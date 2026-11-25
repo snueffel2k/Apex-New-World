@@ -27,17 +27,19 @@ sudo tailscale up
 
 ---
 
-## 2. Repo klonen & `.env` anlegen
+## 2. Repo klonen, `./data`-Rechte setzen & `.env` anlegen
 
 ```bash
 git clone https://github.com/snueffel2k/Apex-New-World.git /opt/apex-v7
 cd /opt/apex-v7
 mkdir -p data
+# Wichtig: Der Docker-Container läuft als USER node (UID 1000, GID 1000)
+sudo chown -R 1000:1000 data
 cp .env.example .env
 chmod 600 .env
 ```
 
-Trage in `/opt/apex-v7/.env` deine Werte ein:
+Trage in `/opt/apex-v7/.env` deine Werte ein (für `OWNER_PIN` bitte eine starke ≥8-stellige PIN oder Passphrase wählen):
 
 * **Start im Demo-Modus:**
   ```dotenv
@@ -47,7 +49,7 @@ Trage in `/opt/apex-v7/.env` deine Werte ein:
   BYBIT_TESTNET="false"
   BYBIT_API_KEY="DEIN_DEMO_KEY"
   BYBIT_API_SECRET="DEIN_DEMO_SECRET"
-  OWNER_PIN="1699"
+  OWNER_PIN="REPLACE_WITH_STRONG_8PLUS_PIN"
   APEX_VAULT_SECRET="<64-zeichen-hex-random>"
   RISK_PCT="1.0"
   BREADTH_MODE="ALL40_40PCT"
@@ -72,11 +74,19 @@ Health-Check lokal auf dem Server:
 curl -s http://127.0.0.1:3000/api/health
 ```
 
-Über Tailscale öffnest du das Cockpit dann einfach unter `http://<tailscale-ip-des-vps>:3000` (oder per SSH-Tunnel: `ssh -L 3000:127.0.0.1:3000 user@vps-ip`).
+`docker-compose.yml` bindet bewusst nur an `127.0.0.1:3000` (kein offener Internet-Port). Für den Zugriff aus deinem Tailnet aktivierst du **Tailscale Serve** (oder einen SSH-Tunnel):
+```bash
+# Option A (empfohlen): HTTPS über Tailscale Serve direkt in deinem Tailnet
+sudo tailscale serve --bg http://127.0.0.1:3000
 
-1. Im Tab **Sicherheit & Betrieb** mit deiner PIN (`1699`) einloggen.
-2. **Manuellen Scan** ausführen → prüfen, dass `40/40` Coins und `20d Market Breadth` sauber laden.
-3. Erst wenn Bybit Demo keine alten `apex-...`-Orders/Positionen mehr hat, auf **`AUTO_LIVE`** umschalten.
+# Option B: SSH-Port-Forwarding von deinem Laptop
+ssh -L 3000:127.0.0.1:3000 user@vps-ip
+```
+
+1. Im Tab **Sicherheits- & Betriebs-Konsole** mit deiner starken `OWNER_PIN` einloggen.
+2. **Manuellen Scan** ausführen → prüfen, dass `40/40` Coins (`ALL40`) und `20d Market Breadth` sauber laden.
+3. Prüfen, dass im Header `BYBIT DEMO` (bzw. später `BYBIT MAINNET`) angezeigt wird und die Pre-Flight Checklist alle Punkte (inkl. `Isolated Margin verifiziert`) grün zeigt.
+4. Erst wenn Bybit Demo keine alten `apex-...`-Orders/Positionen mehr hat, auf **`AUTO_LIVE`** umschalten.
 
 ---
 
@@ -109,4 +119,4 @@ cd /opt/apex-v7 && git pull && docker compose up -d --build
 sqlite3 /opt/apex-v7/data/apex_v7.sqlite ".backup '/opt/apex-v7/data/apex_v7_backup.sqlite'"
 ```
 
-*(Falls du lieber ohne Docker direkt mit Node 22 + `systemd` laufen willst, liegt eine fertige Unit-Datei unter `deploy/apex-v7.service`.)*
+*(Falls du lieber ohne Docker direkt mit Node.js `>= 22.18` (natives Type-Stripping) + `systemd` laufen willst, liegt eine fertige Unit-Datei unter `deploy/apex-v7.service` — stelle sicher, dass `npm run build` vorher gelaufen ist und der User `apex` Schreibrechte auf `/opt/apex-v7/data` besitzt.)*

@@ -3,13 +3,20 @@ import type { Server } from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
-import type { RuntimeConfig } from './src/shared/types.ts';
-import { clampRiskPct, loadRuntimeConfigFromEnv } from './src/server/config/runtimeConfig.ts';
+import type { ExecutionMode, RuntimeConfig } from './src/shared/types.ts';
+import {
+  clampHtfAdxThreshold,
+  clampHtfSuperTrendFactor,
+  clampRiskPct,
+  isLiveExecutionPermitted,
+  loadRuntimeConfigFromEnv,
+  resolveBybitEnvironment,
+} from './src/server/config/runtimeConfig.ts';
 import { SqliteStoreV7 } from './src/server/db/sqliteStoreV7.ts';
-import { BybitV5Client, type BybitEnvironment } from './src/server/execution/bybitV5Client.ts';
+import { BybitV5Client } from './src/server/execution/bybitV5Client.ts';
 import { ExecutionEngineV7 } from './src/server/execution/executionEngineV7.ts';
 import { hasPathTraversal } from './src/server/execution/ownerPinAuth.ts';
-import { ReconcilerWatchdog } from './src/server/execution/reconcilerWatchdog.ts';
+import { ReconcilerWatchdog, sendNtfyNotification } from './src/server/execution/reconcilerWatchdog.ts';
 import { createApiRouter } from './src/server/routes/apiRoutes.ts';
 
 export interface ApexV7ServerOptions {
@@ -20,6 +27,7 @@ export interface ApexV7ServerOptions {
   runInitialScan?: boolean;
   getOwnerPin?: () => string | undefined;
   getVaultSecret?: () => string | undefined;
+  env?: Record<string, string | undefined>;
 }
 
 export interface ApexV7ServerInstance {
@@ -37,15 +45,44 @@ export interface ApexV7ServerInstance {
 export async function createApexV7Server(
   options: ApexV7ServerOptions = {}
 ): Promise<ApexV7ServerInstance> {
-  const store = new SqliteStoreV7(options.dbPath ?? process.env.SQLITE_DB_PATH ?? 'data/apex_v7.sqlite');
-  const envConfig = loadRuntimeConfigFromEnv();
+  const env = options.env ?? process.env;
+  const bybitEnvironment = resolveBybitEnvironment(env);
+  const envConfig = loadRuntimeConfigFromEnv(env);
+  const livePermitted = isLiveExecutionPermitted(env);
+
+  const store = new SqliteStoreV7(options.dbPath ?? env.SQLITE_DB_PATH ?? 'data/apex_v7.sqlite');
   const savedOverrides = store.getRuntimeConfigOverrides();
+
+  const mergedRequestedMode: ExecutionMode =
+    savedOverrides?.executionMode === 'AUTO_LIVE' || savedOverrides?.executionMode === 'SHADOW'
+      ? savedOverrides.executionMode
+      : envConfig.executionMode;
+  const effectiveMode: ExecutionMode =
+    mergedRequestedMode === 'AUTO_LIVE' && livePermitted ? 'AUTO_LIVE' : 'SHADOW';
+
+  if (mergedRequestedMode === 'AUTO_LIVE' && !livePermitted) {
+    console.warn(
+      '[Apex v7] Saved override requested AUTO_LIVE, but live execution is not permitted (requires NODE_ENV=production or ALLOW_DEV_LIVE_TRADING=true). Forcing SHADOW.'
+    );
+  }
+
   let runtimeConfig: RuntimeConfig = {
     ...envConfig,
     ...(savedOverrides ?? {}),
+    executionMode: effectiveMode,
+    allowDevLiveTrading: envConfig.allowDevLiveTrading,
+    liveExecutionPermitted: livePermitted,
+    bybitEnvironment,
+    bybitTestnet: bybitEnvironment === 'TESTNET',
     riskPct: clampRiskPct(
       savedOverrides?.riskPct ?? envConfig.riskPct,
       envConfig.maxRiskPct
+    ),
+    htfSuperTrendFactor: clampHtfSuperTrendFactor(
+      savedOverrides?.htfSuperTrendFactor ?? envConfig.htfSuperTrendFactor
+    ),
+    htfAdxThreshold: clampHtfAdxThreshold(
+      savedOverrides?.htfAdxThreshold ?? envConfig.htfAdxThreshold
     ),
   };
 
@@ -54,27 +91,44 @@ export async function createApexV7Server(
     runtimeConfig = next;
   };
 
-  const rawBybitEnv = process.env.BYBIT_ENV?.trim().toUpperCase();
-  const bybitEnvironment: BybitEnvironment | undefined =
-    rawBybitEnv === 'DEMO' || rawBybitEnv === 'TESTNET' || rawBybitEnv === 'MAINNET'
-      ? rawBybitEnv
-      : undefined;
-
   const client =
     options.client ??
     new BybitV5Client({
-      apiKey: process.env.BYBIT_API_KEY,
-      apiSecret: process.env.BYBIT_API_SECRET,
+      apiKey: env.BYBIT_API_KEY,
+      apiSecret: env.BYBIT_API_SECRET,
       environment: bybitEnvironment,
-      testnet: runtimeConfig.bybitTestnet,
+      testnet: bybitEnvironment === 'TESTNET',
     });
 
-  const engine = new ExecutionEngineV7({ store, client, getConfig });
+  const engine = new ExecutionEngineV7({
+    store,
+    client,
+    getConfig,
+    onAlert: (alertParams) => {
+      void sendNtfyNotification(alertParams);
+    },
+  });
   const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig });
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  const trustProxyRaw = env.TRUST_PROXY?.trim();
+  if (trustProxyRaw === 'false' || trustProxyRaw === '0') {
+    app.set('trust proxy', false);
+  } else if (trustProxyRaw && /^\d+$/.test(trustProxyRaw)) {
+    app.set('trust proxy', Number(trustProxyRaw));
+  } else if (trustProxyRaw) {
+    app.set('trust proxy', trustProxyRaw);
+  } else {
+    app.set('trust proxy', 'loopback');
+  }
+
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    next();
+  });
+
   app.use(express.json({ limit: '1mb' }));
 
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -91,6 +145,7 @@ export async function createApexV7Server(
       store,
       client,
       engine,
+      watchdog,
       getConfig,
       setConfig,
       getOwnerPin: options.getOwnerPin,
@@ -98,9 +153,13 @@ export async function createApexV7Server(
     })
   );
 
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ ok: false, error: 'API endpoint not found' });
+  });
+
   let viteCloser: (() => Promise<void>) | null = null;
   if (options.enableFrontend !== false) {
-    if (process.env.NODE_ENV === 'production') {
+    if (env.NODE_ENV === 'production') {
       const distDir = path.resolve(import.meta.dirname, 'dist');
       app.use(express.static(distDir));
       app.get('*', (_req: Request, res: Response) => {
@@ -117,9 +176,26 @@ export async function createApexV7Server(
     }
   }
 
+  // Express JSON error handler (catches malformed JSON payloads cleanly)
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const statusCode =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    if (req.originalUrl.startsWith('/api')) {
+      res.status(statusCode).json({ ok: false, error: message });
+      return;
+    }
+    res.status(statusCode).send(message);
+  });
+
   let httpServer: Server | null = null;
 
-  const start = async (port = Number(process.env.PORT ?? 3000)): Promise<Server> => {
+  const start = async (port = Number(env.PORT ?? 3000)): Promise<Server> => {
     if (options.startWatchdog !== false) {
       watchdog.start({
         reconcileIntervalMs: 30_000,
@@ -129,7 +205,7 @@ export async function createApexV7Server(
       });
     }
 
-    if (options.runInitialScan ?? process.env.RUN_INITIAL_SCAN === 'true') {
+    if (options.runInitialScan ?? env.RUN_INITIAL_SCAN === 'true') {
       void engine.runHourlyScanCycle().catch((err) => {
         console.error('[Apex v7] Initial scan error:', err);
       });
@@ -138,7 +214,7 @@ export async function createApexV7Server(
     return new Promise((resolve) => {
       httpServer = app.listen(port, '0.0.0.0', () => {
         console.log(
-          `[Apex v7] Pure Quant listening on http://0.0.0.0:${port} (mode=${runtimeConfig.executionMode}, breadth=${runtimeConfig.breadthMode})`
+          `[Apex v7] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, breadth=${runtimeConfig.breadthMode})`
         );
         resolve(httpServer as Server);
       });
@@ -152,6 +228,7 @@ export async function createApexV7Server(
       viteCloser = null;
     }
     if (httpServer) {
+      httpServer.closeIdleConnections?.();
       await new Promise<void>((resolve) => httpServer?.close(() => resolve()));
       httpServer = null;
     }
@@ -166,6 +243,17 @@ const isDirectExecution =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isDirectExecution && process.env.APEX_V7_NO_LISTEN !== '1') {
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
+    console.error('[Apex v7] Unhandled promise rejection (process kept alive):', msg);
+    void sendNtfyNotification({
+      title: 'Apex v7 UnhandledRejection',
+      message: msg.slice(0, 500),
+      priority: 'high',
+      tags: ['warning'],
+    });
+  });
+
   const instance = await createApexV7Server();
   await instance.start();
 

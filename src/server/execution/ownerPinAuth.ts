@@ -135,8 +135,8 @@ export function buildOwnerCookieHeader(
   isSecure: boolean,
   ttlSeconds = Math.floor(DEFAULT_TOKEN_TTL_MS / 1000)
 ): string {
-  const base = `${OWNER_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Max-Age=${ttlSeconds}`;
-  return isSecure ? `${base}; Secure; SameSite=None; Partitioned` : `${base}; SameSite=Lax`;
+  const base = `${OWNER_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Max-Age=${ttlSeconds}; SameSite=Lax`;
+  return isSecure ? `${base}; Secure` : base;
 }
 
 export function parseCookieValue(cookieHeader: string | undefined, name = OWNER_COOKIE_NAME): string | null {
@@ -179,15 +179,27 @@ export function isSameOriginForCookieMutation(headers: {
 
 export function hasPathTraversal(urlPath: string): boolean {
   if (!urlPath) return false;
-  const lower = urlPath.toLowerCase();
-  return (
+  const pathOnly = urlPath.split('?')[0] ?? urlPath;
+  const lower = pathOnly.toLowerCase();
+  if (
     lower.includes('..') ||
     lower.includes('\\') ||
     lower.includes('%2e') ||
-    lower.includes('%2f') ||
     lower.includes('%5c') ||
-    lower.includes('\0')
-  );
+    lower.includes('\0') ||
+    urlPath.includes('\0')
+  ) {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(pathOnly).toLowerCase();
+    if (decoded.includes('..') || decoded.includes('\\') || decoded.includes('\0')) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
 }
 
 export function extractBearerToken(authHeader: string | undefined): string | null {

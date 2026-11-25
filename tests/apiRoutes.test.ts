@@ -51,6 +51,16 @@ function makeMockBybitClient(opts: { foreignOrder?: boolean; unknownPosition?: b
         : [];
       return { statusCode: 200, body: JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list } }) };
     }
+    if (url.pathname === '/v5/account/info') {
+      return {
+        statusCode: 200,
+        body: JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: { marginMode: 'ISOLATED_MARGIN', unifiedMarginStatus: 6 },
+        }),
+      };
+    }
     if (url.pathname === '/v5/account/wallet-balance') {
       return {
         statusCode: 200,
@@ -73,18 +83,54 @@ function makeMockBybitClient(opts: { foreignOrder?: boolean; unknownPosition?: b
   return new BybitV5Client({
     apiKey: 'test-key',
     apiSecret: 'test-secret',
-    testnet: true,
+    environment: 'DEMO',
     transport,
   });
 }
 
-test('API routes enforce Owner PIN, clamp riskPct <= 2.5%, toggle kill-switch, and block AUTO_LIVE on foreign-bot collision', async () => {
+test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedMarginVerified, kill-switch persistence, and JSON 404/400', async () => {
   let foreignOrder = true;
+  let accountMarginMode = 'REGULAR_MARGIN';
   const mockClient = makeMockBybitClient({ foreignOrder: true });
-  // Override getOpenOrders dynamically to test both blocked and clean states
+  // Override getOpenOrders & getAccountInfo dynamically to test blocked/clean states & real margin check
   const origGetOpenOrders = mockClient.getOpenOrders.bind(mockClient);
   mockClient.getOpenOrders = async () => (foreignOrder ? origGetOpenOrders() : []);
+  mockClient.getAccountInfo = async () => ({
+    marginMode: accountMarginMode,
+    unifiedMarginStatus: 6,
+  });
 
+  // P0-8: First start in development mode WITHOUT ALLOW_DEV_LIVE_TRADING -> POST /api/config AUTO_LIVE must return 403!
+  const devSrv = await createApexV7Server({
+    dbPath: ':memory:',
+    client: mockClient,
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+    getOwnerPin: () => '998877',
+    getVaultSecret: () => 'super-strong-test-vault-secret-123456',
+    env: { NODE_ENV: 'development', BYBIT_ENV: 'DEMO', ALLOW_DEV_LIVE_TRADING: 'false' },
+  });
+  const devHttp = await devSrv.start(0);
+  const devUrl = `http://127.0.0.1:${(devHttp.address() as AddressInfo).port}`;
+  try {
+    const loginRes = await fetch(`${devUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '998877' }),
+    });
+    const devCookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+    const forbiddenLive = await fetch(`${devUrl}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: devCookie, Origin: devUrl },
+      body: JSON.stringify({ executionMode: 'AUTO_LIVE' }),
+    });
+    assert.equal(forbiddenLive.status, 403);
+  } finally {
+    await devSrv.shutdown();
+  }
+
+  // Now start in production mode with BYBIT_ENV=DEMO (ALLOW_DEV_LIVE_TRADING=false MUST still permit AUTO_LIVE in production!)
   const srv = await createApexV7Server({
     dbPath: ':memory:',
     client: mockClient,
@@ -93,6 +139,7 @@ test('API routes enforce Owner PIN, clamp riskPct <= 2.5%, toggle kill-switch, a
     runInitialScan: false,
     getOwnerPin: () => '998877',
     getVaultSecret: () => 'super-strong-test-vault-secret-123456',
+    env: { NODE_ENV: 'production', BYBIT_ENV: 'DEMO', ALLOW_DEV_LIVE_TRADING: 'false' },
   });
 
   const httpSrv = await srv.start(0);
@@ -100,18 +147,46 @@ test('API routes enforce Owner PIN, clamp riskPct <= 2.5%, toggle kill-switch, a
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Health & State
+    // 1. Health & State (exposes bybitEnvironment, real isolatedMarginVerified=false for REGULAR_MARGIN)
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
-    const healthJson = (await healthRes.json()) as { ok: boolean; executionMode: string };
+    const healthJson = (await healthRes.json()) as {
+      ok: boolean;
+      executionMode: string;
+      bybitEnvironment: string;
+    };
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.executionMode, 'SHADOW');
+    assert.equal(healthJson.bybitEnvironment, 'DEMO');
 
     const stateRes = await fetch(`${baseUrl}/api/state`);
     assert.equal(stateRes.status, 200);
-    const stateJson = (await stateRes.json()) as { ok: boolean; config: { riskPct: number } };
+    const stateJson = (await stateRes.json()) as {
+      ok: boolean;
+      config: { riskPct: number; bybitEnvironment: string; liveExecutionPermitted: boolean };
+      safety: { isolatedMarginVerified: boolean; foreignBotDetected: boolean };
+    };
     assert.equal(stateJson.ok, true);
     assert.equal(stateJson.config.riskPct, 1.0);
+    assert.equal(stateJson.config.bybitEnvironment, 'DEMO');
+    assert.equal(stateJson.config.liveExecutionPermitted, true);
+    assert.equal(stateJson.safety.foreignBotDetected, true);
+    assert.equal(stateJson.safety.isolatedMarginVerified, false);
+
+    // P3-2: Unknown API path returns JSON 404, invalid JSON body returns JSON 400
+    const notFoundRes = await fetch(`${baseUrl}/api/does-not-exist`);
+    assert.equal(notFoundRes.status, 404);
+    const notFoundJson = (await notFoundRes.json()) as { ok: boolean };
+    assert.equal(notFoundJson.ok, false);
+
+    const badJsonRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{bad json',
+    });
+    assert.equal(badJsonRes.status, 400);
+    const badJson = (await badJsonRes.json()) as { ok: boolean };
+    assert.equal(badJson.ok, false);
 
     const posRes = await fetch(`${baseUrl}/api/positions`);
     assert.equal(posRes.status, 200);
@@ -175,8 +250,9 @@ test('API routes enforce Owner PIN, clamp riskPct <= 2.5%, toggle kill-switch, a
     assert.equal(blockedJson.ok, false);
     assert.match(blockedJson.error, /apex-legacy-123/);
 
-    // 6. Clean account allows AUTO_LIVE
+    // 6. Clean account allows AUTO_LIVE; verify isolatedMarginVerified becomes true when UTA returns ISOLATED_MARGIN
     foreignOrder = false;
+    accountMarginMode = 'ISOLATED_MARGIN';
     const allowedLive = await fetch(`${baseUrl}/api/config`, {
       method: 'POST',
       headers: {
@@ -190,8 +266,41 @@ test('API routes enforce Owner PIN, clamp riskPct <= 2.5%, toggle kill-switch, a
     const allowedJson = (await allowedLive.json()) as { config: { executionMode: string } };
     assert.equal(allowedJson.config.executionMode, 'AUTO_LIVE');
 
-    // 7. Kill-switch toggle
+    await srv.watchdog.refreshLiveSnapshot(true);
+    const liveStateRes = await fetch(`${baseUrl}/api/state`);
+    const liveState = (await liveStateRes.json()) as {
+      safety: { isolatedMarginVerified: boolean; foreignBotDetected: boolean };
+    };
+    assert.equal(liveState.safety.isolatedMarginVerified, true);
+    assert.equal(liveState.safety.foreignBotDetected, false);
+
+    // 7. Kill-switch toggle AND verify mode switch does NOT implicitly clear kill-switch (P1-9)
     const ksRes = await fetch(`${baseUrl}/api/kill-switch`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ halted: true }),
+    });
+    assert.equal(ksRes.status, 200);
+    const ksJson = (await ksRes.json()) as { ok: boolean; killSwitch: { halted: boolean } };
+    assert.equal(ksJson.killSwitch.halted, true);
+
+    await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ executionMode: 'SHADOW' }),
+    });
+    assert.equal(srv.store.getKillSwitchState().halted, true, 'Mode switch must NOT clear active kill-switch');
+
+    // 8. POST /api/scan returns warnings & outcomes
+    const scanRes = await fetch(`${baseUrl}/api/scan`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -200,11 +309,17 @@ test('API routes enforce Owner PIN, clamp riskPct <= 2.5%, toggle kill-switch, a
       },
       body: JSON.stringify({}),
     });
-    assert.equal(ksRes.status, 200);
-    const ksJson = (await ksRes.json()) as { ok: boolean; killSwitch: { halted: boolean } };
-    assert.equal(ksJson.killSwitch.halted, true);
+    assert.equal(scanRes.status, 200);
+    const scanJson = (await scanRes.json()) as {
+      ok: boolean;
+      warnings: string[];
+      outcomes: unknown[];
+    };
+    assert.equal(scanJson.ok, true);
+    assert.ok(Array.isArray(scanJson.warnings));
+    assert.ok(Array.isArray(scanJson.outcomes));
 
-    // 8. Logout
+    // 9. Logout
     const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
       method: 'POST',
       headers: { Cookie: cookiePair, Origin: baseUrl },

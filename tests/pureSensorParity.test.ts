@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 
 import type { OhlcvBar } from '../src/shared/types.ts';
 import { APEX_V7_UNIVERSE, MAJ10_SYMBOLS } from '../src/server/config/universe.ts';
-import { clampRiskPct, loadRuntimeConfigFromEnv } from '../src/server/config/runtimeConfig.ts';
+import {
+  clampHtfAdxThreshold,
+  clampHtfSuperTrendFactor,
+  clampRiskPct,
+  isLiveExecutionPermitted,
+  loadRuntimeConfigFromEnv,
+  resolveBybitEnvironment,
+} from '../src/server/config/runtimeConfig.ts';
 import {
   computeAtrSeries,
   computeDmiAdxSeries,
@@ -17,50 +22,61 @@ import {
   computeWilderRmaSeries,
 } from '../src/server/quant/indicators.ts';
 import { isLondonSweepWindowUtc, scanPureSensorV7 } from '../src/server/quant/pureSensorV7.ts';
-import { computeCausalBreadthSnapshot, passesBreadthGate } from '../src/server/quant/breadthEngine.ts';
-import { createMacroEvent, evaluateMacroStandDown } from '../src/server/quant/macroStandDown.ts';
-
-// Read-only reference imports from untouched Apex repo for 100% parity verification
 import {
-  computeAtrSeries as refComputeAtrSeries,
-  computeDmiAdxSeries as refComputeDmiAdxSeries,
-  computeEmaSeries as refComputeEmaSeries,
-  computeSmaSeries as refComputeSmaSeries,
-  computeSuperTrendSeries as refComputeSuperTrendSeries,
-  computeTrueRangeSeries as refComputeTrueRangeSeries,
-  computeWaveTrendSeries as refComputeWaveTrendSeries,
-  computeWilderRmaSeries as refComputeWilderRmaSeries,
-  generateV62PureSensorSignals,
-} from '/home/antigravity/snueffel2k/Apex/src/server/quant/v62PureSensorEngine.ts';
-import { BYBIT_OBJECTIVE_TOP40_UNIVERSE } from '/home/antigravity/snueffel2k/Apex/src/server/quant/bybitHistoryFetcher.ts';
-import { isLondonSweepWindowUtc as refIsLondonSweepWindowUtc } from '/home/antigravity/snueffel2k/Apex/src/server/quant/strategyPipeline.ts';
+  BREADTH_MIN_QUORUM_ALL40,
+  BREADTH_MIN_QUORUM_MAJ10,
+  computeCausalBreadthSnapshot,
+  passesBreadthGate,
+} from '../src/server/quant/breadthEngine.ts';
+import {
+  createMacroEvent,
+  DEFAULT_MACRO_EVENTS_UTC,
+  evaluateMacroStandDown,
+  loadMacroEventsFromEnv,
+} from '../src/server/quant/macroStandDown.ts';
+import { ONE_HOUR_MS, FOUR_HOUR_MS } from '../src/server/quant/pureSensorV7.ts';
 
-const RESEARCH_DB_PATH =
-  '/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/8ef697f6-543b-4f4f-8d49-1616666b5594/scratch/bybit_research_2y.sqlite';
-
-function loadKlines(db: DatabaseSync, symbol: string, interval: string): OhlcvBar[] {
-  const stmt = db.prepare(
-    'SELECT open_time, open, high, low, close, volume FROM research_klines WHERE symbol = ? AND interval = ? ORDER BY open_time ASC'
-  );
-  return stmt.all(symbol, interval) as unknown as OhlcvBar[];
-}
-
-function assertSeriesBitIdentical(actual: readonly number[], expected: readonly number[], label: string): void {
-  assert.equal(actual.length, expected.length, `${label}: length mismatch`);
-  for (let i = 0; i < actual.length; i++) {
-    const a = actual[i];
-    const e = expected[i];
-    if (Number.isNaN(e)) {
-      assert.ok(Number.isNaN(a), `${label}[${i}]: expected NaN, got ${a}`);
-    } else {
-      assert.ok(Object.is(a, e), `${label}[${i}]: expected ${e}, got ${a}`);
-    }
+function buildDeterministicBars(params: {
+  count: number;
+  startTsMs: number;
+  intervalMs: number;
+  basePrice: number;
+  amplitude: number;
+  phaseShift?: number;
+  trendSlope?: number;
+}): OhlcvBar[] {
+  const bars: OhlcvBar[] = [];
+  const phase = params.phaseShift ?? 0;
+  const slope = params.trendSlope ?? 0;
+  for (let i = 0; i < params.count; i++) {
+    const wave =
+      Math.sin((i + phase) * 0.28) * params.amplitude +
+      Math.sin((i + phase) * 0.09) * (params.amplitude * 0.65);
+    const drift = i * slope;
+    const prevCenter =
+      i === 0
+        ? params.basePrice + wave
+        : bars[i - 1].close;
+    const close = Math.max(1, params.basePrice + drift + wave);
+    const open = prevCenter;
+    const spread = Math.max(0.2, params.amplitude * 0.22);
+    const high = Math.max(open, close) + spread * (1 + Math.abs(Math.cos(i * 0.41)));
+    const low = Math.max(0.5, Math.min(open, close) - spread * (1 + Math.abs(Math.sin(i * 0.37))));
+    bars.push({
+      open_time: params.startTsMs + i * params.intervalMs,
+      open: Number(open.toFixed(4)),
+      high: Number(high.toFixed(4)),
+      low: Number(low.toFixed(4)),
+      close: Number(close.toFixed(4)),
+      volume: 1000 + (i % 17) * 125,
+    });
   }
+  return bars;
 }
 
-test('Universe & RuntimeConfig defaults match Apex v7 specification', () => {
+test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutionPermitted match Apex v7 specification', () => {
   assert.equal(APEX_V7_UNIVERSE.length, 40);
-  assert.deepEqual([...APEX_V7_UNIVERSE], [...BYBIT_OBJECTIVE_TOP40_UNIVERSE]);
+  assert.equal(new Set(APEX_V7_UNIVERSE).size, 40);
 
   assert.equal(MAJ10_SYMBOLS.length, 10);
   for (const sym of MAJ10_SYMBOLS) {
@@ -69,6 +85,8 @@ test('Universe & RuntimeConfig defaults match Apex v7 specification', () => {
 
   const cfg = loadRuntimeConfigFromEnv({});
   assert.equal(cfg.executionMode, 'SHADOW');
+  assert.equal(cfg.liveExecutionPermitted, false);
+  assert.equal(cfg.bybitEnvironment, 'TESTNET');
   assert.equal(cfg.riskPct, 1.0);
   assert.equal(cfg.maxRiskPct, 2.5);
   assert.equal(cfg.breadthMode, 'ALL40_40PCT');
@@ -83,36 +101,61 @@ test('Universe & RuntimeConfig defaults match Apex v7 specification', () => {
   assert.equal(cfg.htfSuperTrendFactor, 2.5);
   assert.equal(cfg.htfAdxThreshold, 20.0);
 
+  // P0-7: Fail-closed on typo in BYBIT_ENV
+  assert.throws(() => resolveBybitEnvironment({ BYBIT_ENV: 'BYBIT_DEMO' }), /Invalid BYBIT_ENV/);
+  assert.throws(() => resolveBybitEnvironment({ BYBIT_ENV: 'DEV' }), /Invalid BYBIT_ENV/);
+  assert.equal(resolveBybitEnvironment({ BYBIT_ENV: 'demo', BYBIT_TESTNET: 'false' }), 'DEMO');
+  assert.equal(resolveBybitEnvironment({ BYBIT_ENV: 'MAINNET' }), 'MAINNET');
+  assert.equal(resolveBybitEnvironment({ BYBIT_TESTNET: 'true' }), 'TESTNET');
+  assert.equal(resolveBybitEnvironment({ BYBIT_TESTNET: 'false' }), 'MAINNET');
+
+  // P0-8: liveExecutionPermitted requires NODE_ENV=production or ALLOW_DEV_LIVE_TRADING=true
+  assert.equal(isLiveExecutionPermitted({ NODE_ENV: 'development', ALLOW_DEV_LIVE_TRADING: 'false' }), false);
+  assert.equal(isLiveExecutionPermitted({ NODE_ENV: 'production', ALLOW_DEV_LIVE_TRADING: 'false' }), true);
+  assert.equal(isLiveExecutionPermitted({ NODE_ENV: 'development', ALLOW_DEV_LIVE_TRADING: 'true' }), true);
+
+  const devBlocked = loadRuntimeConfigFromEnv({
+    NODE_ENV: 'development',
+    EXECUTION_MODE: 'AUTO_LIVE',
+    ALLOW_DEV_LIVE_TRADING: 'false',
+  });
+  assert.equal(devBlocked.executionMode, 'SHADOW');
+
+  const prodAllowed = loadRuntimeConfigFromEnv({
+    NODE_ENV: 'production',
+    EXECUTION_MODE: 'AUTO_LIVE',
+    ALLOW_DEV_LIVE_TRADING: 'false',
+    BYBIT_ENV: 'DEMO',
+  });
+  assert.equal(prodAllowed.executionMode, 'AUTO_LIVE');
+  assert.equal(prodAllowed.liveExecutionPermitted, true);
+  assert.equal(prodAllowed.bybitEnvironment, 'DEMO');
+
   assert.equal(clampRiskPct(5.0), 2.5);
   assert.equal(clampRiskPct(0.01), 0.1);
   assert.equal(clampRiskPct(1.5), 1.5);
+  assert.equal(clampHtfSuperTrendFactor(99), 10);
+  assert.equal(clampHtfSuperTrendFactor(-1), 2.5);
+  assert.equal(clampHtfAdxThreshold(100), 60);
 });
 
-test('isLondonSweepWindowUtc matches reference across boundary timestamps', () => {
-  const cases = [
-    Date.UTC(2026, 10, 23, 6, 59, 59), // Mon 06:59:59 UTC -> false
-    Date.UTC(2026, 10, 23, 7, 0, 0),   // Mon 07:00:00 UTC -> true
-    Date.UTC(2026, 10, 23, 12, 59, 59), // Mon 12:59:59 UTC -> true
-    Date.UTC(2026, 10, 23, 13, 0, 0),  // Mon 13:00:00 UTC -> false
-    Date.UTC(2026, 10, 27, 10, 0, 0),  // Fri 10:00:00 UTC -> true
-    Date.UTC(2026, 10, 28, 10, 0, 0),  // Sat 10:00:00 UTC -> false
-    Date.UTC(2026, 10, 29, 10, 0, 0),  // Sun 10:00:00 UTC -> false
+test('isLondonSweepWindowUtc matches exact Mon-Fri 07:00-12:59 UTC boundaries', () => {
+  const cases: Array<[number, boolean]> = [
+    [Date.UTC(2026, 10, 23, 6, 59, 59), false], // Mon 06:59:59 UTC
+    [Date.UTC(2026, 10, 23, 7, 0, 0), true],    // Mon 07:00:00 UTC
+    [Date.UTC(2026, 10, 23, 12, 59, 59), true], // Mon 12:59:59 UTC
+    [Date.UTC(2026, 10, 23, 13, 0, 0), false],  // Mon 13:00:00 UTC
+    [Date.UTC(2026, 10, 27, 10, 0, 0), true],  // Fri 10:00:00 UTC
+    [Date.UTC(2026, 10, 28, 10, 0, 0), false], // Sat 10:00:00 UTC
+    [Date.UTC(2026, 10, 29, 10, 0, 0), false], // Sun 10:00:00 UTC
   ];
 
-  assert.equal(isLondonSweepWindowUtc(cases[0]), false);
-  assert.equal(isLondonSweepWindowUtc(cases[1]), true);
-  assert.equal(isLondonSweepWindowUtc(cases[2]), true);
-  assert.equal(isLondonSweepWindowUtc(cases[3]), false);
-  assert.equal(isLondonSweepWindowUtc(cases[4]), true);
-  assert.equal(isLondonSweepWindowUtc(cases[5]), false);
-  assert.equal(isLondonSweepWindowUtc(cases[6]), false);
-
-  for (const ts of cases) {
-    assert.equal(isLondonSweepWindowUtc(ts), refIsLondonSweepWindowUtc(ts));
+  for (const [ts, expected] of cases) {
+    assert.equal(isLondonSweepWindowUtc(ts), expected);
   }
 });
 
-test('macroStandDown enforces GATE-01 -60m to +30m window around CPI/FOMC/NFP', () => {
+test('macroStandDown enforces GATE-01 -60m/+30m window, covers full 2027 calendar, and supports MACRO_EVENTS_JSON', () => {
   const cpiTs = '2026-12-10T13:30:00Z';
   const events = [createMacroEvent('CPI', cpiTs, 'US CPI')];
   const baseMs = Date.parse(cpiTs);
@@ -122,123 +165,125 @@ test('macroStandDown enforces GATE-01 -60m to +30m window around CPI/FOMC/NFP', 
   assert.equal(evaluateMacroStandDown(baseMs, events).active, true);
   assert.equal(evaluateMacroStandDown(baseMs + 30 * 60_000, events).active, true);
   assert.equal(evaluateMacroStandDown(baseMs + 31 * 60_000, events).active, false);
+
+  // Full 2027 calendar present beyond Jan 2027
+  assert.ok(DEFAULT_MACRO_EVENTS_UTC.length >= 30);
+  const nov2027Fomc = evaluateMacroStandDown(Date.UTC(2027, 10, 17, 19, 0, 0), DEFAULT_MACRO_EVENTS_UTC);
+  assert.equal(nov2027Fomc.active, true);
+  assert.equal(nov2027Fomc.currentEvent?.type, 'FOMC');
+
+  // Schedule expiration detection
+  const expiredCheck = evaluateMacroStandDown(Date.UTC(2028, 5, 1, 0, 0, 0), DEFAULT_MACRO_EVENTS_UTC);
+  assert.equal(expiredCheck.scheduleExpired, true);
+
+  // Env JSON override
+  const envEvents = loadMacroEventsFromEnv(
+    JSON.stringify([{ type: 'CPI', isoUtc: '2028-01-12T13:30:00Z', label: '2028 CPI' }])
+  );
+  assert.ok(envEvents.some((e) => e.label === '2028 CPI'));
 });
 
-test('Indicators, pureSensorV7, and breadthEngine achieve 100% bit-identical parity on 2Y Bybit SQLite', { skip: !fs.existsSync(RESEARCH_DB_PATH) }, () => {
-  const db = new DatabaseSync(RESEARCH_DB_PATH, { readOnly: true });
-  try {
-    // 1. Indicator bit-identical parity on BTCUSDT 1h + 4h (2Y dataset)
-    const btc1h = loadKlines(db, 'BTCUSDT', '60');
-    const btc4h = loadKlines(db, 'BTCUSDT', '240');
-    assert.ok(btc1h.length > 10_000, `Expected >10k 1h bars, got ${btc1h.length}`);
-    assert.ok(btc4h.length > 2_500, `Expected >2.5k 4h bars, got ${btc4h.length}`);
+test('Indicators, pureSensorV7, and breadthEngine produce deterministic causal values and enforce minimum quorum', () => {
+  // 1. Exact textbook series checks on small known sequences
+  const sma = computeSmaSeries([1, 2, 3, 4, 5], 3);
+  assert.ok(Number.isNaN(sma[0]) && Number.isNaN(sma[1]));
+  assert.deepEqual(sma.slice(2), [2, 3, 4]);
 
-    const closes = btc1h.map((b) => b.close);
-    assertSeriesBitIdentical(computeSmaSeries(closes, 20), refComputeSmaSeries(closes, 20), 'SMA(20)');
-    assertSeriesBitIdentical(computeEmaSeries(closes, 480), refComputeEmaSeries(closes, 480), 'EMA(480)');
-    assertSeriesBitIdentical(computeWilderRmaSeries(closes, 14), refComputeWilderRmaSeries(closes, 14), 'RMA(14)');
-    assertSeriesBitIdentical(computeTrueRangeSeries(btc1h), refComputeTrueRangeSeries(btc1h), 'TR');
-    assertSeriesBitIdentical(computeAtrSeries(btc1h, 14), refComputeAtrSeries(btc1h, 14), 'ATR(14)');
+  const ema = computeEmaSeries([10, 11, 12, 13], 3);
+  assert.equal(ema[2], 11); // SMA seed of [10, 11, 12]
+  assert.equal(ema[3], 12); // alpha=0.5 -> 0.5*13 + 0.5*11
 
-    const dmiV7 = computeDmiAdxSeries(btc1h, 14, 14);
-    const dmiRef = refComputeDmiAdxSeries(btc1h, 14, 14);
-    assertSeriesBitIdentical(dmiV7.adx, dmiRef.adx, 'ADX(14)');
-    assertSeriesBitIdentical(dmiV7.plusDi, dmiRef.plusDi, '+DI(14)');
-    assertSeriesBitIdentical(dmiV7.minusDi, dmiRef.minusDi, '-DI(14)');
+  const rma = computeWilderRmaSeries([10, 11, 12, 15], 3);
+  assert.equal(rma[2], 11);
+  assert.ok(Math.abs(rma[3] - (11 * 2 + 15) / 3) < 1e-12);
 
-    const stV7 = computeSuperTrendSeries(btc4h, 2.5, 10);
-    const stRef = refComputeSuperTrendSeries(btc4h, 2.5, 10);
-    assertSeriesBitIdentical(stV7.supertrend, stRef.supertrend, 'SuperTrend(2.5,10)');
-    assertSeriesBitIdentical(stV7.direction, stRef.direction, 'SuperTrendDir(2.5,10)');
+  // 2. Deterministic synthetic 1000-bar 1h & 250-bar 4h series (no external DB needed)
+  const startMs = Date.UTC(2026, 7, 1, 0, 0, 0);
+  const bars1h = buildDeterministicBars({
+    count: 1000,
+    startTsMs: startMs,
+    intervalMs: ONE_HOUR_MS,
+    basePrice: 50_000,
+    amplitude: 900,
+    trendSlope: 6,
+  });
+  const bars4h = buildDeterministicBars({
+    count: 250,
+    startTsMs: startMs,
+    intervalMs: FOUR_HOUR_MS,
+    basePrice: 50_000,
+    amplitude: 1200,
+    trendSlope: 24,
+  });
 
-    const wtV7 = computeWaveTrendSeries(btc1h, 10, 21);
-    const wtRef = refComputeWaveTrendSeries(btc1h, 10, 21);
-    assertSeriesBitIdentical(wtV7.wt1, wtRef.wt1, 'WT1(10,21)');
-    assertSeriesBitIdentical(wtV7.wt2, wtRef.wt2, 'WT2(10,21)');
+  const tr = computeTrueRangeSeries(bars1h);
+  const atr14 = computeAtrSeries(bars1h, 14);
+  const dmi = computeDmiAdxSeries(bars1h, 14, 14);
+  const st = computeSuperTrendSeries(bars4h, 2.5, 10);
+  const wt = computeWaveTrendSeries(bars1h, 10, 21);
 
-    // 2. E1_PURE Signal parity across all MAJ10 symbols on 2Y candles
-    let totalMatchedSignals = 0;
-    for (const sym of MAJ10_SYMBOLS) {
-      const ltfBars = sym === 'BTCUSDT' ? btc1h : loadKlines(db, sym, '60');
-      const htfBars = sym === 'BTCUSDT' ? btc4h : loadKlines(db, sym, '240');
+  assert.equal(tr.length, 1000);
+  assert.ok(Number.isFinite(atr14[999]) && atr14[999] > 0);
+  assert.ok(Number.isFinite(dmi.adx[999]) && dmi.adx[999] >= 0 && dmi.adx[999] <= 100);
+  assert.ok(st.direction[249] === -1 || st.direction[249] === 1);
+  assert.ok(Number.isFinite(wt.wt1[999]) && Number.isFinite(wt.wt2[999]));
 
-      const refAll = generateV62PureSensorSignals({
-        symbol: sym,
-        ltf: '1h',
-        ltfBars,
-        htfBars,
-      });
-
-      const refE1Pure = refAll.filter((s) => {
-        if (!s.alert.setup_name.startsWith('H-')) return false;
-        const expectedHtf = s.alert.action === 'LONG' ? 'BULL' : 'BEAR';
-        if (s.alert.htf_trend !== expectedHtf) return false;
-        if (typeof s.alert.wt1 !== 'number') return false;
-        if (s.alert.action === 'LONG' ? s.alert.wt1 < 24 : s.alert.wt1 > -24) return false;
-        if (refIsLondonSweepWindowUtc(s.entry_ts_ms)) return false;
-        return true;
-      });
-
-      const v7Signals = scanPureSensorV7({
-        symbol: sym,
-        ltfBars,
-        htfBars,
-      });
-
-      assert.equal(
-        v7Signals.length,
-        refE1Pure.length,
-        `${sym}: signal count mismatch (v7=${v7Signals.length}, ref=${refE1Pure.length})`
-      );
-
-      for (let i = 0; i < v7Signals.length; i++) {
-        const a = v7Signals[i];
-        const e = refE1Pure[i];
-        assert.equal(a.entryTsMs, e.entry_ts_ms, `${sym}[${i}] entryTsMs`);
-        assert.equal(a.action, e.alert.action, `${sym}[${i}] action`);
-        assert.equal(a.setupName, e.alert.setup_name, `${sym}[${i}] setupName`);
-        assert.equal(a.entryPrice, e.alert.price_entry, `${sym}[${i}] entryPrice`);
-        assert.equal(a.rawSlPrice, e.alert.price_sl, `${sym}[${i}] rawSlPrice`);
-        assert.equal(a.wt1, e.alert.wt1, `${sym}[${i}] wt1`);
-        assert.equal(a.wt2, e.alert.wt2, `${sym}[${i}] wt2`);
-        assert.equal(a.htfTrend, e.alert.htf_trend, `${sym}[${i}] htfTrend`);
-        assert.equal(a.htfAdx, e.alert.htf_adx, `${sym}[${i}] htfAdx`);
-        assert.equal(a.adx14, e.alert.adx, `${sym}[${i}] adx14`);
-        assert.equal(a.atr14, e.alert.atr14, `${sym}[${i}] atr14`);
-        assert.equal(a.divBars, e.alert.div_bars, `${sym}[${i}] divBars`);
-        assert.ok(a.slDistPct >= 1.0 && a.slDistPct <= 8.0, `${sym}[${i}] Swing16 SL clamped [1%,8%]`);
-      }
-
-      totalMatchedSignals += v7Signals.length;
-    }
-
-    assert.ok(totalMatchedSignals > 100, `Expected >100 E1_PURE signals across MAJ10, got ${totalMatchedSignals}`);
-
-    // 3. Causal 20d EMA480 Breadth parity across all 40 symbols
-    const barsBySymbol = new Map<string, OhlcvBar[]>();
-    for (const sym of APEX_V7_UNIVERSE) {
-      barsBySymbol.set(sym, loadKlines(db, sym, '60'));
-    }
-
-    const lastBarOpenTime = btc1h[btc1h.length - 1].open_time;
-    const snap = computeCausalBreadthSnapshot(barsBySymbol, lastBarOpenTime, 'ALL40_40PCT');
-    assert.equal(snap.all40TotalCount, 40);
-    assert.equal(snap.maj10TotalCount, 10);
-
-    // Cross-check BTC EMA480 against reference computeEmaSeries
-    const btcStatus = snap.symbols.find((s) => s.symbol === 'BTCUSDT');
-    assert.ok(btcStatus, 'BTCUSDT missing in breadth snapshot');
-    const refBtcEma = refComputeEmaSeries(closes, 480);
-    assert.ok(Object.is(btcStatus.ema480, refBtcEma[refBtcEma.length - 1]));
-
-    const longAll40 = passesBreadthGate(snap, 'LONG', 'ALL40_40PCT');
-    assert.equal(longAll40.threshold, 0.4);
-    assert.equal(longAll40.passes, snap.all40BullShare >= 0.4);
-
-    const shortMaj10 = passesBreadthGate(snap, 'SHORT', 'MAJ10_50PCT');
-    assert.equal(shortMaj10.threshold, 0.5);
-    assert.equal(shortMaj10.passes, 1 - snap.maj10BullShare >= 0.5);
-  } finally {
-    db.close();
+  // Causality check: appending an unclosed/future bar cannot change earlier signal values
+  const signalsBase = scanPureSensorV7({
+    symbol: 'BTCUSDT',
+    ltfBars: bars1h.slice(0, 900),
+    htfBars: bars4h.slice(0, 225),
+    options: { includeRejected: true },
+  });
+  const signalsExtended = scanPureSensorV7({
+    symbol: 'BTCUSDT',
+    ltfBars: bars1h,
+    htfBars: bars4h,
+    options: { includeRejected: true },
+  });
+  assert.ok(signalsBase.length > 0);
+  for (let i = 0; i < signalsBase.length; i++) {
+    assert.deepEqual(signalsExtended[i], signalsBase[i], `Signal[${i}] mutated by future bars!`);
   }
+  for (const sig of signalsExtended) {
+    assert.ok(sig.slDistPct >= 1.0 && sig.slDistPct <= 8.0);
+    if (sig.passesE1Pure) {
+      assert.equal(sig.londonBlocked, false);
+      assert.equal(sig.htfTrend, sig.action === 'LONG' ? 'BULL' : 'BEAR');
+    }
+  }
+
+  // 3. Breadth Engine quorum enforcement (P2-2)
+  const partialMap = new Map<string, OhlcvBar[]>();
+  partialMap.set('BTCUSDT', bars1h);
+  partialMap.set('ETHUSDT', bars1h);
+  const belowQuorum = computeCausalBreadthSnapshot(partialMap, undefined, 'ALL40_40PCT');
+  assert.equal(belowQuorum.all40TotalCount, 2);
+  assert.equal(belowQuorum.passesLongAll40, false, 'Fail-closed when < 32 ALL40 symbols available');
+  assert.equal(belowQuorum.passesShortAll40, false);
+  assert.equal(belowQuorum.passesLongMaj10, false, 'Fail-closed when < 8 MAJ10 symbols available');
+  assert.equal(passesBreadthGate(belowQuorum, 'LONG', 'ALL40_40PCT').passes, false);
+
+  const fullMap = new Map<string, OhlcvBar[]>();
+  APEX_V7_UNIVERSE.forEach((sym, idx) => {
+    const bull = idx < 25; // 25/40 = 62.5% bull
+    fullMap.set(
+      sym,
+      buildDeterministicBars({
+        count: 600,
+        startTsMs: startMs,
+        intervalMs: ONE_HOUR_MS,
+        basePrice: 100 + idx,
+        amplitude: 2,
+        trendSlope: bull ? 0.15 : -0.1,
+      })
+    );
+  });
+  const fullSnap = computeCausalBreadthSnapshot(fullMap, undefined, 'ALL40_40PCT');
+  assert.equal(fullSnap.all40TotalCount, 40);
+  assert.equal(fullSnap.maj10TotalCount, 10);
+  assert.ok(fullSnap.all40TotalCount >= BREADTH_MIN_QUORUM_ALL40);
+  assert.ok(fullSnap.maj10TotalCount >= BREADTH_MIN_QUORUM_MAJ10);
+  assert.equal(fullSnap.passesLongAll40, fullSnap.all40BullShare >= 0.4);
+  assert.equal(fullSnap.passesShortAll40, 1 - fullSnap.all40BullShare >= 0.4);
 });

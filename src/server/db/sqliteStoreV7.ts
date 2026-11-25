@@ -40,7 +40,6 @@ export class SqliteStoreV7 {
       PRAGMA wal_autocheckpoint = 1000;
       PRAGMA journal_size_limit = 33554432;
       PRAGMA cache_size = -16384;
-      PRAGMA foreign_keys = ON;
     `);
   }
 
@@ -89,6 +88,7 @@ export class SqliteStoreV7 {
       );
       CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
       CREATE INDEX IF NOT EXISTS idx_orders_symbol ON orders(symbol);
+      CREATE INDEX IF NOT EXISTS idx_orders_mode_status ON orders(mode, status);
 
       CREATE TABLE IF NOT EXISTS positions (
         id TEXT PRIMARY KEY,
@@ -119,6 +119,7 @@ export class SqliteStoreV7 {
       );
       CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
       CREATE INDEX IF NOT EXISTS idx_positions_closed_at ON positions(closed_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_positions_mode_status ON positions(mode, status);
 
       CREATE TABLE IF NOT EXISTS breadth (
         timestamp_ms INTEGER PRIMARY KEY,
@@ -136,15 +137,29 @@ export class SqliteStoreV7 {
     `);
   }
 
-  public getPragmaStatus(): { journalMode: string; foreignKeys: number; busyTimeout: number } {
+  public getPragmaStatus(): { journalMode: string; busyTimeout: number } {
     const jm = this.db.prepare('PRAGMA journal_mode;').get() as { journal_mode: string };
-    const fk = this.db.prepare('PRAGMA foreign_keys;').get() as { foreign_keys: number };
     const bt = this.db.prepare('PRAGMA busy_timeout;').get() as { timeout: number };
     return {
       journalMode: String(jm?.journal_mode ?? ''),
-      foreignKeys: Number(fk?.foreign_keys ?? 0),
       busyTimeout: Number(bt?.timeout ?? 0),
     };
+  }
+
+  public runInTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
   }
 
   public upsertSignal(signal: PureSignalV7, createdAtMs = Date.now()): void {
@@ -155,8 +170,13 @@ export class SqliteStoreV7 {
         passes_e1_pure, payload_json, created_at_ms
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
-        payload_json = excluded.payload_json,
-        passes_e1_pure = excluded.passes_e1_pure
+        swing16_sl_price = excluded.swing16_sl_price,
+        sl_dist_pct = excluded.sl_dist_pct,
+        wt1 = excluded.wt1,
+        htf_trend = excluded.htf_trend,
+        volume_30d_usd = excluded.volume_30d_usd,
+        passes_e1_pure = excluded.passes_e1_pure,
+        payload_json = excluded.payload_json
     `);
     stmt.run(
       signal.id,
@@ -174,6 +194,15 @@ export class SqliteStoreV7 {
       JSON.stringify(signal),
       createdAtMs
     );
+  }
+
+  public upsertSignalsBatch(signals: readonly PureSignalV7[], createdAtMs = Date.now()): void {
+    if (signals.length === 0) return;
+    this.runInTransaction(() => {
+      for (const sig of signals) {
+        this.upsertSignal(sig, createdAtMs);
+      }
+    });
   }
 
   public getRecentSignals(limit = 100): PureSignalV7[] {
@@ -256,6 +285,27 @@ export class SqliteStoreV7 {
     );
   }
 
+  public fillOrderAndInsertPosition(params: {
+    orderLinkId: string;
+    updatedAtMs: number;
+    filledAtMs: number;
+    fillPrice: number;
+    bybitOrderId?: string | null;
+    position: PositionRecord;
+  }): void {
+    this.runInTransaction(() => {
+      this.updateOrderStatus({
+        orderLinkId: params.orderLinkId,
+        status: 'FILLED',
+        updatedAtMs: params.updatedAtMs,
+        bybitOrderId: params.bybitOrderId,
+        filledAtMs: params.filledAtMs,
+        fillPrice: params.fillPrice,
+      });
+      this.insertPosition(params.position);
+    });
+  }
+
   private mapOrderRow(row: Record<string, unknown>): OrderRecord {
     return {
       id: String(row.id),
@@ -288,10 +338,14 @@ export class SqliteStoreV7 {
     return row ? this.mapOrderRow(row) : null;
   }
 
-  public getPendingOrders(): OrderRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM orders WHERE status = 'PENDING_LIMIT' ORDER BY created_at_ms ASC")
-      .all() as Array<Record<string, unknown>>;
+  public getPendingOrders(mode?: ExecutionMode): OrderRecord[] {
+    const rows = mode
+      ? (this.db
+          .prepare("SELECT * FROM orders WHERE status = 'PENDING_LIMIT' AND mode = ? ORDER BY created_at_ms ASC")
+          .all(mode) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare("SELECT * FROM orders WHERE status = 'PENDING_LIMIT' ORDER BY created_at_ms ASC")
+          .all() as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapOrderRow(r));
   }
 
@@ -417,24 +471,36 @@ export class SqliteStoreV7 {
     };
   }
 
-  public getOpenPositions(): PositionRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY opened_at_ms ASC")
-      .all() as Array<Record<string, unknown>>;
+  public getOpenPositions(mode?: ExecutionMode): PositionRecord[] {
+    const rows = mode
+      ? (this.db
+          .prepare("SELECT * FROM positions WHERE status = 'OPEN' AND mode = ? ORDER BY opened_at_ms ASC")
+          .all(mode) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY opened_at_ms ASC")
+          .all() as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapPositionRow(r));
   }
 
-  public getClosedPositions(limit = 100): PositionRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM positions WHERE status = 'CLOSED' ORDER BY closed_at_ms DESC LIMIT ?")
-      .all(limit) as Array<Record<string, unknown>>;
+  public getClosedPositions(limit = 100, mode?: ExecutionMode): PositionRecord[] {
+    const rows = mode
+      ? (this.db
+          .prepare("SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? ORDER BY closed_at_ms DESC LIMIT ?")
+          .all(mode, limit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare("SELECT * FROM positions WHERE status = 'CLOSED' ORDER BY closed_at_ms DESC LIMIT ?")
+          .all(limit) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapPositionRow(r));
   }
 
-  public getClosedPositionsSince(sinceMs: number): PositionRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM positions WHERE status = 'CLOSED' AND closed_at_ms >= ? ORDER BY closed_at_ms ASC")
-      .all(sinceMs) as Array<Record<string, unknown>>;
+  public getClosedPositionsSince(sinceMs: number, mode?: ExecutionMode): PositionRecord[] {
+    const rows = mode
+      ? (this.db
+          .prepare("SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? AND closed_at_ms >= ? ORDER BY closed_at_ms ASC")
+          .all(mode, sinceMs) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare("SELECT * FROM positions WHERE status = 'CLOSED' AND closed_at_ms >= ? ORDER BY closed_at_ms ASC")
+          .all(sinceMs) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapPositionRow(r));
   }
 
@@ -480,24 +546,46 @@ export class SqliteStoreV7 {
     return row ? (JSON.parse(row.value) as T) : null;
   }
 
-  public getPeakEquityUsd(): number | null {
-    return this.getKv<number>('peak_equity_usd');
+  private peakEquityKey(mode?: ExecutionMode): string {
+    if (mode === 'AUTO_LIVE') return 'peak_equity_usd_live';
+    if (mode === 'SHADOW') return 'peak_equity_usd_shadow';
+    return 'peak_equity_usd';
   }
 
-  public setPeakEquityUsd(equityUsd: number): void {
+  public getPeakEquityUsd(mode?: ExecutionMode): number | null {
+    return this.getKv<number>(this.peakEquityKey(mode));
+  }
+
+  public setPeakEquityUsd(equityUsd: number, mode?: ExecutionMode): void {
     if (!Number.isFinite(equityUsd) || equityUsd <= 0) return;
-    const prev = this.getPeakEquityUsd();
+    const key = this.peakEquityKey(mode);
+    const prev = this.getKv<number>(key);
     if (prev === null || equityUsd > prev) {
-      this.setKv('peak_equity_usd', equityUsd);
+      this.setKv(key, equityUsd);
     }
   }
 
-  public resetPeakEquityUsd(equityUsd?: number | null): void {
+  public resetPeakEquityUsd(equityUsd?: number | null, mode?: ExecutionMode): void {
+    const key = this.peakEquityKey(mode);
     if (typeof equityUsd === 'number' && Number.isFinite(equityUsd) && equityUsd > 0) {
-      this.setKv('peak_equity_usd', equityUsd);
+      this.setKv(key, equityUsd);
       return;
     }
-    this.db.prepare('DELETE FROM kv WHERE key = ?').run('peak_equity_usd');
+    this.db.prepare('DELETE FROM kv WHERE key = ?').run(key);
+  }
+
+  public getCircuitBreakerResetAtMs(mode?: ExecutionMode): number | null {
+    const key = mode === 'AUTO_LIVE' ? 'cb_reset_at_ms_live' : 'cb_reset_at_ms_shadow';
+    return this.getKv<number>(key);
+  }
+
+  public setCircuitBreakerResetAtMs(resetAtMs: number | null, mode?: ExecutionMode): void {
+    const key = mode === 'AUTO_LIVE' ? 'cb_reset_at_ms_live' : 'cb_reset_at_ms_shadow';
+    if (resetAtMs === null) {
+      this.db.prepare('DELETE FROM kv WHERE key = ?').run(key);
+      return;
+    }
+    this.setKv(key, resetAtMs, resetAtMs);
   }
 
   public getKillSwitchState(): KillSwitchState {
@@ -523,6 +611,11 @@ export class SqliteStoreV7 {
   }
 
   public close(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Ignore checkpoint errors on read-only or closed handles
+    }
     this.db.close();
   }
 }

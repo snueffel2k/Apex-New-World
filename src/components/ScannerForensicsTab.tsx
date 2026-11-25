@@ -13,7 +13,17 @@ interface ScannerForensicsTabProps {
   onTriggerScan: () => Promise<void>;
   onOpenPinModal: () => void;
   busyAction: string | null;
-  scanMessage: string | null;
+  scanResult: { type: 'ok' | 'err'; text: string } | null;
+}
+
+function formatPrice(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+  const abs = Math.abs(val);
+  if (abs === 0) return '0';
+  if (abs >= 1000) return val.toFixed(2);
+  if (abs >= 1) return val.toFixed(4);
+  if (abs >= 0.01) return val.toFixed(5);
+  return val.toFixed(7);
 }
 
 export function ScannerForensicsTab({
@@ -24,7 +34,7 @@ export function ScannerForensicsTab({
   onTriggerScan,
   onOpenPinModal,
   busyAction,
-  scanMessage,
+  scanResult,
 }: ScannerForensicsTabProps) {
   const closed = positions?.closedPositions ?? [];
   const e1Signals = signals.filter((s) => s.passesE1Pure).slice(0, 20);
@@ -53,9 +63,15 @@ export function ScannerForensicsTab({
         </button>
       </div>
 
-      {scanMessage && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 px-4 py-2.5 font-mono text-xs text-emerald-200">
-          {scanMessage}
+      {scanResult && (
+        <div
+          className={`rounded-lg border px-4 py-2.5 font-mono text-xs ${
+            scanResult.type === 'err'
+              ? 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+              : 'border-emerald-500/30 bg-emerald-950/30 text-emerald-200'
+          }`}
+        >
+          {scanResult.text}
         </div>
       )}
 
@@ -87,7 +103,7 @@ export function ScannerForensicsTab({
                   )}
                 </div>
                 <div className="mt-0.5 truncate text-[10px] text-slate-400">
-                  {sym.close.toPrecision(5)}
+                  {formatPrice(sym.close)}
                 </div>
               </div>
             ))}
@@ -134,9 +150,9 @@ export function ScannerForensicsTab({
                     </td>
                     <td className="py-2 pr-3">{sig.htfTrend}</td>
                     <td className="py-2 pr-3">{sig.wt1.toFixed(1)}</td>
-                    <td className="py-2 pr-3">{sig.entryPrice.toPrecision(5)}</td>
+                    <td className="py-2 pr-3">{formatPrice(sig.entryPrice)}</td>
                     <td className="py-2 pr-3 text-rose-300">
-                      {sig.swing16SlPrice.toPrecision(5)} ({sig.slDistPct.toFixed(2)}%)
+                      {formatPrice(sig.swing16SlPrice)} ({sig.slDistPct.toFixed(2)}%)
                     </td>
                   </tr>
                 ))}
@@ -177,7 +193,7 @@ export function ScannerForensicsTab({
                     <td className="py-2 pr-3 font-bold">{p.symbol}</td>
                     <td className="py-2 pr-3">{p.side}</td>
                     <td className="py-2 pr-3">
-                      {p.entryPrice.toPrecision(5)} → {p.exitPrice?.toPrecision(5) ?? '—'}
+                      {formatPrice(p.entryPrice)} → {formatPrice(p.exitPrice)}
                     </td>
                     <td className="py-2 pr-3">${p.riskUsd.toFixed(2)}</td>
                     <td className="py-2 pr-3 text-slate-400">

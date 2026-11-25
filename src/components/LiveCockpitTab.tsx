@@ -14,28 +14,54 @@ function formatUtc(tsMs: number | null): string {
   return new Date(tsMs).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
+function formatPrice(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+  const abs = Math.abs(val);
+  if (abs === 0) return '0';
+  if (abs >= 1000) return val.toFixed(2);
+  if (abs >= 1) return val.toFixed(4);
+  if (abs >= 0.01) return val.toFixed(5);
+  return val.toFixed(7);
+}
+
+function formatRemainingTtl(createdAtMs: number, limitTtlMs: number, nowMs: number): string {
+  const remainingMs = Math.max(0, createdAtMs + limitTtlMs - nowMs);
+  const mins = Math.ceil(remainingMs / 60_000);
+  if (mins <= 0) return 'Abgelaufen';
+  return `${mins}m Rest-TTL`;
+}
+
 function BreadthBar({
   label,
-  share,
+  longShare,
+  shortShare,
   threshold,
-  countText,
+  bullCount,
+  totalCount,
   active,
+  passesLong,
+  passesShort,
 }: {
   label: string;
-  share: number;
+  longShare: number;
+  shortShare: number;
   threshold: number;
-  countText: string;
+  bullCount: number;
+  totalCount: number;
   active: boolean;
+  passesLong: boolean;
+  passesShort: boolean;
 }) {
-  const pct = Math.max(0, Math.min(100, share * 100));
-  const passes = share >= threshold;
+  const longPct = Math.max(0, Math.min(100, longShare * 100));
+  const shortPct = Math.max(0, Math.min(100, shortShare * 100));
+  const anyPass = passesLong || passesShort;
   return (
     <div
       className={`rounded-lg border p-3 ${
         active ? 'border-emerald-500/40 bg-slate-900/90' : 'border-slate-800 bg-slate-900/40'
       }`}
     >
-      <div className="mb-1.5 flex items-center justify-between text-xs">
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="font-medium text-slate-200">
           {label}{' '}
           {active && (
@@ -44,19 +70,29 @@ function BreadthBar({
             </span>
           )}
         </span>
-        <span className={`font-mono font-semibold ${passes ? 'text-emerald-400' : 'text-amber-400'}`}>
-          {pct.toFixed(1)}% ({countText}) · Ziel ≥ {(threshold * 100).toFixed(0)}%
+        <span className={`font-mono font-semibold ${anyPass ? 'text-emerald-400' : 'text-amber-400'}`}>
+          L {longPct.toFixed(1)}% ({bullCount}/{totalCount}) · S {shortPct.toFixed(1)}% ({Math.max(0, totalCount - bullCount)}/{totalCount}) · ≥ {(threshold * 100).toFixed(0)}%
         </span>
       </div>
       <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
         <div
-          className={`h-full transition-all duration-300 ${passes ? 'bg-emerald-500' : 'bg-amber-500'}`}
-          style={{ width: `${pct}%` }}
+          className={`h-full transition-all duration-300 ${
+            passesLong ? 'bg-emerald-500' : passesShort ? 'bg-rose-500' : 'bg-amber-500'
+          }`}
+          style={{ width: `${longPct}%` }}
         />
         <div
           className="absolute top-0 bottom-0 w-0.5 bg-slate-200/80"
           style={{ left: `${threshold * 100}%` }}
         />
+      </div>
+      <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
+        <span className={passesLong ? 'text-emerald-400' : 'text-slate-500'}>
+          LONG {passesLong ? 'FREI' : 'GESPERRT'}
+        </span>
+        <span className={passesShort ? 'text-rose-400' : 'text-slate-500'}>
+          SHORT {passesShort ? 'FREI' : 'GESPERRT'}
+        </span>
       </div>
     </div>
   );
@@ -66,10 +102,14 @@ function SlotCard({
   index,
   position,
   order,
+  limitTtlMs,
+  nowMs,
 }: {
   index: number;
   position?: PositionRecord;
   order?: OrderRecord;
+  limitTtlMs: number;
+  nowMs: number;
 }) {
   if (!position && !order) {
     return (
@@ -101,11 +141,11 @@ function SlotCard({
         </div>
         <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
           <span className="text-slate-400">Entry</span>
-          <span className="text-right text-slate-200">{position.entryPrice.toPrecision(6)}</span>
+          <span className="text-right text-slate-200">{formatPrice(position.entryPrice)}</span>
           <span className="text-slate-400">Swing16 SL</span>
-          <span className="text-right text-rose-300">{position.slPrice.toPrecision(6)}</span>
+          <span className="text-right text-rose-300">{formatPrice(position.slPrice)}</span>
           <span className="text-slate-400">1.4R Trail</span>
-          <span className="text-right text-emerald-300">±{position.trailingStopDist.toPrecision(4)}</span>
+          <span className="text-right text-emerald-300">±{formatPrice(position.trailingStopDist)}</span>
           <span className="text-slate-400">Risk (1R)</span>
           <span className="text-right text-slate-200">${position.riskUsd.toFixed(2)}</span>
         </div>
@@ -133,13 +173,15 @@ function SlotCard({
             {order!.side} LIMIT
           </span>
         </div>
-        <span className="font-mono text-[11px] text-amber-300">45m TTL</span>
+        <span className="font-mono text-[11px] text-amber-300">
+          {formatRemainingTtl(order!.createdAtMs, limitTtlMs, nowMs)}
+        </span>
       </div>
       <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
         <span className="text-slate-400">PostOnly</span>
-        <span className="text-right text-slate-200">{order!.limitPrice.toPrecision(6)}</span>
+        <span className="text-right text-slate-200">{formatPrice(order!.limitPrice)}</span>
         <span className="text-slate-400">Swing16 SL</span>
-        <span className="text-right text-rose-300">{order!.slPrice.toPrecision(6)}</span>
+        <span className="text-right text-rose-300">{formatPrice(order!.slPrice)}</span>
         <span className="text-slate-400">Qty</span>
         <span className="text-right text-slate-200">{order!.qty}</span>
         <span className="text-slate-400">Risk (1R)</span>
@@ -164,11 +206,12 @@ export function LiveCockpitTab({
     );
   }
 
-  const { config, safety, breadth, macroStandDown, openPositions, pendingOrders, lastScanAtMs } = state;
+  const { config, safety, breadth, macroStandDown, openPositions, pendingOrders, lastScanAtMs, timestampMs } = state;
   const activeSlots: Array<{ position?: PositionRecord; order?: OrderRecord }> = [
     ...openPositions.map((position) => ({ position })),
     ...pendingOrders.map((order) => ({ order })),
   ];
+  const slotCount = Math.max(config.maxOpenSlots, activeSlots.length);
 
   const renderBreadth = (b: BreadthSnapshot | null) => {
     if (!b) {
@@ -181,18 +224,26 @@ export function LiveCockpitTab({
     return (
       <div className="grid gap-3 md:grid-cols-2">
         <BreadthBar
-          label="ALL40 Long-Breite (EMA 480)"
-          share={b.all40BullShare}
+          label="ALL40 Breite (EMA 480)"
+          longShare={b.longAlignedAll40}
+          shortShare={b.shortAlignedAll40}
           threshold={0.4}
-          countText={`${b.all40BullCount}/${b.all40TotalCount}`}
+          bullCount={b.all40BullCount}
+          totalCount={b.all40TotalCount}
           active={config.breadthMode === 'ALL40_40PCT'}
+          passesLong={b.passesLongAll40}
+          passesShort={b.passesShortAll40}
         />
         <BreadthBar
-          label="MAJ10 Long-Breite (EMA 480)"
-          share={b.maj10BullShare}
+          label="MAJ10 Breite (EMA 480)"
+          longShare={b.longAlignedMaj10}
+          shortShare={b.shortAlignedMaj10}
           threshold={0.5}
-          countText={`${b.maj10BullCount}/${b.maj10TotalCount}`}
+          bullCount={b.maj10BullCount}
+          totalCount={b.maj10TotalCount}
           active={config.breadthMode === 'MAJ10_50PCT'}
+          passesLong={b.passesLongMaj10}
+          passesShort={b.passesShortMaj10}
         />
       </div>
     );
@@ -235,10 +286,18 @@ export function LiveCockpitTab({
           </div>
           <div
             className={`mt-1.5 font-mono text-lg font-bold ${
-              macroStandDown.active ? 'text-amber-300' : 'text-emerald-300'
+              macroStandDown.active
+                ? 'text-amber-300'
+                : macroStandDown.scheduleExpired
+                  ? 'text-rose-300'
+                  : 'text-emerald-300'
             }`}
           >
-            {macroStandDown.active ? 'STAND-DOWN AKTIV' : 'FREI (CLEAR)'}
+            {macroStandDown.active
+              ? 'STAND-DOWN AKTIV'
+              : macroStandDown.scheduleExpired
+                ? 'KALENDER ABGELAUFEN'
+                : 'FREI (CLEAR)'}
           </div>
           <div className="mt-1 truncate text-[11px] text-slate-400" title={macroStandDown.reason}>
             {macroStandDown.reason}
@@ -290,23 +349,25 @@ export function LiveCockpitTab({
         {renderBreadth(breadth)}
       </section>
 
-      {/* 3-Slot Portfolio */}
+      {/* Portfolio Slots */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-semibold text-slate-100">
-            3-Slot Portfolio ({activeSlots.length} / {config.maxOpenSlots} belegt · max {config.maxSameDir} je Richtung)
+            {config.maxOpenSlots}-Slot Portfolio ({activeSlots.length} / {config.maxOpenSlots} belegt · max {config.maxSameDir} je Richtung)
           </h2>
           <span className="font-mono text-xs text-slate-400">
             Order-Präfix: <span className="text-slate-200">v7-*</span>
           </span>
         </div>
         <div className="grid gap-3 md:grid-cols-3">
-          {[0, 1, 2].map((idx) => (
+          {Array.from({ length: slotCount }, (_, idx) => (
             <SlotCard
               key={idx}
               index={idx}
               position={activeSlots[idx]?.position}
               order={activeSlots[idx]?.order}
+              limitTtlMs={config.limitTtlMs}
+              nowMs={timestampMs}
             />
           ))}
         </div>

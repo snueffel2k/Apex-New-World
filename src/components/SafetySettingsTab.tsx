@@ -27,15 +27,26 @@ export function SafetySettingsTab({
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('SHADOW');
   const [breadthMode, setBreadthMode] = useState<BreadthMode>('ALL40_40PCT');
   const [riskPct, setRiskPct] = useState<string>('1.0');
+  const [isDirty, setIsDirty] = useState(false);
+  const [initialized, setInitialized] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
-    if (state) {
+    if (!state) return;
+    if (!initialized || !isDirty) {
       setExecutionMode(state.config.executionMode);
       setBreadthMode(state.config.breadthMode);
       setRiskPct(String(state.config.riskPct));
+      setInitialized(true);
     }
-  }, [state]);
+  }, [
+    state,
+    state?.config.executionMode,
+    state?.config.breadthMode,
+    state?.config.riskPct,
+    initialized,
+    isDirty,
+  ]);
 
   if (!state) {
     return (
@@ -66,11 +77,16 @@ export function SafetySettingsTab({
     if (err) {
       setFeedback({ type: 'err', text: err });
     } else {
+      setIsDirty(false);
       setFeedback({ type: 'ok', text: 'Konfiguration gespeichert & persistiert.' });
     }
   };
 
   const checklist = [
+    {
+      label: `Bybit-Zielumgebung: ${config.bybitEnvironment}`,
+      ok: config.bybitEnvironment !== 'MAINNET' || config.liveExecutionPermitted,
+    },
     {
       label: 'Owner-PIN & Vault-Secret konfiguriert',
       ok: authConfigured,
@@ -84,12 +100,12 @@ export function SafetySettingsTab({
       ok: safety.isolatedMarginVerified,
     },
     {
-      label: `SAFE-04 aktiv (-4.0R 24h Cap / 25% DD Kill-Switch)`,
+      label: `SAFE-04 aktiv (${safety.rolling24hLossCapR.toFixed(1)}R 24h Cap / ${safety.maxEquityDdPct.toFixed(0)}% DD Kill-Switch)`,
       ok: !safety.safeModeHalted,
     },
     {
       label: 'GATE-01 US-Makro-Stand-Down (-60m/+30m CPI/FOMC/NFP) frei',
-      ok: !state.macroStandDown.active,
+      ok: !state.macroStandDown.active && !state.macroStandDown.scheduleExpired,
     },
   ];
 
@@ -116,6 +132,14 @@ export function SafetySettingsTab({
           )}
         </div>
 
+        {!config.liveExecutionPermitted && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+            Split-Brain-Schutz: <code className="font-mono">AUTO_LIVE</code> ist in dieser Umgebung gesperrt (erfordert{' '}
+            <code className="font-mono">NODE_ENV=production</code> oder{' '}
+            <code className="font-mono">ALLOW_DEV_LIVE_TRADING=true</code>).
+          </div>
+        )}
+
         {safety.foreignBotDetected && (
           <div className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-950/30 p-3 text-xs text-rose-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
@@ -136,8 +160,12 @@ export function SafetySettingsTab({
                 <button
                   key={mode}
                   type="button"
-                  onClick={() => setExecutionMode(mode)}
-                  className={`rounded-lg border px-3 py-2 font-mono text-xs font-semibold transition ${
+                  disabled={mode === 'AUTO_LIVE' && !config.liveExecutionPermitted}
+                  onClick={() => {
+                    setExecutionMode(mode);
+                    setIsDirty(true);
+                  }}
+                  className={`rounded-lg border px-3 py-2 font-mono text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
                     executionMode === mode
                       ? mode === 'AUTO_LIVE'
                         ? 'border-rose-500 bg-rose-500/20 text-rose-200'
@@ -160,7 +188,10 @@ export function SafetySettingsTab({
                 <button
                   key={bm}
                   type="button"
-                  onClick={() => setBreadthMode(bm)}
+                  onClick={() => {
+                    setBreadthMode(bm);
+                    setIsDirty(true);
+                  }}
                   className={`rounded-lg border px-2.5 py-2 font-mono text-xs font-semibold transition ${
                     breadthMode === bm
                       ? 'border-sky-500 bg-sky-500/20 text-sky-200'
@@ -184,10 +215,19 @@ export function SafetySettingsTab({
             max={config.maxRiskPct}
             step="0.1"
             value={riskPct}
-            onChange={(e) => setRiskPct(e.target.value)}
+            onChange={(e) => {
+              setRiskPct(e.target.value);
+              setIsDirty(true);
+            }}
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none sm:w-48"
           />
         </div>
+
+        {isDirty && (
+          <div className="text-[11px] text-amber-300">
+            Ungespeicherte Änderungen (Auto-Refresh pausiert, bis du speicherst oder zurücksetzt).
+          </div>
+        )}
 
         {feedback && (
           <div
@@ -201,13 +241,30 @@ export function SafetySettingsTab({
           </div>
         )}
 
-        <button
-          type="submit"
-          disabled={busyAction === 'config'}
-          className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
-        >
-          {busyAction === 'config' ? 'Speichere...' : 'Einstellungen übernehmen'}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="submit"
+            disabled={busyAction === 'config'}
+            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+          >
+            {busyAction === 'config' ? 'Speichere...' : 'Einstellungen übernehmen'}
+          </button>
+          {isDirty && (
+            <button
+              type="button"
+              onClick={() => {
+                setExecutionMode(config.executionMode);
+                setBreadthMode(config.breadthMode);
+                setRiskPct(String(config.riskPct));
+                setIsDirty(false);
+                setFeedback(null);
+              }}
+              className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800"
+            >
+              Zurücksetzen
+            </button>
+          )}
+        </div>
       </form>
 
       {/* Pre-Flight Checklist */}

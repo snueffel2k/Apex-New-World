@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import https from 'node:https';
-import type { BybitInstrumentSpec, OhlcvBar } from '../../shared/types.ts';
+import type { BybitEnvironment, BybitInstrumentSpec, OhlcvBar } from '../../shared/types.ts';
 
-export type BybitEnvironment = 'MAINNET' | 'TESTNET' | 'DEMO';
+export type { BybitEnvironment };
 
 export interface BybitHttpRequest {
   method: 'GET' | 'POST';
@@ -59,6 +59,35 @@ export interface BybitOpenOrderItem {
   updatedTime: number;
 }
 
+export interface BybitClosedPnlItem {
+  symbol: string;
+  orderId: string;
+  side: 'Buy' | 'Sell' | '';
+  qty: number;
+  orderPrice: number;
+  orderType: string;
+  execType: string;
+  closedSize: number;
+  cumEntryValue: number;
+  avgEntryPrice: number;
+  cumExitValue: number;
+  avgExitPrice: number;
+  closedPnl: number;
+  openFee: number | null;
+  closeFee: number | null;
+  fillCount: number;
+  leverage: number;
+  createdTime: number;
+  updatedTime: number;
+}
+
+export interface BybitFundingSettlementItem {
+  id: string;
+  symbol: string;
+  funding: number;
+  transactionTime: number;
+}
+
 export interface PlacePostOnlyOrderParams {
   symbol: string;
   side: 'Buy' | 'Sell';
@@ -66,6 +95,7 @@ export interface PlacePostOnlyOrderParams {
   price: string;
   orderLinkId: string;
   stopLoss?: string;
+  positionIdx?: number;
 }
 
 export interface SetTradingStopParams {
@@ -103,6 +133,33 @@ export class BybitApiError extends Error {
     this.retCode = retCode;
     this.retMsg = retMsg;
   }
+}
+
+class RetryableHttpStatusError extends Error {
+  public readonly statusCode: number;
+  constructor(endpoint: string, statusCode: number) {
+    super(`Bybit V5 transient HTTP ${statusCode} on ${endpoint}`);
+    this.name = 'RetryableHttpStatusError';
+    this.statusCode = statusCode;
+  }
+}
+
+export function parseBybitNumber(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function parseBybitPositiveNumber(value: unknown): number | null {
+  const parsed = parseBybitNumber(value);
+  return parsed !== null && parsed > 0 ? parsed : null;
 }
 
 const pooledIpv4HttpsAgent = new https.Agent({
@@ -203,6 +260,7 @@ export class BybitV5Client {
   private readonly transport: BybitTransport;
   private readonly nowFn: () => number;
   private serverTimeOffsetMs = 0;
+  private syncServerTimeInFlight: Promise<number> | null = null;
 
   constructor(options: BybitV5ClientOptions = {}) {
     this.baseUrl = resolveBybitBaseUrl(options);
@@ -214,6 +272,17 @@ export class BybitV5Client {
     this.retryDelayMs = options.retryDelayMs ?? 250;
     this.transport = options.transport ?? createIpv4HttpsTransport();
     this.nowFn = options.nowFn ?? (() => Date.now());
+  }
+
+  public hasCredentials(): boolean {
+    return Boolean(
+      this.apiKey &&
+        this.apiKey.trim() !== '' &&
+        this.apiKey !== 'YOUR_BYBIT_V5_API_KEY' &&
+        this.apiSecret &&
+        this.apiSecret.trim() !== '' &&
+        this.apiSecret !== 'YOUR_BYBIT_V5_API_SECRET'
+    );
   }
 
   public getServerTimeOffsetMs(): number {
@@ -235,24 +304,35 @@ export class BybitV5Client {
   }
 
   public async syncServerTime(): Promise<number> {
-    const res = await this.rawRequest<{ timeSecond?: string; timeNano?: string }>(
-      'GET',
-      '/v5/market/time',
-      {},
-      false
-    );
-    const serverMs = res.result.timeNano
-      ? Math.floor(Number(res.result.timeNano) / 1_000_000)
-      : res.result.timeSecond
-        ? Number(res.result.timeSecond) * 1000
-        : Number(res.time ?? this.nowFn());
-    if (Number.isFinite(serverMs) && serverMs > 0) {
-      this.serverTimeOffsetMs = serverMs - this.nowFn();
+    if (this.syncServerTimeInFlight) {
+      return this.syncServerTimeInFlight;
     }
-    return serverMs;
+    this.syncServerTimeInFlight = (async () => {
+      try {
+        const res = await this.rawRequest<{ timeSecond?: string; timeNano?: string }>(
+          'GET',
+          '/v5/market/time',
+          {},
+          false
+        );
+        const serverMs = res.result.timeNano
+          ? Math.floor(Number(res.result.timeNano) / 1_000_000)
+          : res.result.timeSecond
+            ? Number(res.result.timeSecond) * 1000
+            : Number(res.time ?? this.nowFn());
+        if (Number.isFinite(serverMs) && serverMs > 0) {
+          this.serverTimeOffsetMs = serverMs - this.nowFn();
+        }
+        return serverMs;
+      } finally {
+        this.syncServerTimeInFlight = null;
+      }
+    })();
+    return this.syncServerTimeInFlight;
   }
 
   private isRetryableTransportError(err: unknown): boolean {
+    if (err instanceof RetryableHttpStatusError) return true;
     if (!(err instanceof Error)) return false;
     const msg = err.message.toLowerCase();
     return (
@@ -317,6 +397,15 @@ export class BybitV5Client {
           timeoutMs: this.timeoutMs,
           freshSocket: attempt > 0,
         });
+
+        if (
+          resp.statusCode === 429 ||
+          resp.statusCode === 502 ||
+          resp.statusCode === 503 ||
+          resp.statusCode === 504
+        ) {
+          throw new RetryableHttpStatusError(endpoint, resp.statusCode);
+        }
 
         let parsed: BybitV5RawEnvelope<T>;
         try {
@@ -414,14 +503,17 @@ export class BybitV5Client {
       false
     );
 
-    return (res.result?.list ?? []).map((item) => ({
-      symbol: item.symbol,
-      minQty: Number(item.lotSizeFilter?.minOrderQty ?? 0),
-      qtyStep: Number(item.lotSizeFilter?.qtyStep ?? 0),
-      tickSize: Number(item.priceFilter?.tickSize ?? 0),
-      minNotionalUsd: Number(item.lotSizeFilter?.minNotionalValue ?? 5),
-      maxLeverage: Number(item.leverageFilter?.maxLeverage ?? 10),
-    }));
+    return (res.result?.list ?? []).map((item) => {
+      const parsedMinNotional = parseBybitPositiveNumber(item.lotSizeFilter?.minNotionalValue) ?? 5;
+      return {
+        symbol: item.symbol,
+        minQty: parseBybitPositiveNumber(item.lotSizeFilter?.minOrderQty) ?? 0,
+        qtyStep: parseBybitPositiveNumber(item.lotSizeFilter?.qtyStep) ?? 0,
+        tickSize: parseBybitPositiveNumber(item.priceFilter?.tickSize) ?? 0,
+        minNotionalUsd: Math.max(5.5, parsedMinNotional),
+        maxLeverage: parseBybitPositiveNumber(item.leverageFilter?.maxLeverage) ?? 10,
+      };
+    });
   }
 
   public async getWalletBalance(coin = 'USDT'): Promise<{
@@ -445,11 +537,24 @@ export class BybitV5Client {
 
     const account = res.result?.list?.[0];
     const coinEntry = account?.coin?.find((c) => c.coin === coin);
-    const totalEquityUsd = Number(account?.totalEquity ?? coinEntry?.equity ?? 0);
-    const availableBalanceUsd = Number(
-      account?.totalAvailableBalance ?? coinEntry?.availableToWithdraw ?? totalEquityUsd
-    );
-    const walletBalanceUsd = Number(account?.totalWalletBalance ?? coinEntry?.walletBalance ?? totalEquityUsd);
+    const totalEquityUsd =
+      parseBybitPositiveNumber(account?.totalEquity) ??
+      parseBybitPositiveNumber(coinEntry?.equity) ??
+      parseBybitNumber(account?.totalEquity) ??
+      parseBybitNumber(coinEntry?.equity) ??
+      0;
+    const availableBalanceUsd =
+      parseBybitPositiveNumber(account?.totalAvailableBalance) ??
+      parseBybitPositiveNumber(coinEntry?.availableToWithdraw) ??
+      parseBybitNumber(account?.totalAvailableBalance) ??
+      parseBybitNumber(coinEntry?.availableToWithdraw) ??
+      totalEquityUsd;
+    const walletBalanceUsd =
+      parseBybitPositiveNumber(account?.totalWalletBalance) ??
+      parseBybitPositiveNumber(coinEntry?.walletBalance) ??
+      parseBybitNumber(account?.totalWalletBalance) ??
+      parseBybitNumber(coinEntry?.walletBalance) ??
+      totalEquityUsd;
     return {
       totalEquityUsd: Number.isFinite(totalEquityUsd) ? totalEquityUsd : 0,
       availableBalanceUsd: Number.isFinite(availableBalanceUsd) ? availableBalanceUsd : 0,
@@ -458,68 +563,225 @@ export class BybitV5Client {
   }
 
   public async getPositions(symbol?: string): Promise<BybitPositionItem[]> {
-    const params: Record<string, string> = { category: 'linear' };
-    if (symbol) params.symbol = symbol;
-    else params.settleCoin = 'USDT';
+    const items: BybitPositionItem[] = [];
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
 
-    const res = await this.rawRequest<{ list?: Array<Record<string, unknown>> }>(
-      'GET',
-      '/v5/position/list',
-      params,
-      true
-    );
+    for (let page = 0; page < 10; page++) {
+      const params: Record<string, string | number | undefined> = {
+        category: 'linear',
+        limit: 200,
+        cursor,
+      };
+      if (symbol) params.symbol = symbol;
+      else params.settleCoin = 'USDT';
 
-    return (res.result?.list ?? [])
-      .map((p) => {
+      const res = await this.rawRequest<{
+        list?: Array<Record<string, unknown>>;
+        nextPageCursor?: string;
+      }>('GET', '/v5/position/list', params, true);
+
+      for (const p of res.result?.list ?? []) {
         const rawSide = String(p.side ?? '');
         const side: BybitPositionItem['side'] =
           rawSide === 'Buy' || rawSide === 'Sell' || rawSide === 'None' ? rawSide : '';
-        return {
+        const size = parseBybitNumber(p.size) ?? 0;
+        if (size <= 0) continue;
+        items.push({
           symbol: String(p.symbol ?? ''),
           side,
-        size: Number(p.size ?? 0),
-        avgPrice: Number(p.avgPrice ?? 0),
-        markPrice: Number(p.markPrice ?? 0),
-        leverage: Number(p.leverage ?? 1),
-        tradeMode: Number(p.tradeMode ?? 0),
-        stopLoss: Number(p.stopLoss ?? 0),
-        trailingStop: Number(p.trailingStop ?? 0),
-        unrealisedPnl: Number(p.unrealisedPnl ?? 0),
-        cumRealisedPnl: Number(p.cumRealisedPnl ?? 0),
-        positionIdx: Number(p.positionIdx ?? 0),
-        };
-      })
-      .filter((p) => p.size > 0);
+          size,
+          avgPrice: parseBybitNumber(p.avgPrice) ?? 0,
+          markPrice: parseBybitNumber(p.markPrice) ?? 0,
+          leverage: parseBybitPositiveNumber(p.leverage) ?? 1,
+          tradeMode: parseBybitNumber(p.tradeMode) ?? 0,
+          stopLoss: parseBybitNumber(p.stopLoss) ?? 0,
+          trailingStop: parseBybitNumber(p.trailingStop) ?? 0,
+          unrealisedPnl: parseBybitNumber(p.unrealisedPnl) ?? 0,
+          cumRealisedPnl: parseBybitNumber(p.cumRealisedPnl) ?? 0,
+          positionIdx: parseBybitNumber(p.positionIdx) ?? 0,
+        });
+      }
+
+      const next = typeof res.result?.nextPageCursor === 'string' ? res.result.nextPageCursor.trim() : '';
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
+    }
+
+    return items;
   }
 
-  public async getOpenOrders(symbol?: string): Promise<BybitOpenOrderItem[]> {
-    const params: Record<string, string> = { category: 'linear' };
-    if (symbol) params.symbol = symbol;
-    else params.settleCoin = 'USDT';
+  public async getOpenOrders(
+    symbol?: string,
+    options?: { openOnly?: 0 | 1; orderLinkId?: string; orderId?: string }
+  ): Promise<BybitOpenOrderItem[]> {
+    const items: BybitOpenOrderItem[] = [];
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
 
-    const res = await this.rawRequest<{ list?: Array<Record<string, unknown>> }>(
-      'GET',
-      '/v5/order/realtime',
-      params,
-      true
-    );
+    for (let page = 0; page < 10; page++) {
+      const params: Record<string, string | number | undefined> = {
+        category: 'linear',
+        limit: 50,
+        cursor,
+      };
+      if (symbol) params.symbol = symbol;
+      else if (!options?.orderLinkId && !options?.orderId) params.settleCoin = 'USDT';
+      if (options?.openOnly !== undefined) params.openOnly = options.openOnly;
+      if (options?.orderLinkId) params.orderLinkId = options.orderLinkId;
+      if (options?.orderId) params.orderId = options.orderId;
 
-    return (res.result?.list ?? []).map((o) => ({
-      orderId: String(o.orderId ?? ''),
-      orderLinkId: String(o.orderLinkId ?? ''),
-      symbol: String(o.symbol ?? ''),
-      side: String(o.side ?? 'Buy') as 'Buy' | 'Sell',
-      orderType: String(o.orderType ?? 'Limit'),
-      price: Number(o.price ?? 0),
-      qty: Number(o.qty ?? 0),
-      leavesQty: Number(o.leavesQty ?? 0),
-      cumExecQty: Number(o.cumExecQty ?? 0),
-      avgPrice: Number(o.avgPrice ?? 0),
-      orderStatus: String(o.orderStatus ?? ''),
-      timeInForce: String(o.timeInForce ?? ''),
-      createdTime: Number(o.createdTime ?? 0),
-      updatedTime: Number(o.updatedTime ?? 0),
-    }));
+      const res = await this.rawRequest<{
+        list?: Array<Record<string, unknown>>;
+        nextPageCursor?: string;
+      }>('GET', '/v5/order/realtime', params, true);
+
+      for (const o of res.result?.list ?? []) {
+        items.push({
+          orderId: String(o.orderId ?? ''),
+          orderLinkId: String(o.orderLinkId ?? ''),
+          symbol: String(o.symbol ?? ''),
+          side: String(o.side ?? 'Buy') as 'Buy' | 'Sell',
+          orderType: String(o.orderType ?? 'Limit'),
+          price: parseBybitNumber(o.price) ?? 0,
+          qty: parseBybitNumber(o.qty) ?? 0,
+          leavesQty: parseBybitNumber(o.leavesQty) ?? 0,
+          cumExecQty: parseBybitNumber(o.cumExecQty) ?? 0,
+          avgPrice: parseBybitNumber(o.avgPrice) ?? 0,
+          orderStatus: String(o.orderStatus ?? ''),
+          timeInForce: String(o.timeInForce ?? ''),
+          createdTime: parseBybitNumber(o.createdTime) ?? 0,
+          updatedTime: parseBybitNumber(o.updatedTime) ?? 0,
+        });
+      }
+
+      const next = typeof res.result?.nextPageCursor === 'string' ? res.result.nextPageCursor.trim() : '';
+      if (!next || seenCursors.has(next) || options?.orderLinkId || options?.orderId) break;
+      seenCursors.add(next);
+      cursor = next;
+    }
+
+    return items;
+  }
+
+  public async getClosedPnl(
+    symbol?: string,
+    startTimeMs?: number,
+    endTimeMs?: number,
+    limit = 50
+  ): Promise<BybitClosedPnlItem[]> {
+    const items: BybitClosedPnlItem[] = [];
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
+
+    for (let page = 0; page < 5; page++) {
+      const params: Record<string, string | number | undefined> = {
+        category: 'linear',
+        symbol,
+        startTime: startTimeMs,
+        endTime: endTimeMs,
+        limit: Math.max(1, Math.min(100, Math.floor(limit))),
+        cursor,
+      };
+      const res = await this.rawRequest<{
+        list?: Array<Record<string, unknown>>;
+        nextPageCursor?: string;
+      }>('GET', '/v5/position/closed-pnl', params, true);
+
+      for (const c of res.result?.list ?? []) {
+        const rawSide = String(c.side ?? '');
+        const side: BybitClosedPnlItem['side'] =
+          rawSide === 'Buy' || rawSide === 'Sell' ? rawSide : '';
+        items.push({
+          symbol: String(c.symbol ?? ''),
+          orderId: String(c.orderId ?? ''),
+          side,
+          qty: parseBybitNumber(c.qty) ?? 0,
+          orderPrice: parseBybitNumber(c.orderPrice) ?? 0,
+          orderType: String(c.orderType ?? ''),
+          execType: String(c.execType ?? ''),
+          closedSize: parseBybitNumber(c.closedSize) ?? 0,
+          cumEntryValue: parseBybitNumber(c.cumEntryValue) ?? 0,
+          avgEntryPrice: parseBybitNumber(c.avgEntryPrice) ?? 0,
+          cumExitValue: parseBybitNumber(c.cumExitValue) ?? 0,
+          avgExitPrice: parseBybitNumber(c.avgExitPrice) ?? 0,
+          closedPnl: parseBybitNumber(c.closedPnl) ?? 0,
+          openFee: parseBybitNumber(c.openFee),
+          closeFee: parseBybitNumber(c.closeFee),
+          fillCount: parseBybitNumber(c.fillCount) ?? 0,
+          leverage: parseBybitPositiveNumber(c.leverage) ?? 1,
+          createdTime: parseBybitNumber(c.createdTime) ?? 0,
+          updatedTime: parseBybitNumber(c.updatedTime) ?? 0,
+        });
+      }
+
+      const next = typeof res.result?.nextPageCursor === 'string' ? res.result.nextPageCursor.trim() : '';
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
+    }
+
+    return items;
+  }
+
+  public async getFundingSettlements(
+    symbol: string,
+    startTimeMs: number,
+    endTimeMs: number
+  ): Promise<BybitFundingSettlementItem[]> {
+    const items: BybitFundingSettlementItem[] = [];
+    const maxChunkMs = 7 * 24 * 3600_000 - 1;
+    let windowStart = startTimeMs;
+
+    while (windowStart <= endTimeMs) {
+      const windowEnd = Math.min(endTimeMs, windowStart + maxChunkMs);
+      let cursor: string | undefined;
+      const seenCursors = new Set<string>();
+
+      for (let page = 0; page < 5; page++) {
+        const res = await this.rawRequest<{
+          list?: Array<Record<string, unknown>>;
+          nextPageCursor?: string;
+        }>(
+          'GET',
+          '/v5/account/transaction-log',
+          {
+            accountType: 'UNIFIED',
+            category: 'linear',
+            currency: 'USDT',
+            type: 'SETTLEMENT',
+            startTime: windowStart,
+            endTime: windowEnd,
+            limit: 50,
+            cursor,
+          },
+          true
+        );
+
+        for (const row of res.result?.list ?? []) {
+          if (String(row.symbol ?? '') !== symbol) continue;
+          const funding = parseBybitNumber(row.funding);
+          if (funding === null) continue;
+          items.push({
+            id: String(row.id ?? ''),
+            symbol,
+            funding,
+            transactionTime: parseBybitNumber(row.transactionTime) ?? 0,
+          });
+        }
+
+        const next =
+          typeof res.result?.nextPageCursor === 'string' ? res.result.nextPageCursor.trim() : '';
+        if (!next || seenCursors.has(next)) break;
+        seenCursors.add(next);
+        cursor = next;
+      }
+
+      windowStart = windowEnd + 1;
+    }
+
+    return items;
   }
 
   public async placePostOnlyLimitOrder(
@@ -534,7 +796,7 @@ export class BybitV5Client {
       price: params.price,
       timeInForce: 'PostOnly',
       orderLinkId: params.orderLinkId,
-      positionIdx: 0,
+      positionIdx: params.positionIdx ?? 0,
     };
     if (params.stopLoss) {
       payload.stopLoss = params.stopLoss;
@@ -558,6 +820,7 @@ export class BybitV5Client {
     side: 'Buy' | 'Sell';
     qty: string;
     orderLinkId: string;
+    positionIdx?: number;
   }): Promise<{ orderId: string; orderLinkId: string }> {
     const res = await this.rawRequest<{ orderId?: string; orderLinkId?: string }>(
       'POST',
@@ -571,7 +834,7 @@ export class BybitV5Client {
         timeInForce: 'IOC',
         reduceOnly: true,
         orderLinkId: params.orderLinkId,
-        positionIdx: 0,
+        positionIdx: params.positionIdx ?? 0,
       },
       true
     );

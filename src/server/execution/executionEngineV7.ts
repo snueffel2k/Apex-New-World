@@ -11,19 +11,22 @@ import type {
   RuntimeConfig,
   SignalDirection,
 } from '../../shared/types.ts';
+import { isLiveExecutionPermitted } from '../config/runtimeConfig.ts';
 import { APEX_V7_UNIVERSE, getInstrumentMinSpec, normalizeBybitSymbol } from '../config/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { computeCausalBreadthSnapshot, passesBreadthGate } from '../quant/breadthEngine.ts';
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
 import { FOUR_HOUR_MS, ONE_HOUR_MS, scanPureSensorV7 } from '../quant/pureSensorV7.ts';
-import type { BybitV5Client } from './bybitV5Client.ts';
+import { BybitApiError, type BybitV5Client } from './bybitV5Client.ts';
 import {
   assertNeverWidenSl,
   buildV7OrderLinkId,
   checkForeignBotCollision,
   computeOneShotSizing,
+  computeZeroLiqLeverage,
   ensureIsolatedMarginFailClosed,
   evaluateSafe04,
+  formatFixedDecimal,
   roundToTick,
   SymbolOrderMutex,
 } from './safetyKernel.ts';
@@ -45,7 +48,7 @@ export interface PortfolioSlotCheck {
 export interface ChandelierAttachmentResult {
   ok: boolean;
   stopLoss: number;
-  activePrice: number;
+  activePrice: number | null;
   trailingStop: number;
   retCode?: number;
   retMsg?: string;
@@ -61,7 +64,7 @@ export interface ScanCycleOptions {
   bars4hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>;
   instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
   macroEvents?: readonly MacroEventEntry[];
-  /** Signals with entryTsMs within this window of latest closed bar are eligible for execution. */
+  /** Signals with entryTsMs within this window of nowMs are eligible for execution (default 75m). */
   entryFreshnessMs?: number;
 }
 
@@ -216,8 +219,8 @@ export function checkPortfolioSlots(
 /**
  * Atomic Bybit Hardware Chandelier (1.4R):
  * Single `/v5/position/trading-stop` call setting:
- * - stopLoss = entry ∓ 1.0 * slAbsDist (MarkPrice)
- * - activePrice = entry ± 0.4 * slAbsDist
+ * - stopLoss = entry ∓ 1.0 * slAbsDist (MarkPrice), never widening existing tighter SL
+ * - activePrice = entry ± 0.4 * slAbsDist (omitted if markPrice has already crossed activePrice so Bybit activates immediately instead of rejecting 10001)
  * - trailingStop = 1.4 * slAbsDist
  */
 export async function attachHardwareChandelier(params: {
@@ -231,6 +234,7 @@ export async function attachHardwareChandelier(params: {
   trailR?: number;
   activationR?: number;
   currentSl?: number | null;
+  positionIdx?: number;
 }): Promise<ChandelierAttachmentResult> {
   const trailR = params.trailR ?? 1.4;
   const activationR = params.activationR ?? 0.4;
@@ -239,15 +243,7 @@ export async function attachHardwareChandelier(params: {
 
   const rawSl =
     params.side === 'LONG' ? params.entryPrice - slAbsDist : params.entryPrice + slAbsDist;
-  const stopLoss = assertNeverWidenSl({
-    side: params.side,
-    currentSl: params.currentSl ?? null,
-    newSl: rawSl,
-    markPrice,
-    tickSize: params.tickSize,
-  });
-
-  const activePrice = roundToTick(
+  const candidateActivePrice = roundToTick(
     params.side === 'LONG'
       ? params.entryPrice + activationR * slAbsDist
       : params.entryPrice - activationR * slAbsDist,
@@ -255,19 +251,46 @@ export async function attachHardwareChandelier(params: {
   );
   const trailingStop = roundToTick(trailR * slAbsDist, params.tickSize);
 
+  // Check if markPrice has already passed activation price; if so, omit activePrice so Bybit activates trailing immediately
+  const activePricePassed =
+    params.side === 'LONG'
+      ? markPrice >= candidateActivePrice - 1e-12
+      : markPrice <= candidateActivePrice + 1e-12;
+  const effectiveActivePrice: number | null = activePricePassed ? null : candidateActivePrice;
+
+  let stopLoss = roundToTick(rawSl, params.tickSize);
   try {
+    // If an existing SL on exchange is already tighter than rawSl, preserve the tighter SL rather than widening
+    const targetSl =
+      params.currentSl !== null &&
+      params.currentSl !== undefined &&
+      params.currentSl > 0 &&
+      (params.side === 'LONG' ? params.currentSl > rawSl : params.currentSl < rawSl)
+        ? params.currentSl
+        : rawSl;
+
+    stopLoss = assertNeverWidenSl({
+      side: params.side,
+      currentSl: params.currentSl ?? null,
+      newSl: targetSl,
+      markPrice,
+      tickSize: params.tickSize,
+    });
+
     const res = await params.client.setTradingStop({
       symbol: params.symbol,
-      stopLoss: String(stopLoss),
-      activePrice: String(activePrice),
-      trailingStop: String(trailingStop),
+      stopLoss: formatFixedDecimal(stopLoss, params.tickSize),
+      ...(effectiveActivePrice !== null
+        ? { activePrice: formatFixedDecimal(effectiveActivePrice, params.tickSize) }
+        : {}),
+      trailingStop: formatFixedDecimal(trailingStop, params.tickSize),
       slTriggerBy: 'MarkPrice',
-      positionIdx: 0,
+      positionIdx: params.positionIdx ?? 0,
     });
     return {
       ok: res.retCode === 0 || res.retCode === 34040,
       stopLoss,
-      activePrice,
+      activePrice: effectiveActivePrice,
       trailingStop,
       retCode: res.retCode,
       retMsg: res.retMsg,
@@ -276,7 +299,7 @@ export async function attachHardwareChandelier(params: {
     return {
       ok: false,
       stopLoss,
-      activePrice,
+      activePrice: effectiveActivePrice,
       trailingStop,
       error: err instanceof Error ? err.message : String(err),
     };
@@ -306,21 +329,39 @@ export class ExecutionEngineV7 {
   private readonly getConfig: () => RuntimeConfig;
   private readonly symbolMutex: SymbolOrderMutex;
   private readonly instrumentCache = new Map<string, BybitInstrumentSpec>();
+  private readonly onAlert?: (params: {
+    title: string;
+    message: string;
+    priority?: 'min' | 'low' | 'default' | 'high' | 'urgent';
+    tags?: string[];
+  }) => void;
+  private scanInFlightPromise: Promise<ScanCycleResult> | null = null;
 
   constructor(deps: {
     store: SqliteStoreV7;
     client: BybitV5Client;
     getConfig: () => RuntimeConfig;
     symbolMutex?: SymbolOrderMutex;
+    onAlert?: (params: {
+      title: string;
+      message: string;
+      priority?: 'min' | 'low' | 'default' | 'high' | 'urgent';
+      tags?: string[];
+    }) => void;
   }) {
     this.store = deps.store;
     this.client = deps.client;
     this.getConfig = deps.getConfig;
     this.symbolMutex = deps.symbolMutex ?? new SymbolOrderMutex();
+    this.onAlert = deps.onAlert;
   }
 
   public getSymbolMutex(): SymbolOrderMutex {
     return this.symbolMutex;
+  }
+
+  public isScanInFlight(): boolean {
+    return this.scanInFlightPromise !== null;
   }
 
   public async resolveInstrumentSpec(
@@ -357,12 +398,26 @@ export class ExecutionEngineV7 {
   }
 
   public async runHourlyScanCycle(options: ScanCycleOptions = {}): Promise<ScanCycleResult> {
+    if (this.scanInFlightPromise) {
+      return this.scanInFlightPromise;
+    }
+
+    const promise = this.runHourlyScanCycleInner(options);
+    this.scanInFlightPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      this.scanInFlightPromise = null;
+    }
+  }
+
+  private async runHourlyScanCycleInner(options: ScanCycleOptions = {}): Promise<ScanCycleResult> {
     const nowMs = options.nowMs ?? Date.now();
     const config = this.getConfig();
     const symbols = (options.symbols ?? APEX_V7_UNIVERSE).map(normalizeBybitSymbol);
     const concurrency = Math.max(1, options.concurrency ?? 8);
     const executeEntries = options.executeEntries ?? true;
-    const entryFreshnessMs = options.entryFreshnessMs ?? ONE_HOUR_MS;
+    const entryFreshnessMs = options.entryFreshnessMs ?? 75 * 60_000;
     const warnings: string[] = [];
 
     const bars1hBySymbol = new Map<string, OhlcvBar[]>();
@@ -371,7 +426,7 @@ export class ExecutionEngineV7 {
     await mapWithConcurrency(symbols, concurrency, async (symbol) => {
       try {
         const raw1h =
-          options.bars1hBySymbol?.get(symbol) ?? (await this.client.getKlines(symbol, '60', 600));
+          options.bars1hBySymbol?.get(symbol) ?? (await this.client.getKlines(symbol, '60', 1000));
         const raw4h =
           options.bars4hBySymbol?.get(symbol) ?? (await this.client.getKlines(symbol, '240', 250));
         const closed1h = filterClosedBars(raw1h, ONE_HOUR_MS, nowMs);
@@ -389,17 +444,16 @@ export class ExecutionEngineV7 {
     this.store.saveBreadthSnapshot(breadth);
 
     const macroStandDown = evaluateMacroStandDown(nowMs, options.macroEvents);
+    if (macroStandDown.scheduleExpired || macroStandDown.scheduleExpiringSoon) {
+      warnings.push(macroStandDown.reason);
+    }
 
     const allSignals: PureSignalV7[] = [];
-    let latestClosedTsMs = 0;
 
     for (const symbol of symbols) {
       const ltfBars = bars1hBySymbol.get(symbol);
       const htfBars = bars4hBySymbol.get(symbol);
       if (!ltfBars || !htfBars || ltfBars.length === 0) continue;
-
-      const lastClose = ltfBars[ltfBars.length - 1].open_time + ONE_HOUR_MS;
-      if (lastClose > latestClosedTsMs) latestClosedTsMs = lastClose;
 
       const found = scanPureSensorV7({
         symbol,
@@ -413,17 +467,20 @@ export class ExecutionEngineV7 {
         },
       });
       for (const sig of found) {
-        this.store.upsertSignal(sig, nowMs);
         allSignals.push(sig);
       }
     }
 
+    this.store.upsertSignalsBatch(allSignals, nowMs);
+    this.store.setKv('last_scan_at_ms', nowMs, nowMs);
+
+    allSignals.sort((a, b) => b.entryTsMs - a.entryTsMs || a.symbol.localeCompare(b.symbol));
+
     const freshSignals = allSignals.filter(
       (sig) =>
         sig.passesE1Pure &&
-        latestClosedTsMs > 0 &&
-        sig.entryTsMs >= latestClosedTsMs - entryFreshnessMs + ONE_HOUR_MS &&
-        sig.entryTsMs <= latestClosedTsMs
+        sig.entryTsMs >= nowMs - entryFreshnessMs &&
+        sig.entryTsMs <= nowMs
     );
 
     const breadthEligible = freshSignals.filter(
@@ -483,52 +540,52 @@ export class ExecutionEngineV7 {
     }
 
     let equityUsd = this.resolveShadowEquityUsd(config);
-    if (config.executionMode === 'AUTO_LIVE') {
-      const wallet = await this.client.getWalletBalance('USDT');
-      equityUsd = wallet.totalEquityUsd;
-    }
-    this.store.setPeakEquityUsd(equityUsd);
-    const peakEquityUsd = this.store.getPeakEquityUsd() ?? equityUsd;
-
-    const closed24h = this.store
-      .getClosedPositionsSince(nowMs - 24 * 3600_000)
-      .filter((p) => p.trueR !== null && p.closedAtMs !== null)
-      .map((p) => ({ trueR: p.trueR as number, closedAtMs: p.closedAtMs as number }));
-
-    const safe04 = evaluateSafe04({
-      closedTrades24h: closed24h,
-      nowMs,
-      peakEquityUsd,
-      currentEquityUsd: equityUsd,
-      rolling24hLossCapR: config.rolling24hLossCapR,
-      maxEquityDdPct: config.maxEquityDdPct,
-    });
-    if (safe04.safeModeHalted) {
-      this.store.setKillSwitchState(true, safe04.haltReason, nowMs);
-      warnings.push(safe04.haltReason ?? 'SAFE-04 halted');
-      return {
-        timestampMs: nowMs,
-        scannedSymbols: bars1hBySymbol.size,
-        breadth,
-        macroStandDown,
-        allSignals,
-        freshSignals,
-        rankedCandidates,
-        ordersPlaced,
-        outcomes,
-        warnings,
-      };
-    }
+    let availableBalanceUsd: number | undefined;
 
     if (config.executionMode === 'AUTO_LIVE') {
-      const [liveOrders, livePositions] = await Promise.all([
-        this.client.getOpenOrders(),
-        this.client.getPositions(),
-      ]);
-      const knownSymbols = new Set(this.store.getOpenPositions().map((p) => p.symbol));
-      const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
-      if (collision.blockAutoLive) {
-        warnings.push(collision.warning ?? 'AUTO_LIVE blocked by foreign bot collision');
+      if (!config.allowDevLiveTrading && !config.liveExecutionPermitted && !isLiveExecutionPermitted()) {
+        warnings.push(
+          'AUTO_LIVE blocked: live execution is not permitted outside production without ALLOW_DEV_LIVE_TRADING=true'
+        );
+        return {
+          timestampMs: nowMs,
+          scannedSymbols: bars1hBySymbol.size,
+          breadth,
+          macroStandDown,
+          allSignals,
+          freshSignals,
+          rankedCandidates,
+          ordersPlaced,
+          outcomes,
+          warnings,
+        };
+      }
+
+      try {
+        const wallet = await this.client.getWalletBalance('USDT');
+        equityUsd = wallet.totalEquityUsd;
+        availableBalanceUsd = wallet.availableBalanceUsd;
+      } catch (err) {
+        const msg = `AUTO_LIVE wallet fetch failed: ${err instanceof Error ? err.message : String(err)}`;
+        warnings.push(msg);
+        return {
+          timestampMs: nowMs,
+          scannedSymbols: bars1hBySymbol.size,
+          breadth,
+          macroStandDown,
+          allSignals,
+          freshSignals,
+          rankedCandidates,
+          ordersPlaced,
+          outcomes,
+          warnings,
+        };
+      }
+
+      if (!Number.isFinite(equityUsd) || equityUsd <= 0) {
+        warnings.push(
+          `AUTO_LIVE skipped: invalid or zero wallet equity (${equityUsd}); SAFE-04 drawdown check skipped to avoid false kill-switch`
+        );
         return {
           timestampMs: nowMs,
           scannedSymbols: bars1hBySymbol.size,
@@ -544,6 +601,101 @@ export class ExecutionEngineV7 {
       }
     }
 
+    this.store.setPeakEquityUsd(equityUsd, config.executionMode);
+    const peakEquityUsd = this.store.getPeakEquityUsd(config.executionMode) ?? equityUsd;
+    const cbResetAtMs = this.store.getCircuitBreakerResetAtMs(config.executionMode);
+
+    const closed24h = this.store
+      .getClosedPositionsSince(nowMs - 24 * 3600_000, config.executionMode)
+      .filter((p) => p.trueR !== null && p.closedAtMs !== null)
+      .map((p) => ({ trueR: p.trueR as number, closedAtMs: p.closedAtMs as number }));
+
+    const safe04 = evaluateSafe04({
+      closedTrades24h: closed24h,
+      nowMs,
+      peakEquityUsd,
+      currentEquityUsd: equityUsd,
+      rolling24hLossCapR: config.rolling24hLossCapR,
+      maxEquityDdPct: config.maxEquityDdPct,
+      circuitBreakerResetAtMs: cbResetAtMs,
+    });
+    if (safe04.safeModeHalted) {
+      this.store.setKillSwitchState(true, safe04.haltReason, nowMs);
+      warnings.push(safe04.haltReason ?? 'SAFE-04 halted');
+      this.onAlert?.({
+        title: `Apex v7 SAFE-04 HALT (${config.executionMode})`,
+        message: safe04.haltReason ?? 'SAFE-04 halted trading',
+        priority: 'urgent',
+        tags: ['rotating_light'],
+      });
+      return {
+        timestampMs: nowMs,
+        scannedSymbols: bars1hBySymbol.size,
+        breadth,
+        macroStandDown,
+        allSignals,
+        freshSignals,
+        rankedCandidates,
+        ordersPlaced,
+        outcomes,
+        warnings,
+      };
+    }
+
+    if (config.executionMode === 'AUTO_LIVE') {
+      try {
+        const [liveOrders, livePositions] = await Promise.all([
+          this.client.getOpenOrders(),
+          this.client.getPositions(),
+        ]);
+        const knownSymbols = new Set([
+          ...this.store.getOpenPositions('AUTO_LIVE').map((p) => normalizeBybitSymbol(p.symbol)),
+          ...this.store.getPendingOrders('AUTO_LIVE').map((o) => normalizeBybitSymbol(o.symbol)),
+        ]);
+        const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
+        if (collision.blockAutoLive) {
+          const warnMsg = collision.warning ?? 'AUTO_LIVE blocked by foreign bot collision';
+          warnings.push(warnMsg);
+          this.onAlert?.({
+            title: 'Apex v7 Foreign-Bot Collision',
+            message: warnMsg,
+            priority: 'high',
+            tags: ['warning'],
+          });
+          return {
+            timestampMs: nowMs,
+            scannedSymbols: bars1hBySymbol.size,
+            breadth,
+            macroStandDown,
+            allSignals,
+            freshSignals,
+            rankedCandidates,
+            ordersPlaced,
+            outcomes,
+            warnings,
+          };
+        }
+      } catch (err) {
+        warnings.push(
+          `AUTO_LIVE collision pre-check failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return {
+          timestampMs: nowMs,
+          scannedSymbols: bars1hBySymbol.size,
+          breadth,
+          macroStandDown,
+          allSignals,
+          freshSignals,
+          rankedCandidates,
+          ordersPlaced,
+          outcomes,
+          warnings,
+        };
+      }
+    }
+
+    let remainingAvailableBalanceUsd = availableBalanceUsd;
+
     for (const candidate of rankedCandidates) {
       const sig = candidate.signal;
       const orderLinkId = buildV7OrderLinkId(sig.id);
@@ -558,8 +710,8 @@ export class ExecutionEngineV7 {
         continue;
       }
 
-      const openPositions = this.store.getOpenPositions();
-      const pendingOrders = this.store.getPendingOrders();
+      const openPositions = this.store.getOpenPositions(config.executionMode);
+      const pendingOrders = this.store.getPendingOrders(config.executionMode);
       const slotCheck = checkPortfolioSlots(
         openPositions,
         pendingOrders,
@@ -579,20 +731,40 @@ export class ExecutionEngineV7 {
         continue;
       }
 
-      const outcome = await this.placeOneShotPostOnlyEntry({
-        signal: sig,
-        equityUsd,
-        nowMs,
-        config,
-        instrumentOverrides: options.instrumentOverrides,
-      });
-      outcomes.push(outcome);
-      if (outcome.placed && outcome.order) {
-        ordersPlaced.push(outcome.order);
+      try {
+        const outcome = await this.placeOneShotPostOnlyEntry({
+          signal: sig,
+          equityUsd,
+          availableBalanceUsd: remainingAvailableBalanceUsd,
+          nowMs,
+          config,
+          instrumentOverrides: options.instrumentOverrides,
+        });
+        outcomes.push(outcome);
+        if (outcome.placed && outcome.order) {
+          ordersPlaced.push(outcome.order);
+          if (typeof remainingAvailableBalanceUsd === 'number') {
+            const estLev = computeZeroLiqLeverage(Math.max(0.1, outcome.order.slDistPct));
+            const openMarginEstimate =
+              ((outcome.order.qty * outcome.order.limitPrice) / estLev) * 1.005;
+            remainingAvailableBalanceUsd = Math.max(
+              0,
+              remainingAvailableBalanceUsd - openMarginEstimate
+            );
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`Order placement error for ${sig.symbol}: ${msg}`);
+        outcomes.push({
+          signalId: sig.id,
+          symbol: sig.symbol,
+          action: sig.action,
+          placed: false,
+          reason: `Placement error: ${msg}`,
+        });
       }
     }
-
-    this.store.setKv('last_scan_at_ms', nowMs, nowMs);
 
     return {
       timestampMs: nowMs,
@@ -611,6 +783,7 @@ export class ExecutionEngineV7 {
   public async placeOneShotPostOnlyEntry(params: {
     signal: PureSignalV7;
     equityUsd: number;
+    availableBalanceUsd?: number;
     nowMs?: number;
     config?: RuntimeConfig;
     instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
@@ -620,7 +793,33 @@ export class ExecutionEngineV7 {
     const config = params.config ?? this.getConfig();
     const orderLinkId = buildV7OrderLinkId(signal.id);
 
+    if (
+      config.executionMode === 'AUTO_LIVE' &&
+      !config.allowDevLiveTrading &&
+      !config.liveExecutionPermitted &&
+      !isLiveExecutionPermitted()
+    ) {
+      return {
+        signalId: signal.id,
+        symbol: signal.symbol,
+        action: signal.action,
+        placed: false,
+        reason: 'AUTO_LIVE blocked: live execution not permitted outside production without ALLOW_DEV_LIVE_TRADING=true',
+      };
+    }
+
     return this.symbolMutex.withLock(signal.symbol, async () => {
+      const existingOrder = this.store.getOrderByLinkId(orderLinkId);
+      if (existingOrder) {
+        return {
+          signalId: signal.id,
+          symbol: signal.symbol,
+          action: signal.action,
+          placed: false,
+          reason: `Duplicate orderLinkId ${orderLinkId}`,
+        };
+      }
+
       const instrument = await this.resolveInstrumentSpec(
         signal.symbol,
         params.instrumentOverrides
@@ -636,6 +835,7 @@ export class ExecutionEngineV7 {
         entryPrice: limitPrice,
         slPrice,
         instrument,
+        availableBalanceUsd: params.availableBalanceUsd,
       });
 
       if (!sizing.ok) {
@@ -660,15 +860,38 @@ export class ExecutionEngineV7 {
       if (config.executionMode === 'AUTO_LIVE') {
         await ensureIsolatedMarginFailClosed(this.client, signal.symbol, sizing.leverage);
         await this.client.setLeverage(signal.symbol, sizing.leverage);
-        const placed = await this.client.placePostOnlyLimitOrder({
-          symbol: signal.symbol,
-          side: signal.action === 'LONG' ? 'Buy' : 'Sell',
-          qty: String(sizing.qty),
-          price: String(limitPrice),
-          orderLinkId,
-          stopLoss: String(slPrice),
-        });
-        bybitOrderId = placed.orderId || null;
+        try {
+          const placed = await this.client.placePostOnlyLimitOrder({
+            symbol: signal.symbol,
+            side: signal.action === 'LONG' ? 'Buy' : 'Sell',
+            qty: formatFixedDecimal(sizing.qty, instrument.qtyStep),
+            price: formatFixedDecimal(limitPrice, tickSize),
+            orderLinkId,
+            stopLoss: formatFixedDecimal(slPrice, tickSize),
+            positionIdx: 0,
+          });
+          bybitOrderId = placed.orderId || null;
+        } catch (err) {
+          // P1-3: Handle 110072 duplicate orderLinkId after retryable socket timeout
+          if (err instanceof BybitApiError && err.retCode === 110072) {
+            const existingOnExchange = await this.client.getOpenOrders(signal.symbol, {
+              openOnly: 0,
+              orderLinkId,
+            });
+            const matched =
+              existingOnExchange.find((o) => o.orderLinkId === orderLinkId) ??
+              (await this.client.getOpenOrders(signal.symbol, { openOnly: 1, orderLinkId })).find(
+                (o) => o.orderLinkId === orderLinkId
+              );
+            if (matched) {
+              bybitOrderId = matched.orderId || null;
+            } else {
+              throw err;
+            }
+          } else {
+            throw err;
+          }
+        }
       }
 
       const order: OrderRecord = {
@@ -701,7 +924,7 @@ export class ExecutionEngineV7 {
         symbol: signal.symbol,
         action: signal.action,
         placed: true,
-        reason: `Placed ${config.executionMode} PostOnly limit @ ${limitPrice} (qty=${sizing.qty}, risk=$${sizing.riskUsd})`,
+        reason: `Placed ${config.executionMode} PostOnly limit @ ${formatFixedDecimal(limitPrice, tickSize)} (qty=${formatFixedDecimal(sizing.qty, instrument.qtyStep)}, risk=$${sizing.riskUsd})`,
         order,
       };
     });

@@ -25,7 +25,9 @@ export default function App() {
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [scanMessage, setScanMessage] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [backendOffline, setBackendOffline] = useState(false);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -35,6 +37,11 @@ export default function App() {
         fetch('/api/signals?limit=100', { credentials: 'include' }),
         fetch('/api/auth/status', { credentials: 'include' }),
       ]);
+      if (!stateRes.ok && !posRes.ok) {
+        setBackendOffline(true);
+      } else {
+        setBackendOffline(false);
+      }
       if (stateRes.ok) setState((await stateRes.json()) as ApiStateResponse);
       if (posRes.ok) setPositions((await posRes.json()) as ApiPositionsResponse);
       if (sigRes.ok) {
@@ -50,7 +57,7 @@ export default function App() {
         setAuthConfigured(authData.authConfigured);
       }
     } catch {
-      // Keep last known UI state on transient poll error
+      setBackendOffline(true);
     }
   }, []);
 
@@ -87,20 +94,39 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
-    setAuthenticated(false);
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    } finally {
+      setAuthenticated(false);
+    }
   };
 
   const handleToggleKillSwitch = async () => {
     setBusyAction('kill');
+    setActionError(null);
     try {
-      await fetch('/api/kill-switch', {
+      const currentlyHalted = Boolean(state?.safety.safeModeHalted);
+      const res = await fetch('/api/kill-switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          halted: !currentlyHalted,
+          resetCircuitBreaker: currentlyHalted,
+        }),
       });
-      await refreshAll();
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        setActionError(
+          `Kill-Switch Update fehlgeschlagen (${res.status}): ${errData.error ?? res.statusText}`
+        );
+      } else {
+        await refreshAll();
+      }
+    } catch (err) {
+      setActionError(
+        `Kill-Switch Netzwerkfehler: ${err instanceof Error ? err.message : String(err)}`
+      );
     } finally {
       setBusyAction(null);
     }
@@ -108,7 +134,7 @@ export default function App() {
 
   const handleTriggerScan = async () => {
     setBusyAction('scan');
-    setScanMessage(null);
+    setScanResult(null);
     try {
       const res = await fetch('/api/scan', {
         method: 'POST',
@@ -118,13 +144,25 @@ export default function App() {
       });
       const data = (await res.json()) as ApiScanResponse & { error?: string };
       if (!res.ok || !data.ok) {
-        setScanMessage(`Scan fehlgeschlagen: ${data.error ?? res.statusText}`);
+        setScanResult({
+          type: 'err',
+          text: `Scan fehlgeschlagen: ${data.error ?? res.statusText}`,
+        });
       } else {
-        setScanMessage(
-          `Scan abgeschlossen: ${data.scannedSymbols} Symbole geprüft · ${data.signalsFound} frische E1_PURE Signale`
-        );
+        const warnCount = data.warnings?.length ?? 0;
+        const placedCount = data.ordersPlaced?.length ?? 0;
+        const warnSuffix = warnCount > 0 ? ` · ${warnCount} Warnung(en): ${data.warnings?.[0]}` : '';
+        setScanResult({
+          type: warnCount > 0 && data.scannedSymbols === 0 ? 'err' : 'ok',
+          text: `Scan abgeschlossen: ${data.scannedSymbols} Symbole geprüft · ${data.signalsFound} frische E1_PURE Signale · ${placedCount} Order(s) platziert${warnSuffix}`,
+        });
         await refreshAll();
       }
+    } catch (err) {
+      setScanResult({
+        type: 'err',
+        text: `Scan Netzwerkfehler: ${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       setBusyAction(null);
     }
@@ -153,6 +191,7 @@ export default function App() {
   };
 
   const mode = state?.config.executionMode ?? 'SHADOW';
+  const bybitEnv = state?.config.bybitEnvironment ?? 'TESTNET';
   const tabs: Array<{ id: TabId; label: string; icon: typeof Terminal }> = [
     { id: 'cockpit', label: 'Live-Cockpit', icon: Terminal },
     { id: 'forensics', label: 'Signal- & Fill-Forensik', icon: Radar },
@@ -178,6 +217,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5">
+            <span
+              className={`rounded-full px-2.5 py-1 font-mono text-[11px] font-bold ring-1 ${
+                bybitEnv === 'MAINNET'
+                  ? 'bg-amber-500/20 text-amber-200 ring-amber-500/50'
+                  : bybitEnv === 'DEMO'
+                    ? 'bg-sky-500/15 text-sky-300 ring-sky-500/40'
+                    : 'bg-slate-800 text-slate-300 ring-slate-700'
+              }`}
+            >
+              BYBIT {bybitEnv}
+            </span>
+
             <span
               className={`rounded-full px-3 py-1 font-mono text-xs font-bold ring-1 ${
                 mode === 'AUTO_LIVE'
@@ -236,6 +287,23 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-5">
+        {backendOffline && (
+          <div className="mb-4 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
+            Warnung: Backend-API aktuell nicht erreichbar (letzter bekannter Zustand wird angezeigt).
+          </div>
+        )}
+        {actionError && (
+          <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="rounded border border-rose-500/40 px-2 py-0.5 text-[11px] hover:bg-rose-900/40"
+            >
+              Schließen
+            </button>
+          </div>
+        )}
         {!authConfigured && (
           <div className="mb-4 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200">
             Hinweis: <code className="font-mono">OWNER_PIN</code> und{' '}
@@ -261,7 +329,7 @@ export default function App() {
             onTriggerScan={handleTriggerScan}
             onOpenPinModal={() => setPinModalOpen(true)}
             busyAction={busyAction}
-            scanMessage={scanMessage}
+            scanResult={scanResult}
           />
         )}
         {activeTab === 'safety' && (

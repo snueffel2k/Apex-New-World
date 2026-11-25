@@ -1,8 +1,14 @@
-import type { BreadthMode, ExecutionMode, RuntimeConfig } from '../../shared/types.ts';
+import type {
+  BreadthMode,
+  BybitEnvironment,
+  ExecutionMode,
+  RuntimeConfig,
+} from '../../shared/types.ts';
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   executionMode: 'SHADOW',
   allowDevLiveTrading: false,
+  liveExecutionPermitted: false,
   riskPct: 1.0,
   maxRiskPct: 2.5,
   breadthMode: 'ALL40_40PCT',
@@ -20,11 +26,22 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   wt1Threshold: 24.0,
   shadowEquityUsd: 10_000,
   bybitTestnet: true,
+  bybitEnvironment: 'TESTNET',
 };
 
 export function clampRiskPct(riskPct: number, maxRiskPct = DEFAULT_RUNTIME_CONFIG.maxRiskPct): number {
   if (!Number.isFinite(riskPct) || riskPct <= 0) return DEFAULT_RUNTIME_CONFIG.riskPct;
   return Math.max(0.1, Math.min(maxRiskPct, riskPct));
+}
+
+export function clampHtfSuperTrendFactor(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) return DEFAULT_RUNTIME_CONFIG.htfSuperTrendFactor;
+  return Math.max(0.5, Math.min(10.0, val));
+}
+
+export function clampHtfAdxThreshold(val: number): number {
+  if (!Number.isFinite(val) || val < 0) return DEFAULT_RUNTIME_CONFIG.htfAdxThreshold;
+  return Math.max(0, Math.min(60, val));
 }
 
 function parseBooleanEnv(val: string | undefined, fallback: boolean): boolean {
@@ -41,12 +58,51 @@ function parseNumberEnv(val: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+/**
+ * Checks whether live execution (`AUTO_LIVE`) is permitted in this runtime.
+ * Permitted in production (`NODE_ENV=production`) OR when `ALLOW_DEV_LIVE_TRADING=true`.
+ */
+export function isLiveExecutionPermitted(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const nodeEnv = String(env.NODE_ENV ?? '').trim().toLowerCase();
+  const allowDevLive = parseBooleanEnv(env.ALLOW_DEV_LIVE_TRADING, false);
+  return nodeEnv === 'production' || allowDevLive;
+}
+
+/**
+ * Resolves `BYBIT_ENV` fail-closed. Throws immediately if `BYBIT_ENV` is set to an unknown value.
+ */
+export function resolveBybitEnvironment(
+  env: Record<string, string | undefined> = process.env
+): BybitEnvironment {
+  const raw = env.BYBIT_ENV;
+  if (raw !== undefined && raw.trim() !== '') {
+    const normalized = raw.trim().toUpperCase();
+    if (normalized === 'DEMO' || normalized === 'TESTNET' || normalized === 'MAINNET') {
+      return normalized;
+    }
+    throw new Error(
+      `Invalid BYBIT_ENV="${raw}". Expected one of: DEMO | TESTNET | MAINNET (fail-closed to prevent accidental MAINNET routing).`
+    );
+  }
+  const bybitTestnet = parseBooleanEnv(env.BYBIT_TESTNET, DEFAULT_RUNTIME_CONFIG.bybitTestnet);
+  return bybitTestnet ? 'TESTNET' : 'MAINNET';
+}
+
 export function loadRuntimeConfigFromEnv(
   env: Record<string, string | undefined> = process.env
 ): RuntimeConfig {
   const rawMode = env.EXECUTION_MODE?.trim().toUpperCase();
-  const executionMode: ExecutionMode = rawMode === 'AUTO_LIVE' ? 'AUTO_LIVE' : 'SHADOW';
+  const requestedMode: ExecutionMode = rawMode === 'AUTO_LIVE' ? 'AUTO_LIVE' : 'SHADOW';
   const allowDevLiveTrading = parseBooleanEnv(env.ALLOW_DEV_LIVE_TRADING, false);
+  const liveExecutionPermitted = isLiveExecutionPermitted(env);
+  const bybitEnvironment = resolveBybitEnvironment(env);
+  const bybitTestnet =
+    bybitEnvironment === 'TESTNET' ||
+    (bybitEnvironment !== 'MAINNET' &&
+      bybitEnvironment !== 'DEMO' &&
+      parseBooleanEnv(env.BYBIT_TESTNET, DEFAULT_RUNTIME_CONFIG.bybitTestnet));
 
   const rawBreadth = env.BREADTH_MODE?.trim().toUpperCase();
   const breadthMode: BreadthMode = rawBreadth === 'MAJ10_50PCT' ? 'MAJ10_50PCT' : 'ALL40_40PCT';
@@ -59,24 +115,27 @@ export function loadRuntimeConfigFromEnv(
     parseNumberEnv(env.SHADOW_EQUITY_USD, DEFAULT_RUNTIME_CONFIG.shadowEquityUsd)
   );
 
-  const htfSuperTrendFactor = parseNumberEnv(
-    env.HTF_SUPERTREND_FACTOR,
-    DEFAULT_RUNTIME_CONFIG.htfSuperTrendFactor
+  const htfSuperTrendFactor = clampHtfSuperTrendFactor(
+    parseNumberEnv(env.HTF_SUPERTREND_FACTOR, DEFAULT_RUNTIME_CONFIG.htfSuperTrendFactor)
   );
-  const htfAdxThreshold = parseNumberEnv(
-    env.HTF_ADX_THRESHOLD,
-    DEFAULT_RUNTIME_CONFIG.htfAdxThreshold
+  const htfAdxThreshold = clampHtfAdxThreshold(
+    parseNumberEnv(env.HTF_ADX_THRESHOLD, DEFAULT_RUNTIME_CONFIG.htfAdxThreshold)
   );
+
+  const executionMode: ExecutionMode =
+    requestedMode === 'AUTO_LIVE' && liveExecutionPermitted ? 'AUTO_LIVE' : 'SHADOW';
 
   return {
     ...DEFAULT_RUNTIME_CONFIG,
-    executionMode: allowDevLiveTrading || executionMode === 'SHADOW' ? executionMode : 'SHADOW',
+    executionMode,
     allowDevLiveTrading,
+    liveExecutionPermitted,
     riskPct,
     breadthMode,
     shadowEquityUsd,
-    htfSuperTrendFactor: htfSuperTrendFactor > 0 ? htfSuperTrendFactor : 2.5,
-    htfAdxThreshold: htfAdxThreshold >= 0 ? htfAdxThreshold : 20.0,
-    bybitTestnet: parseBooleanEnv(env.BYBIT_TESTNET, DEFAULT_RUNTIME_CONFIG.bybitTestnet),
+    htfSuperTrendFactor,
+    htfAdxThreshold,
+    bybitTestnet,
+    bybitEnvironment,
   };
 }

@@ -127,7 +127,7 @@ export function computeZeroLiqLeverage(slDistPct: number, maxLeverage = 10): num
   return Math.max(1, Math.min(hardMax, zeroLiqCap));
 }
 
-function decimalsForStep(step: number): number {
+export function decimalsForStep(step: number): number {
   if (!Number.isFinite(step) || step <= 0) return 8;
   const s = step.toString().toLowerCase();
   if (s.includes('e-')) {
@@ -136,6 +136,16 @@ function decimalsForStep(step: number): number {
   }
   const dot = s.indexOf('.');
   return dot === -1 ? 0 : s.length - dot - 1;
+}
+
+export function formatFixedDecimal(value: number, step: number): string {
+  if (!Number.isFinite(value)) return '0';
+  const decimals = decimalsForStep(step);
+  const formatted = value.toFixed(decimals);
+  if (decimals > 0 && formatted.includes('.')) {
+    return formatted.replace(/\.?0+$/, '');
+  }
+  return formatted;
 }
 
 export function floorToStep(value: number, step: number): number {
@@ -165,8 +175,10 @@ export type OneShotSizingResult =
       ok: true;
       qty: number;
       riskUsd: number;
+      targetRiskUsd: number;
       riskPct: number;
       notionalUsd: number;
+      requiredMarginUsd: number;
       slAbsDist: number;
       slDistPct: number;
       leverage: number;
@@ -183,6 +195,7 @@ export function computeOneShotSizing(params: {
   entryPrice: number;
   slPrice: number;
   instrument: BybitInstrumentSpec;
+  availableBalanceUsd?: number;
 }): OneShotSizingResult {
   const { equityUsd, riskPct, entryPrice, slPrice, instrument } = params;
   if (!Number.isFinite(equityUsd) || equityUsd <= 0) {
@@ -198,12 +211,12 @@ export function computeOneShotSizing(params: {
   }
 
   const clampedRiskPct = clampRiskPct(riskPct, params.maxRiskPct ?? DEFAULT_RUNTIME_CONFIG.maxRiskPct);
-  const riskUsd = Number(((equityUsd * clampedRiskPct) / 100).toFixed(4));
-  if (riskUsd <= 0) {
-    return { ok: false, reason: `Computed riskUsd must be > 0 (got ${riskUsd})` };
+  const targetRiskUsd = Number(((equityUsd * clampedRiskPct) / 100).toFixed(4));
+  if (targetRiskUsd <= 0) {
+    return { ok: false, reason: `Computed targetRiskUsd must be > 0 (got ${targetRiskUsd})` };
   }
 
-  const rawQty = riskUsd / slAbsDist;
+  const rawQty = targetRiskUsd / slAbsDist;
   const qty = floorToStep(rawQty, instrument.qtyStep);
   if (qty <= 0 || qty < instrument.minQty) {
     return {
@@ -212,23 +225,44 @@ export function computeOneShotSizing(params: {
     };
   }
 
+  const actualRiskUsd = Number((qty * slAbsDist).toFixed(4));
+  if (!Number.isFinite(actualRiskUsd) || actualRiskUsd <= 0) {
+    return { ok: false, reason: `Actual riskUsd must be > 0 (got ${actualRiskUsd})` };
+  }
+
   const notionalUsd = qty * entryPrice;
-  if (notionalUsd < instrument.minNotionalUsd) {
+  const effectiveMinNotional = Math.max(5.5, instrument.minNotionalUsd);
+  if (notionalUsd < effectiveMinNotional) {
     return {
       ok: false,
-      reason: `Notional $${notionalUsd.toFixed(2)} below minNotionalUsd $${instrument.minNotionalUsd} for ${instrument.symbol}`,
+      reason: `Notional $${notionalUsd.toFixed(2)} below minNotionalUsd $${effectiveMinNotional} for ${instrument.symbol}`,
     };
   }
 
   const slDistPct = (slAbsDist / entryPrice) * 100;
   const leverage = computeZeroLiqLeverage(slDistPct, instrument.maxLeverage ?? 10);
+  // Conservative isolated margin buffer including 0.15% round-trip fee buffer
+  const requiredMarginUsd = Number(((notionalUsd / leverage) * 1.005).toFixed(4));
+  if (
+    typeof params.availableBalanceUsd === 'number' &&
+    Number.isFinite(params.availableBalanceUsd) &&
+    params.availableBalanceUsd > 0 &&
+    requiredMarginUsd > params.availableBalanceUsd
+  ) {
+    return {
+      ok: false,
+      reason: `Insufficient free margin: required $${requiredMarginUsd.toFixed(2)} > available $${params.availableBalanceUsd.toFixed(2)} for ${instrument.symbol}`,
+    };
+  }
 
   return {
     ok: true,
     qty,
-    riskUsd,
+    riskUsd: actualRiskUsd,
+    targetRiskUsd,
     riskPct: clampedRiskPct,
     notionalUsd: Number(notionalUsd.toFixed(4)),
+    requiredMarginUsd,
     slAbsDist,
     slDistPct,
     leverage,
@@ -300,9 +334,18 @@ export function evaluateSafe04(params: {
   currentEquityUsd: number;
   rolling24hLossCapR?: number;
   maxEquityDdPct?: number;
+  circuitBreakerResetAtMs?: number | null;
 }): Safe04Evaluation {
   const nowMs = params.nowMs ?? Date.now();
-  const cutoffMs = nowMs - 24 * 3600_000;
+  const baseCutoffMs = nowMs - 24 * 3600_000;
+  const resetMs =
+    typeof params.circuitBreakerResetAtMs === 'number' &&
+    Number.isFinite(params.circuitBreakerResetAtMs) &&
+    params.circuitBreakerResetAtMs > 0 &&
+    nowMs >= params.circuitBreakerResetAtMs
+      ? params.circuitBreakerResetAtMs
+      : 0;
+  const cutoffMs = Math.max(baseCutoffMs, resetMs);
   const rolling24hLossCapR = params.rolling24hLossCapR ?? DEFAULT_RUNTIME_CONFIG.rolling24hLossCapR;
   const maxEquityDdPct = params.maxEquityDdPct ?? DEFAULT_RUNTIME_CONFIG.maxEquityDdPct;
 
@@ -314,15 +357,20 @@ export function evaluateSafe04(params: {
   }
   rolling24hR = Number(rolling24hR.toFixed(4));
 
+  const hasValidEquity =
+    Number.isFinite(params.currentEquityUsd) &&
+    params.currentEquityUsd > 0 &&
+    Number.isFinite(params.peakEquityUsd) &&
+    params.peakEquityUsd > 0;
   const drawdownPct =
-    params.peakEquityUsd > 0 && params.currentEquityUsd < params.peakEquityUsd
+    hasValidEquity && params.currentEquityUsd < params.peakEquityUsd
       ? Number((((params.peakEquityUsd - params.currentEquityUsd) / params.peakEquityUsd) * 100).toFixed(4))
       : 0;
 
   let haltReason: string | null = null;
   if (rolling24hR <= rolling24hLossCapR) {
     haltReason = `SAFE-04: 24h rolling loss ${rolling24hR.toFixed(2)}R breached cap ${rolling24hLossCapR.toFixed(2)}R`;
-  } else if (drawdownPct >= maxEquityDdPct) {
+  } else if (hasValidEquity && drawdownPct >= maxEquityDdPct) {
     haltReason = `SAFE-04: Equity drawdown ${drawdownPct.toFixed(2)}% breached kill-switch ${maxEquityDdPct.toFixed(2)}%`;
   }
 

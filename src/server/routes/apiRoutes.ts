@@ -10,7 +10,13 @@ import type {
   RuntimeConfig,
   SafetyStatus,
 } from '../../shared/types.ts';
-import { clampRiskPct } from '../config/runtimeConfig.ts';
+import {
+  clampHtfAdxThreshold,
+  clampHtfSuperTrendFactor,
+  clampRiskPct,
+  isLiveExecutionPermitted,
+} from '../config/runtimeConfig.ts';
+import { normalizeBybitSymbol } from '../config/universe.ts';
 import type { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import type { BybitV5Client } from '../execution/bybitV5Client.ts';
 import type { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';
@@ -25,6 +31,7 @@ import {
   verifyOwnerToken,
   verifyPinConstantTime,
 } from '../execution/ownerPinAuth.ts';
+import type { ReconcilerWatchdog } from '../execution/reconcilerWatchdog.ts';
 import { checkForeignBotCollision, evaluateSafe04 } from '../execution/safetyKernel.ts';
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
 
@@ -32,6 +39,7 @@ export interface ApiRoutesDeps {
   store: SqliteStoreV7;
   client: BybitV5Client;
   engine: ExecutionEngineV7;
+  watchdog?: ReconcilerWatchdog;
   getConfig: () => RuntimeConfig;
   setConfig: (next: RuntimeConfig) => void;
   getOwnerPin?: () => string | undefined;
@@ -40,10 +48,6 @@ export interface ApiRoutesDeps {
 }
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
-  }
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
@@ -69,6 +73,12 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   const rateLimiter = deps.rateLimiter ?? new DualPinRateLimiter();
   const requireOwnerPin = createOwnerAuthMiddleware({ getVaultSecret });
 
+  router.use((_req: Request, res: Response, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+  });
+
   router.get('/health', (_req: Request, res: Response) => {
     const config = deps.getConfig();
     res.json({
@@ -76,6 +86,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       service: 'apex-v7-pure-quant',
       version: '7.0.0',
       executionMode: config.executionMode,
+      bybitEnvironment: config.bybitEnvironment,
       timestampMs: Date.now(),
     });
   });
@@ -132,7 +143,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
   router.post('/auth/logout', (req: Request, res: Response) => {
     const secure = isRequestSecure(req);
-    const expired = `${OWNER_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0${secure ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax'}`;
+    const expired = `${OWNER_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax${secure ? '; Secure' : ''}`;
     res.setHeader('Set-Cookie', expired);
     res.json({ ok: true, authenticated: false });
   });
@@ -140,47 +151,77 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   router.get('/state', async (_req: Request, res: Response) => {
     const nowMs = Date.now();
     const config = deps.getConfig();
-    const openPositions = deps.store.getOpenPositions();
-    const pendingOrders = deps.store.getPendingOrders();
+    const openPositions = deps.store.getOpenPositions(config.executionMode);
+    const pendingOrders = deps.store.getPendingOrders(config.executionMode);
     const killState = deps.store.getKillSwitchState();
 
-    let currentEquityUsd =
+    const shadowEquityUsd =
       deps.store.getKv<number>('shadow_equity_usd') ?? config.shadowEquityUsd;
+    let currentEquityUsd = config.executionMode === 'SHADOW' ? shadowEquityUsd : 0;
     let foreignBotDetected = false;
     let foreignBotDetails: string | null = null;
     let isolatedMarginVerified = config.executionMode === 'SHADOW';
 
-    const hasKeys =
-      Boolean(process.env.BYBIT_API_KEY && process.env.BYBIT_API_KEY !== 'YOUR_BYBIT_V5_API_KEY') ||
-      config.executionMode === 'AUTO_LIVE';
+    const hasKeys = deps.client.hasCredentials() || config.executionMode === 'AUTO_LIVE';
 
     if (hasKeys) {
       try {
-        const [liveOrders, livePositions, wallet] = await Promise.all([
-          deps.client.getOpenOrders(),
-          deps.client.getPositions(),
-          config.executionMode === 'AUTO_LIVE'
-            ? deps.client.getWalletBalance('USDT')
-            : Promise.resolve(null),
-        ]);
-        if (wallet && wallet.totalEquityUsd > 0) {
-          currentEquityUsd = wallet.totalEquityUsd;
+        let snapshot = deps.watchdog?.getCachedLiveSnapshot(15_000, nowMs) ?? null;
+        if (!snapshot && deps.watchdog) {
+          snapshot = await deps.watchdog.refreshLiveSnapshot(false, nowMs);
         }
-        const knownSymbols = new Set(openPositions.map((p) => p.symbol));
-        const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
-        foreignBotDetected = collision.collisionDetected;
-        foreignBotDetails = collision.warning;
-        isolatedMarginVerified = true;
+        if (snapshot) {
+          if (config.executionMode === 'AUTO_LIVE' && snapshot.totalEquityUsd > 0) {
+            currentEquityUsd = snapshot.totalEquityUsd;
+          }
+          foreignBotDetected = snapshot.foreignBotDetected;
+          foreignBotDetails = snapshot.foreignBotDetails;
+          isolatedMarginVerified = snapshot.isolatedMarginVerified;
+        } else {
+          const [liveOrders, livePositions, wallet, accountInfo] = await Promise.all([
+            deps.client.getOpenOrders(),
+            deps.client.getPositions(),
+            config.executionMode === 'AUTO_LIVE'
+              ? deps.client.getWalletBalance('USDT')
+              : Promise.resolve(null),
+            deps.client.getAccountInfo().catch(() => null),
+          ]);
+          if (config.executionMode === 'AUTO_LIVE' && wallet && wallet.totalEquityUsd > 0) {
+            currentEquityUsd = wallet.totalEquityUsd;
+          }
+          const knownSymbols = new Set([
+            ...deps.store.getOpenPositions('AUTO_LIVE').map((p) => normalizeBybitSymbol(p.symbol)),
+            ...deps.store.getPendingOrders('AUTO_LIVE').map((o) => normalizeBybitSymbol(o.symbol)),
+          ]);
+          const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
+          foreignBotDetected = collision.collisionDetected;
+          foreignBotDetails = collision.warning;
+
+          const marginMode = String(accountInfo?.marginMode ?? '').trim().toUpperCase();
+          const utaIsolated = marginMode === 'ISOLATED_MARGIN';
+          const classicIsolated =
+            marginMode === '' &&
+            (accountInfo?.unifiedMarginStatus === undefined || accountInfo.unifiedMarginStatus < 3) &&
+            (livePositions.length === 0 || livePositions.every((p) => p.tradeMode === 1));
+          isolatedMarginVerified = accountInfo !== null && (utaIsolated || classicIsolated);
+        }
       } catch {
-        // Public/unauthenticated mode or transient network issue; keep safe defaults
+        // Keep safe defaults; NEVER overwrite live peak equity with shadow fallback on transient failure!
       }
     }
 
-    deps.store.setPeakEquityUsd(currentEquityUsd);
-    const peakEquityUsd = deps.store.getPeakEquityUsd() ?? currentEquityUsd;
+    if (config.executionMode === 'SHADOW') {
+      deps.store.setPeakEquityUsd(currentEquityUsd, 'SHADOW');
+    } else if (currentEquityUsd > 0) {
+      deps.store.setPeakEquityUsd(currentEquityUsd, 'AUTO_LIVE');
+    }
+    const peakEquityUsd =
+      deps.store.getPeakEquityUsd(config.executionMode) ??
+      (currentEquityUsd > 0 ? currentEquityUsd : 0);
 
+    const cbResetAtMs = deps.store.getCircuitBreakerResetAtMs(config.executionMode);
     const closed24h = deps.store
-      .getClosedPositionsSince(nowMs - 24 * 3600_000)
+      .getClosedPositionsSince(nowMs - 24 * 3600_000, config.executionMode)
       .filter((p) => p.trueR !== null && p.closedAtMs !== null)
       .map((p) => ({ trueR: p.trueR as number, closedAtMs: p.closedAtMs as number }));
 
@@ -191,6 +232,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       currentEquityUsd,
       rolling24hLossCapR: config.rolling24hLossCapR,
       maxEquityDdPct: config.maxEquityDdPct,
+      circuitBreakerResetAtMs: cbResetAtMs,
     });
 
     const safety: SafetyStatus = {
@@ -207,6 +249,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       foreignBotDetected,
       foreignBotDetails,
       isolatedMarginVerified,
+      circuitBreakerResetAtMs: cbResetAtMs,
     };
 
     const payload: ApiStateResponse = {
@@ -223,12 +266,21 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     res.json(payload);
   });
 
-  router.get('/positions', (_req: Request, res: Response) => {
+  router.get('/positions', (req: Request, res: Response) => {
+    const config = deps.getConfig();
+    const rawMode = typeof req.query.mode === 'string' ? req.query.mode.trim().toUpperCase() : '';
+    const modeFilter: ExecutionMode | undefined =
+      rawMode === 'ALL'
+        ? undefined
+        : rawMode === 'SHADOW' || rawMode === 'AUTO_LIVE'
+          ? rawMode
+          : config.executionMode;
+
     const payload: ApiPositionsResponse = {
       ok: true,
-      openPositions: deps.store.getOpenPositions(),
-      closedPositions: deps.store.getClosedPositions(100),
-      pendingOrders: deps.store.getPendingOrders(),
+      openPositions: deps.store.getOpenPositions(modeFilter),
+      closedPositions: deps.store.getClosedPositions(100, modeFilter),
+      pendingOrders: deps.store.getPendingOrders(modeFilter),
     };
     res.json(payload);
   });
@@ -245,14 +297,27 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   router.post('/scan', requireOwnerPin, async (_req: Request, res: Response) => {
     try {
       const result = await deps.engine.runHourlyScanCycle();
+      const sortedSignals = [...result.allSignals]
+        .filter((s) => s.passesE1Pure)
+        .sort((a, b) => b.entryTsMs - a.entryTsMs)
+        .slice(0, 100);
       const payload: ApiScanResponse = {
         ok: true,
         timestampMs: result.timestampMs,
         scannedSymbols: result.scannedSymbols,
         signalsFound: result.freshSignals.length,
-        signals: result.allSignals.filter((s) => s.passesE1Pure).slice(0, 100),
+        signals: sortedSignals,
         breadth: result.breadth,
         macroStandDown: result.macroStandDown,
+        ordersPlaced: result.ordersPlaced,
+        outcomes: result.outcomes.map((o) => ({
+          signalId: o.signalId,
+          symbol: o.symbol,
+          action: o.action,
+          placed: o.placed,
+          reason: o.reason,
+        })),
+        warnings: result.warnings,
       };
       res.json(payload);
     } catch (err) {
@@ -272,6 +337,17 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         ? body.executionMode
         : current.executionMode;
 
+    if (nextMode === 'AUTO_LIVE' && !current.liveExecutionPermitted && !isLiveExecutionPermitted()) {
+      const resp: ApiConfigResponse = {
+        ok: false,
+        config: current,
+        error:
+          'AUTO_LIVE forbidden: requires NODE_ENV=production or ALLOW_DEV_LIVE_TRADING=true',
+      };
+      res.status(403).json(resp);
+      return;
+    }
+
     const nextBreadth: BreadthMode =
       body.breadthMode === 'ALL40_40PCT' || body.breadthMode === 'MAJ10_50PCT'
         ? body.breadthMode
@@ -288,7 +364,10 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           deps.client.getOpenOrders(),
           deps.client.getPositions(),
         ]);
-        const knownSymbols = new Set(deps.store.getOpenPositions().map((p) => p.symbol));
+        const knownSymbols = new Set([
+          ...deps.store.getOpenPositions('AUTO_LIVE').map((p) => normalizeBybitSymbol(p.symbol)),
+          ...deps.store.getPendingOrders('AUTO_LIVE').map((o) => normalizeBybitSymbol(o.symbol)),
+        ]);
         const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
         if (collision.blockAutoLive) {
           const resp: ApiConfigResponse = {
@@ -316,12 +395,12 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       breadthMode: nextBreadth,
       riskPct: nextRiskPct,
       htfSuperTrendFactor:
-        typeof body.htfSuperTrendFactor === 'number' && body.htfSuperTrendFactor > 0
-          ? body.htfSuperTrendFactor
+        typeof body.htfSuperTrendFactor === 'number'
+          ? clampHtfSuperTrendFactor(body.htfSuperTrendFactor)
           : current.htfSuperTrendFactor,
       htfAdxThreshold:
-        typeof body.htfAdxThreshold === 'number' && body.htfAdxThreshold >= 0
-          ? body.htfAdxThreshold
+        typeof body.htfAdxThreshold === 'number'
+          ? clampHtfAdxThreshold(body.htfAdxThreshold)
           : current.htfAdxThreshold,
     };
 
@@ -343,16 +422,21 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         } catch {
           // Will re-baseline on first successful wallet sync
         }
+        deps.store.resetPeakEquityUsd(liveEquity, 'AUTO_LIVE');
+      } else {
+        const shadowEq = deps.store.getKv<number>('shadow_equity_usd') ?? nextConfig.shadowEquityUsd;
+        deps.store.resetPeakEquityUsd(shadowEq, 'SHADOW');
       }
-      deps.store.resetPeakEquityUsd(liveEquity);
-      if (typeof body.safeModeHalted !== 'boolean') {
-        deps.store.setKillSwitchState(false, null, Date.now());
-      }
+    }
+
+    if (body.resetCircuitBreaker === true) {
+      deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode);
     }
 
     if (typeof body.safeModeHalted === 'boolean') {
       if (!body.safeModeHalted) {
-        deps.store.resetPeakEquityUsd(null);
+        deps.store.resetPeakEquityUsd(null, nextConfig.executionMode);
+        deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode);
       }
       deps.store.setKillSwitchState(
         body.safeModeHalted,
@@ -365,8 +449,13 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   });
 
   router.post('/kill-switch', requireOwnerPin, (req: Request, res: Response) => {
+    const config = deps.getConfig();
     const current = deps.store.getKillSwitchState();
-    const body = (req.body ?? {}) as { halted?: unknown; reason?: unknown };
+    const body = (req.body ?? {}) as {
+      halted?: unknown;
+      reason?: unknown;
+      resetCircuitBreaker?: unknown;
+    };
     const nextHalted = typeof body.halted === 'boolean' ? body.halted : !current.halted;
     const reason = nextHalted
       ? typeof body.reason === 'string' && body.reason.trim()
@@ -375,7 +464,10 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       : null;
 
     if (!nextHalted) {
-      deps.store.resetPeakEquityUsd(null);
+      deps.store.resetPeakEquityUsd(null, config.executionMode);
+      if (body.resetCircuitBreaker !== false) {
+        deps.store.setCircuitBreakerResetAtMs(Date.now(), config.executionMode);
+      }
     }
     deps.store.setKillSwitchState(nextHalted, reason, Date.now());
     res.json({

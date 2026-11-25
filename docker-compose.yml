@@ -12,9 +12,11 @@ services:
       PORT: "3000"
       SQLITE_DB_PATH: /app/data/apex_v7.sqlite
     ports:
-      # Bound to localhost only: access safely via Tailscale, SSH tunnel, or Caddy HTTPS reverse proxy
+      # Bound to localhost only: access via `tailscale serve` (e.g. `tailscale serve --bg 3000`),
+      # SSH tunnel (`ssh -L 3000:127.0.0.1:3000 ...`), or a local Caddy HTTPS reverse proxy.
       - "127.0.0.1:3000:3000"
     volumes:
+      # Container runs as `node` (UID/GID 1000); ensure `chown 1000:1000 data` on the host before first start.
       - ./data:/app/data
     logging:
       driver: json-file

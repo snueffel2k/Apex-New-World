@@ -76,6 +76,8 @@ export interface MacroEventEntry {
   timestampMs: number;
 }
 
+export type BybitEnvironment = 'MAINNET' | 'TESTNET' | 'DEMO';
+
 export interface MacroStandDownStatus {
   active: boolean;
   reason: string;
@@ -83,6 +85,8 @@ export interface MacroStandDownStatus {
   nextEvent: MacroEventEntry | null;
   windowStartMs: number | null;
   windowEndMs: number | null;
+  scheduleExpiringSoon?: boolean;
+  scheduleExpired?: boolean;
 }
 
 export interface BybitInstrumentSpec {
@@ -166,11 +170,13 @@ export interface SafetyStatus {
   foreignBotDetected: boolean;
   foreignBotDetails: string | null;
   isolatedMarginVerified: boolean;
+  circuitBreakerResetAtMs?: number | null;
 }
 
 export interface RuntimeConfig {
   executionMode: ExecutionMode;
   allowDevLiveTrading: boolean;
+  liveExecutionPermitted: boolean;
   riskPct: number;
   maxRiskPct: number;
   breadthMode: BreadthMode;
@@ -188,6 +194,7 @@ export interface RuntimeConfig {
   wt1Threshold: number;
   shadowEquityUsd: number;
   bybitTestnet: boolean;
+  bybitEnvironment: BybitEnvironment;
 }
 
 export interface ApiStateResponse {
@@ -202,6 +209,14 @@ export interface ApiStateResponse {
   lastScanAtMs: number | null;
 }
 
+export interface ApiScanOutcomeSummary {
+  signalId: string;
+  symbol: string;
+  action: SignalDirection;
+  placed: boolean;
+  reason: string;
+}
+
 export interface ApiScanResponse {
   ok: boolean;
   timestampMs: number;
@@ -210,6 +225,9 @@ export interface ApiScanResponse {
   signals: PureSignalV7[];
   breadth: BreadthSnapshot | null;
   macroStandDown: MacroStandDownStatus;
+  ordersPlaced?: OrderRecord[];
+  outcomes?: ApiScanOutcomeSummary[];
+  warnings?: string[];
 }
 
 export interface ApiPositionsResponse {
@@ -226,6 +244,7 @@ export interface ApiConfigUpdateRequest {
   htfSuperTrendFactor?: number;
   htfAdxThreshold?: number;
   safeModeHalted?: boolean;
+  resetCircuitBreaker?: boolean;
 }
 
 export interface ApiConfigResponse {

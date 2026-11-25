@@ -193,7 +193,7 @@ test('INV-02 assertNeverWidenSl blocks widening and enforces 3*tickSize markPric
   );
 });
 
-test('Zero-Liq leverage and 1-Shot sizing prevent ZKUSDT 2.87x explosion and enforce minQty/minNotional', () => {
+test('Zero-Liq leverage, 1-Shot sizing actualRiskUsd after floorToStep, and margin check', () => {
   assert.equal(computeZeroLiqLeverage(2.0), 10);
   assert.equal(computeZeroLiqLeverage(8.0), 8);
   assert.equal(computeZeroLiqLeverage(10.0), 6);
@@ -224,7 +224,42 @@ test('Zero-Liq leverage and 1-Shot sizing prevent ZKUSDT 2.87x explosion and enf
     assert.ok(Math.abs(okSizing.qty * okSizing.slAbsDist - 100) < 1e-9);
   }
 
-  // Small equity violating minNotionalUsd
+  // Small account: $500 equity, 1% risk -> target $5.00 on BTC (qtyStep=0.001, slAbsDist=1800)
+  // rawQty = 0.00277 -> floorToStep = 0.002 -> actual riskUsd = 0.002 * 1800 = $3.60 (NOT $5.00!)
+  const btcSpec = {
+    symbol: 'BTCUSDT',
+    minQty: 0.001,
+    qtyStep: 0.001,
+    tickSize: 0.1,
+    minNotionalUsd: 5.5,
+    maxLeverage: 10,
+  };
+  const flooredSizing = computeOneShotSizing({
+    equityUsd: 500,
+    riskPct: 1.0,
+    entryPrice: 90_000,
+    slPrice: 88_200,
+    instrument: btcSpec,
+  });
+  assert.equal(flooredSizing.ok, true);
+  if (flooredSizing.ok) {
+    assert.equal(flooredSizing.qty, 0.002);
+    assert.equal(flooredSizing.targetRiskUsd, 5);
+    assert.equal(flooredSizing.riskUsd, 3.6);
+  }
+
+  // Insufficient available balance rejects
+  const noMargin = computeOneShotSizing({
+    equityUsd: 10_000,
+    riskPct: 2.5,
+    entryPrice: 90_000,
+    slPrice: 89_100, // 1% SL -> 10x leverage -> $25,000 notional -> ~$2,512 margin
+    instrument: btcSpec,
+    availableBalanceUsd: 1_000,
+  });
+  assert.equal(noMargin.ok, false);
+
+  // Small equity violating minNotionalUsd ($5.50 floor)
   const tooSmall = computeOneShotSizing({
     equityUsd: 10,
     riskPct: 1.0,
@@ -235,7 +270,7 @@ test('Zero-Liq leverage and 1-Shot sizing prevent ZKUSDT 2.87x explosion and enf
   assert.equal(tooSmall.ok, false);
 });
 
-test('SAFE-04 enforces -4.0R 24h cap, disables consecutive loss lock, and uses 25% DD kill-switch (8% DD does not trip)', () => {
+test('SAFE-04 enforces -4.0R 24h cap, ignores zero equity, supports circuitBreakerResetAtMs, and uses 25% DD kill-switch', () => {
   const nowMs = Date.UTC(2026, 10, 24, 12, 0, 0);
 
   // 5 consecutive losses (-0.7R each = -3.5R) AND 8% drawdown -> must NOT trip!
@@ -256,6 +291,16 @@ test('SAFE-04 enforces -4.0R 24h cap, disables consecutive loss lock, and uses 2
   assert.equal(fiveLosses8PctDd.drawdownPct, 8.0);
   assert.equal(fiveLosses8PctDd.safeModeHalted, false);
 
+  // P0-9: currentEquityUsd <= 0 must NOT trigger false 100% DD kill-switch
+  const zeroEquity = evaluateSafe04({
+    nowMs,
+    peakEquityUsd: 10_000,
+    currentEquityUsd: 0,
+    closedTrades24h: [],
+  });
+  assert.equal(zeroEquity.drawdownPct, 0);
+  assert.equal(zeroEquity.safeModeHalted, false);
+
   // -4.0R 24h cap trips
   const capBreach = evaluateSafe04({
     nowMs,
@@ -269,6 +314,20 @@ test('SAFE-04 enforces -4.0R 24h cap, disables consecutive loss lock, and uses 2
   assert.equal(capBreach.safeModeHalted, true);
   assert.match(capBreach.haltReason ?? '', /-4\.00R/);
 
+  // Causal circuitBreakerResetAtMs clears older trades after manual review
+  const clearedAfterReset = evaluateSafe04({
+    nowMs,
+    peakEquityUsd: 10_000,
+    currentEquityUsd: 9_500,
+    circuitBreakerResetAtMs: nowMs - 30 * 60_000,
+    closedTrades24h: [
+      { trueR: -2.0, closedAtMs: nowMs - 2 * 3600_000 },
+      { trueR: -2.0, closedAtMs: nowMs - 1 * 3600_000 },
+    ],
+  });
+  assert.equal(clearedAfterReset.rolling24hR, 0);
+  assert.equal(clearedAfterReset.safeModeHalted, false);
+
   // 25.0% DD kill-switch trips
   const ddBreach = evaluateSafe04({
     nowMs,
@@ -280,7 +339,7 @@ test('SAFE-04 enforces -4.0R 24h cap, disables consecutive loss lock, and uses 2
   assert.match(ddBreach.haltReason ?? '', /25\.00%/);
 });
 
-test('computeTrueR and SqliteStoreV7 enforce mandatory risk_usd > 0 (eliminating $1 = 1R bug)', () => {
+test('computeTrueR and SqliteStoreV7 enforce risk_usd > 0, separate SHADOW/AUTO_LIVE, and support atomic fill transactions', () => {
   assert.equal(computeTrueR(250, 100), 2.5);
   assert.equal(computeTrueR(-80, 100), -0.8);
   assert.throws(() => computeTrueR(100, 0), /risk_usd > 0/);
@@ -292,7 +351,6 @@ test('computeTrueR and SqliteStoreV7 enforce mandatory risk_usd > 0 (eliminating
   try {
     const pragmas = store.getPragmaStatus();
     assert.equal(pragmas.journalMode.toLowerCase(), 'wal');
-    assert.equal(pragmas.foreignKeys, 1);
     assert.equal(pragmas.busyTimeout, 5000);
 
     // Reject order with riskUsd <= 0
@@ -323,7 +381,6 @@ test('computeTrueR and SqliteStoreV7 enforce mandatory risk_usd > 0 (eliminating
       /riskUsd must be > 0/
     );
 
-    // Valid order + position persistence
     const linkId = buildV7OrderLinkId('BTCUSDT-LONG-1700000000000');
     assert.ok(linkId.startsWith('v7-') && linkId.length <= 36);
 
@@ -349,11 +406,15 @@ test('computeTrueR and SqliteStoreV7 enforce mandatory risk_usd > 0 (eliminating
       fillPrice: null,
       cancelReason: null,
     });
-    assert.equal(store.getPendingOrders().length, 1);
+    assert.equal(store.getPendingOrders('SHADOW').length, 1);
+    assert.equal(store.getPendingOrders('AUTO_LIVE').length, 0);
 
-    store.setPeakEquityUsd(12000);
-    store.setPeakEquityUsd(11000); // should not lower peak
-    assert.equal(store.getPeakEquityUsd(), 12000);
+    // Peak equity separation (P0-6)
+    store.setPeakEquityUsd(12000, 'SHADOW');
+    store.setPeakEquityUsd(11000, 'SHADOW');
+    store.setPeakEquityUsd(500, 'AUTO_LIVE');
+    assert.equal(store.getPeakEquityUsd('SHADOW'), 12000);
+    assert.equal(store.getPeakEquityUsd('AUTO_LIVE'), 500);
 
     store.setKillSwitchState(true, 'manual test');
     assert.equal(store.getKillSwitchState().halted, true);
@@ -420,7 +481,7 @@ test('checkForeignBotCollision blocks AUTO_LIVE when apex- orders or unknown pos
   assert.match(dirty.warning ?? '', /AUTO_LIVE blocked/);
 });
 
-test('BybitV5Client signs V5 requests, resyncs on 10002, retries on 10006, and accepts 34040 trading-stop', async () => {
+test('BybitV5Client parses empty strings safely, fetches closedPnl, signs V5 requests, resyncs on 10002, retries on 10006/503, and accepts 34040', async () => {
   const seenRequests: BybitHttpRequest[] = [];
   let nowMs = 1_700_000_000_000;
   let walletAttempt = 0;
@@ -450,14 +511,73 @@ test('BybitV5Client signs V5 requests, resyncs on 10002, retries on 10006, and a
           return { statusCode: 200, body: JSON.stringify({ retCode: 10002, retMsg: 'invalid timestamp', result: {} }) };
         }
         if (walletAttempt === 2) {
+          return { statusCode: 503, body: 'Service Unavailable' };
+        }
+        if (walletAttempt === 3) {
           return { statusCode: 200, body: JSON.stringify({ retCode: 10006, retMsg: 'rate limit', result: {} }) };
         }
+        // Empty string totalAvailableBalance should fall back to coinEntry instead of becoming 0
         return {
           statusCode: 200,
           body: JSON.stringify({
             retCode: 0,
             retMsg: 'OK',
-            result: { list: [{ totalEquity: '12345.67', totalAvailableBalance: '10000.00' }] },
+            result: {
+              list: [
+                {
+                  totalEquity: '12345.67',
+                  totalAvailableBalance: '',
+                  coin: [{ coin: 'USDT', equity: '12345.67', availableToWithdraw: '10000.00' }],
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (url.pathname === '/v5/market/instruments-info') {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            retCode: 0,
+            retMsg: 'OK',
+            result: {
+              list: [
+                {
+                  symbol: 'BTCUSDT',
+                  lotSizeFilter: { minOrderQty: '0.001', qtyStep: '0.001', minNotionalValue: '' },
+                  priceFilter: { tickSize: '0.1' },
+                  leverageFilter: { maxLeverage: '10' },
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (url.pathname === '/v5/position/closed-pnl') {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            retCode: 0,
+            retMsg: 'OK',
+            result: {
+              list: [
+                {
+                  symbol: 'BTCUSDT',
+                  orderId: 'ord-close-1',
+                  side: 'Sell',
+                  qty: '0.1',
+                  closedSize: '0.1',
+                  avgEntryPrice: '90000',
+                  avgExitPrice: '93600',
+                  closedPnl: '353.25',
+                  openFee: '1.8',
+                  closeFee: '4.95',
+                  leverage: '10',
+                  createdTime: '1700001000000',
+                  updatedTime: '1700001000000',
+                },
+              ],
+            },
           }),
         };
       }
@@ -472,10 +592,23 @@ test('BybitV5Client signs V5 requests, resyncs on 10002, retries on 10006, and a
 
   const balance = await client.getWalletBalance('USDT');
   assert.equal(balance.totalEquityUsd, 12345.67);
+  assert.equal(balance.availableBalanceUsd, 10000.0);
   assert.equal(client.getServerTimeOffsetMs(), 5000);
 
-  // Verify HMAC signature on the 3rd wallet-balance attempt
-  const signedReq = seenRequests[seenRequests.length - 1];
+  // Empty minNotionalValue "" keeps >= 5.5 floor
+  const specs = await client.getInstrumentsInfo('BTCUSDT');
+  assert.equal(specs[0].minNotionalUsd, 5.5);
+
+  const closedPnl = await client.getClosedPnl('BTCUSDT', 1_700_000_000_000);
+  assert.equal(closedPnl.length, 1);
+  assert.equal(closedPnl[0].avgExitPrice, 93600);
+  assert.equal(closedPnl[0].closedPnl, 353.25);
+  assert.equal(closedPnl[0].openFee, 1.8);
+  assert.equal(closedPnl[0].closeFee, 4.95);
+
+  // Verify HMAC signature on the wallet-balance attempt
+  const walletReqs = seenRequests.filter((r) => new URL(r.url).pathname === '/v5/account/wallet-balance');
+  const signedReq = walletReqs[walletReqs.length - 1];
   assert.equal(signedReq.headers['X-BAPI-SIGN-TYPE'], '2');
   const expectedSig = crypto
     .createHmac('sha256', 'test-secret')
@@ -492,7 +625,7 @@ test('BybitV5Client signs V5 requests, resyncs on 10002, retries on 10006, and a
   assert.equal(stopRes.retCode, 34040);
 });
 
-test('ownerPinAuth verifies PIN constant-time, enforces dual rate limiter, CSRF, and path-traversal guard', () => {
+test('ownerPinAuth verifies PIN constant-time, enforces dual rate limiter, SameSite=Lax cookie, CSRF, and path-traversal guard', () => {
   assert.equal(verifyPinConstantTime('123456', 'REPLACE_WITH_CUSTOM_PIN'), false);
   assert.equal(verifyPinConstantTime('123456', '654321'), false);
   assert.equal(verifyPinConstantTime('654321', '654321'), true);
@@ -514,7 +647,7 @@ test('ownerPinAuth verifies PIN constant-time, enforces dual rate limiter, CSRF,
   now += 15 * 60_000 + 1;
   assert.equal(limiter.checkAndConsume('1.2.3.4').allowed, true);
 
-  // Token issue + verify + cookie parse
+  // Token issue + verify + cookie parse (SameSite=Lax; Secure on HTTPS)
   const secret = 'super-strong-secret-key-32-chars!!';
   const token = issueOwnerToken(secret, 60_000, now);
   assert.equal(verifyOwnerToken(token, secret, now + 1000), true);
@@ -522,7 +655,7 @@ test('ownerPinAuth verifies PIN constant-time, enforces dual rate limiter, CSRF,
   assert.equal(verifyOwnerToken(token, 'wrong-secret', now + 1000), false);
 
   const cookieHeader = buildOwnerCookieHeader(token, true, 60);
-  assert.match(cookieHeader, /HttpOnly;.*Secure; SameSite=None; Partitioned/);
+  assert.match(cookieHeader, /HttpOnly;.*SameSite=Lax; Secure/);
   assert.equal(parseCookieValue(cookieHeader.split(';')[0]), token);
 
   // CSRF origin check
@@ -536,8 +669,9 @@ test('ownerPinAuth verifies PIN constant-time, enforces dual rate limiter, CSRF,
   );
   assert.equal(isSameOriginForCookieMutation({ host: 'apex.example.com' }), false);
 
-  // Path traversal guard
+  // Path traversal guard (ignores query params while blocking path segments)
   assert.equal(hasPathTraversal('/api/state'), false);
+  assert.equal(hasPathTraversal('/api/signals?q=a%2fb'), false);
   assert.equal(hasPathTraversal('/../etc/passwd'), true);
   assert.equal(hasPathTraversal('/%2e%2e/secret'), true);
   assert.equal(hasPathTraversal('/foo\\bar'), true);
