@@ -91,8 +91,13 @@ ssh -L 3000:127.0.0.1:3000 user@vps-ip
 
 1. Im Tab **Sicherheits- & Betriebs-Konsole** mit deiner starken `OWNER_PIN` einloggen.
 2. **Manuellen Scan** ausführen → prüfen, dass `40/40` Coins (`ALL40`) und `20d Market Breadth` sauber laden.
-3. Prüfen, dass im Header `BYBIT DEMO` (bzw. später `BYBIT MAINNET`) angezeigt wird und die Pre-Flight Checklist alle Punkte (inkl. `Isolated Margin verifiziert`) grün zeigt.
-4. Erst wenn Bybit Demo keine alten `apex-...`-Orders/Positionen mehr hat, auf **`AUTO_LIVE`** umschalten.
+3. **Live Pre-Flight Contract Probe ausführen (Zero-Upsie Gate 5):**
+   ```bash
+   docker compose exec apex-v7 npm run verify:preflight -- --require-keys
+   ```
+   Prüft live gegen Bybit `DEMO`/`MAINNET`: RTT & Clock-Skew, alle 40 Perpetual-Specs, `ISOLATED_MARGIN`, UTA Free-Margin-Formel, `One-Way Mode (positionIdx=0)`, Foreign-Bot-Freiheit und Makro-Kalender.
+4. Prüfen, dass im Header `BYBIT DEMO` (bzw. später `BYBIT MAINNET`) angezeigt wird und die Pre-Flight Checklist sowie das **Runtime Self-Audit Panel** alle Punkte grün zeigen.
+5. Erst wenn `verify:preflight` ohne Fehler durchläuft, auf **`AUTO_LIVE`** umschalten.
 
 ---
 
@@ -108,9 +113,11 @@ ssh -L 3000:127.0.0.1:3000 user@vps-ip
    BYBIT_API_KEY="DEIN_MAINNET_KEY"
    BYBIT_API_SECRET="DEIN_MAINNET_SECRET"
    ```
-3. Neu starten:
+   *(Hinweis: SQLite trennt `DEMO`, `TESTNET` und `MAINNET` über `bybit_env` automatisch — ein Wechsel von `$50.000` Demo auf `$1.000` Mainnet löst keinen falschen Drawdown-Kill-Switch aus.)*
+3. Neu starten & Live Pre-Flight Probe gegen `MAINNET` verifizieren:
    ```bash
    docker compose up -d
+   docker compose exec apex-v7 npm run verify:preflight -- --require-keys
    ```
 
 ---

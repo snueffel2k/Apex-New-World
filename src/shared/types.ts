@@ -12,6 +12,8 @@ export type HtfTrendState = 'BULL' | 'BEAR' | 'NEUTRAL';
 export type SetupNameV7 = 'H-BULL' | 'H-BEAR';
 export type BreadthMode = 'ALL40_40PCT' | 'MAJ10_50PCT';
 export type ExecutionMode = 'SHADOW' | 'AUTO_LIVE';
+export type EntryOrderType = 'IOC_LIMIT' | 'POST_ONLY';
+export type ChandelierMode = 'BAR_1H_MARK' | 'BYBIT_LASTPRICE_TICK';
 
 export interface PureSignalV7 {
   id: string;
@@ -120,6 +122,7 @@ export interface OrderRecord {
   riskUsd: number;
   slDistPct: number;
   mode: ExecutionMode;
+  bybitEnv?: BybitEnvironment | 'ALL';
   status: OrderStatus;
   createdAtMs: number;
   updatedAtMs: number;
@@ -146,6 +149,7 @@ export interface PositionRecord {
   leverage: number;
   marginMode: 'ISOLATED_MARGIN';
   mode: ExecutionMode;
+  bybitEnv?: BybitEnvironment | 'ALL';
   status: PositionStatus;
   openedAtMs: number;
   closedAtMs: number | null;
@@ -173,10 +177,27 @@ export interface SafetyStatus {
   circuitBreakerResetAtMs?: number | null;
 }
 
+export interface RuntimeDiagnostics {
+  walletMarginSchemaVerified: boolean;
+  oneWayModeVerified: boolean;
+  accountingMatchedCount: number;
+  accountingFallbackCount: number;
+  pendingExitAccountingCount: number;
+  filledOrdersCount: number;
+  expiredOrdersCount: number;
+  fillRatePct: number | null;
+  invariantViolationsCount: number;
+  lastInvariantWarning: string | null;
+  riskVsKillSwitchWarning: string | null;
+}
+
 export interface RuntimeConfig {
   executionMode: ExecutionMode;
   allowDevLiveTrading: boolean;
   liveExecutionPermitted: boolean;
+  entryOrderType: EntryOrderType;
+  maxEntrySlippageBps: number;
+  chandelierMode: ChandelierMode;
   riskPct: number;
   maxRiskPct: number;
   breadthMode: BreadthMode;
@@ -202,6 +223,7 @@ export interface ApiStateResponse {
   timestampMs: number;
   config: RuntimeConfig;
   safety: SafetyStatus;
+  diagnostics?: RuntimeDiagnostics;
   breadth: BreadthSnapshot | null;
   macroStandDown: MacroStandDownStatus;
   openPositions: PositionRecord[];
@@ -240,12 +262,15 @@ export interface ApiPositionsResponse {
 
 export interface ApiConfigUpdateRequest {
   executionMode?: ExecutionMode;
+  entryOrderType?: EntryOrderType;
+  chandelierMode?: ChandelierMode;
   riskPct?: number;
   breadthMode?: BreadthMode;
   htfSuperTrendFactor?: number;
   htfAdxThreshold?: number;
   safeModeHalted?: boolean;
   resetCircuitBreaker?: boolean;
+  resetPeakEquity?: boolean;
 }
 
 export interface ApiConfigResponse {

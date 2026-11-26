@@ -11,6 +11,8 @@
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
+    "verify:preflight": "node --no-warnings scripts/verify-preflight.ts",
+    "verify:all": "node --no-warnings scripts/verify-all.ts",
     "totp:setup": "node --no-warnings scripts/setup-totp.ts"
   },
   "dependencies": {

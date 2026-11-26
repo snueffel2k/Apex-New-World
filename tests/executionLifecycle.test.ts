@@ -431,6 +431,7 @@ test('Full AUTO_LIVE lifecycle: Signal -> PostOnly Limit -> Fill -> Chandelier s
     ...DEFAULT_RUNTIME_CONFIG,
     executionMode: 'AUTO_LIVE',
     allowDevLiveTrading: true,
+    chandelierMode: 'BYBIT_LASTPRICE_TICK',
     riskPct: 1.0,
   };
   const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });

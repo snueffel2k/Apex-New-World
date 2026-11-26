@@ -1,0 +1,544 @@
+import { DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
+import { normalizeBybitSymbol } from '../config/universe.ts';
+import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
+import { BybitV5Client } from '../execution/bybitV5Client.ts';
+import { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';
+import { ReconcilerWatchdog } from '../execution/reconcilerWatchdog.ts';
+import { FOUR_HOUR_MS, ONE_HOUR_MS } from '../quant/pureSensorV7.ts';
+import type {
+  BybitInstrumentSpec,
+  MacroEventEntry,
+  OhlcvBar,
+  PositionRecord,
+  RuntimeConfig,
+} from '../../shared/types.ts';
+import { BybitV5DigitalTwin, type BybitV5DigitalTwinOptions } from './bybitV5DigitalTwin.ts';
+import { FormalInvariantOracle, type InvariantViolation } from './invariantOracle.ts';
+
+export function buildCausal4hBarsFrom1h(bars1h: readonly OhlcvBar[]): OhlcvBar[] {
+  const buckets = new Map<number, OhlcvBar[]>();
+  for (const b of bars1h) {
+    const bucketOpen = Math.floor(b.open_time / FOUR_HOUR_MS) * FOUR_HOUR_MS;
+    let arr = buckets.get(bucketOpen);
+    if (!arr) {
+      arr = [];
+      buckets.set(bucketOpen, arr);
+    }
+    arr.push(b);
+  }
+  const out: OhlcvBar[] = [];
+  for (const [openTime, group] of Array.from(buckets.entries()).sort((a, b) => a[0] - b[0])) {
+    if (group.length < 4) continue; // Strictly complete 4h bars
+    group.sort((a, b) => a.open_time - b.open_time);
+    let high = -Infinity;
+    let low = Infinity;
+    let vol = 0;
+    for (const b of group) {
+      if (b.high > high) high = b.high;
+      if (b.low < low) low = b.low;
+      vol += b.volume;
+    }
+    out.push({
+      open_time: openTime,
+      open: group[0].open,
+      high,
+      low,
+      close: group[group.length - 1].close,
+      volume: vol,
+    });
+  }
+  return out;
+}
+
+export interface FullStackReplayOptions {
+  symbols: readonly string[];
+  bars1hBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>;
+  bars4hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>;
+  fundingBySymbol?: ReadonlyMap<string, ReadonlyMap<number, number>>;
+  instruments?: ReadonlyMap<string, BybitInstrumentSpec>;
+  macroEvents?: readonly MacroEventEntry[];
+  startMs: number;
+  endMs: number;
+  initialEquityUsd?: number;
+  lastPriceWickBps?: number;
+  configOverrides?: Partial<RuntimeConfig>;
+  twinOptions?: Omit<BybitV5DigitalTwinOptions, 'initialEquityUsd' | 'nowMs' | 'instruments'>;
+  closeRemainingAtEnd?: boolean;
+  passBarsDirectlyToScan?: boolean;
+  activeSignalHours?: ReadonlySet<number>;
+}
+
+export interface FullStackReplayResult {
+  mode: RuntimeConfig['executionMode'];
+  entryOrderType: RuntimeConfig['entryOrderType'];
+  chandelierMode: RuntimeConfig['chandelierMode'];
+  initialEquityUsd: number;
+  finalEquityUsd: number;
+  netPnlUsd: number;
+  returnPct: number;
+  maxDrawdownPct: number;
+  totalTrades: number;
+  winRatePct: number;
+  totalTrueR: number;
+  avgTrueR: number;
+  profitFactorR: number;
+  filledOrdersCount: number;
+  expiredOrdersCount: number;
+  fillRatePct: number | null;
+  walletDbDriftUsd: number;
+  violations: InvariantViolation[];
+  closedPositions: PositionRecord[];
+}
+
+function binarySearchBarAtOrBefore(bars: readonly OhlcvBar[], openTimeMs: number): number {
+  let lo = 0;
+  let hi = bars.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (bars[mid].open_time <= openTimeMs) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+}
+
+/**
+ * Full-Stack Time-Machine Replay Runner.
+ *
+ * Drives the ACTUAL production `ExecutionEngineV7` + `ReconcilerWatchdog` + `SqliteStoreV7` +
+ * `BybitV5Client` against `BybitV5DigitalTwin` and asserts all 10 `FormalInvariantOracle` laws
+ * on every simulated hour.
+ */
+export async function runFullStackReplay(
+  opts: FullStackReplayOptions
+): Promise<FullStackReplayResult> {
+  const initialEquityUsd = opts.initialEquityUsd ?? 10_000;
+  const symbols = opts.symbols.map(normalizeBybitSymbol);
+  const lastPriceWickBps = opts.lastPriceWickBps ?? 0;
+
+  const twin = new BybitV5DigitalTwin({
+    ...opts.twinOptions,
+    initialEquityUsd,
+    nowMs: opts.startMs,
+    instruments: opts.instruments,
+  });
+
+  const barIndexMap1h = new Map<string, Map<number, OhlcvBar>>();
+  const sorted1hMap = new Map<string, OhlcvBar[]>();
+  const sorted4hMap = new Map<string, OhlcvBar[]>();
+
+  for (const sym of symbols) {
+    const raw1h = opts.bars1hBySymbol.get(sym) ?? [];
+    const copy1h = [...raw1h].sort((a, b) => a.open_time - b.open_time);
+    sorted1hMap.set(sym, copy1h);
+    twin.setKlines(sym, '60', copy1h);
+
+    const byTs = new Map<number, OhlcvBar>();
+    for (const b of copy1h) byTs.set(b.open_time, b);
+    barIndexMap1h.set(sym, byTs);
+
+    const raw4h = opts.bars4hBySymbol?.get(sym);
+    const copy4h = raw4h
+      ? [...raw4h].sort((a, b) => a.open_time - b.open_time)
+      : buildCausal4hBarsFrom1h(copy1h);
+    sorted4hMap.set(sym, copy4h);
+    twin.setKlines(sym, '240', copy4h);
+  }
+
+  const store = new SqliteStoreV7(':memory:');
+  store.setKv('shadow_equity_usd', initialEquityUsd);
+
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
+    liveExecutionPermitted: true,
+    bybitEnvironment: 'DEMO',
+    shadowEquityUsd: initialEquityUsd,
+    ...opts.configOverrides,
+  };
+
+  const client = new BybitV5Client({
+    apiKey: twin.apiKey,
+    apiSecret: twin.apiSecret,
+    environment: config.bybitEnvironment,
+    transport: twin.createTransport(),
+    nowFn: () => twin.nowMs,
+    retryDelayMs: 0,
+  });
+
+  const alertTimestampsByKey = new Map<string, number[]>();
+  const engine = new ExecutionEngineV7({
+    store,
+    client,
+    getConfig: () => config,
+    onAlert: (a) => {
+      const arr = alertTimestampsByKey.get(a.title) ?? [];
+      arr.push(twin.nowMs);
+      alertTimestampsByKey.set(a.title, arr);
+    },
+  });
+  const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+  const oracle = new FormalInvariantOracle();
+
+  let peakEq = initialEquityUsd;
+  let maxDrawdownPct = 0;
+
+  const trackDrawdown = (eq: number) => {
+    if (eq > peakEq) peakEq = eq;
+    if (peakEq > 0) {
+      const dd = ((peakEq - eq) / peakEq) * 100;
+      if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+    }
+  };
+
+  // Helper to build causal visible 1h bars slice (including forming bar at currentOpenMs if available)
+  const buildVisibleBarsMap = (
+    activeSyms: Iterable<string>,
+    nowMs: number,
+    formingStage: 'OPEN' | 'FULL_BAR'
+  ): Map<string, readonly OhlcvBar[]> => {
+    const out = new Map<string, readonly OhlcvBar[]>();
+    const curHourOpen = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+    for (const sym of activeSyms) {
+      const all = sorted1hMap.get(sym);
+      if (!all || all.length === 0) continue;
+      const idx = binarySearchBarAtOrBefore(all, curHourOpen);
+      if (idx < 0) continue;
+      const startIdx = Math.max(0, idx - 160);
+      const slice = all.slice(startIdx, idx + 1).map((b) => {
+        if (b.open_time === curHourOpen && formingStage === 'OPEN') {
+          return {
+            open_time: b.open_time,
+            open: b.open,
+            high: b.open,
+            low: b.open,
+            close: b.open,
+            volume: 0,
+          };
+        }
+        return b;
+      });
+      out.set(sym, slice);
+    }
+    return out;
+  };
+
+  const alignedStart = Math.ceil(opts.startMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+  const alignedEnd = Math.floor(opts.endMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+
+  try {
+    for (let hourOpenMs = alignedStart; hourOpenMs <= alignedEnd; hourOpenMs += ONE_HOUR_MS) {
+      twin.nowMs = hourOpenMs;
+
+      // 1. Set exact hour-boundary quotes from the just-closed (hourOpenMs - 1h) bar's close
+      const prevBarOpenMs = hourOpenMs - ONE_HOUR_MS;
+      for (const sym of symbols) {
+        const prevBar = barIndexMap1h.get(sym)?.get(prevBarOpenMs);
+        const curBar = barIndexMap1h.get(sym)?.get(hourOpenMs);
+        const refPrice = prevBar?.close ?? curBar?.open;
+        if (refPrice !== undefined && refPrice > 0) {
+          twin.setPriceQuote(sym, refPrice, refPrice);
+        }
+      }
+
+      // 2. Apply real 8h funding settlements on open live positions at hour boundary
+      if (config.executionMode === 'AUTO_LIVE' && twin.positions.size > 0 && opts.fundingBySymbol) {
+        for (const sym of Array.from(twin.positions.keys())) {
+          const rate = opts.fundingBySymbol.get(sym)?.get(hourOpenMs);
+          if (rate !== undefined && rate !== 0) {
+            twin.applyFundingRate(sym, rate, hourOpenMs);
+          }
+        }
+      }
+
+      // 3. At XX:00:03 UTC: Reconcile closed-1h-bar BAR_1H_MARK Chandelier ratchets & 140h Time-Stops BEFORE new scan!
+      twin.nowMs = hourOpenMs + 3_000;
+      const activeForMorningRec = new Set<string>([
+        ...store.getOpenPositions(config.executionMode, config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined).map((p) => p.symbol),
+        ...store.getPendingOrders(config.executionMode, config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined).map((o) => o.symbol),
+        ...twin.positions.keys(),
+      ]);
+      if (activeForMorningRec.size > 0) {
+        const visMorning = buildVisibleBarsMap(activeForMorningRec, twin.nowMs, 'OPEN');
+        await watchdog.reconcileOnce({
+          nowMs: twin.nowMs,
+          bars1hBySymbol: visMorning,
+          instrumentOverrides: opts.instruments,
+        });
+      }
+
+      // 4. At XX:00:05 UTC: Run the actual production Hourly Scan Cycle!
+      const shouldRunScan = !opts.activeSignalHours || opts.activeSignalHours.has(hourOpenMs);
+      if (shouldRunScan) {
+        twin.nowMs = hourOpenMs + 5_000;
+        let direct1h: Map<string, readonly OhlcvBar[]> | undefined;
+        let direct4h: Map<string, readonly OhlcvBar[]> | undefined;
+        if (opts.passBarsDirectlyToScan) {
+          direct1h = new Map();
+          direct4h = new Map();
+          for (const sym of symbols) {
+            const a1 = sorted1hMap.get(sym);
+            if (a1 && a1.length > 0) {
+              const idx1 = binarySearchBarAtOrBefore(a1, prevBarOpenMs);
+              if (idx1 >= 0) direct1h.set(sym, a1.slice(Math.max(0, idx1 - 2_050), idx1 + 1));
+            }
+            const a4 = sorted4hMap.get(sym);
+            if (a4 && a4.length > 0) {
+              const idx4 = binarySearchBarAtOrBefore(a4, hourOpenMs - FOUR_HOUR_MS);
+              if (idx4 >= 0) direct4h.set(sym, a4.slice(Math.max(0, idx4 - 300), idx4 + 1));
+            }
+          }
+        }
+
+        const scanRes = await engine.runHourlyScanCycle({
+          nowMs: twin.nowMs,
+          symbols,
+          bars1hBySymbol: direct1h,
+          bars4hBySymbol: direct4h,
+          macroEvents: opts.macroEvents,
+          instrumentOverrides: opts.instruments,
+          klineRollRetryDelayMs: 0,
+          postOnlyVerifyDelayMs: 0,
+        });
+
+        // 5. If IOC_LIMIT filled immediately at XX:00:05, run immediate post-scan reconcile at XX:00:15
+        if (config.executionMode === 'AUTO_LIVE' && scanRes.ordersPlaced.length > 0) {
+          twin.nowMs = hourOpenMs + 15_000;
+          const activePostScan = new Set<string>([
+            ...scanRes.ordersPlaced.map((o) => o.symbol),
+            ...twin.positions.keys(),
+          ]);
+          await watchdog.reconcileOnce({
+            nowMs: twin.nowMs,
+            bars1hBySymbol: buildVisibleBarsMap(activePostScan, twin.nowMs, 'OPEN'),
+            instrumentOverrides: opts.instruments,
+          });
+          oracle.assertPostReconcileInvariants({
+            twin,
+            store,
+            watchdog,
+            config,
+            initialEquityUsd,
+            alertTimestampsByKey,
+          });
+        }
+      }
+
+      // 6. Step intrabar OHLC progression across active symbols (`XX:00:15 .. XX:35:00`)
+      const activeIntrabar = new Set<string>([
+        ...store
+          .getOpenPositions(
+            config.executionMode,
+            config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined
+          )
+          .map((p) => p.symbol),
+        ...store
+          .getPendingOrders(
+            config.executionMode,
+            config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined
+          )
+          .map((o) => o.symbol),
+        ...twin.positions.keys(),
+      ]);
+      for (const ord of twin.orders.values()) {
+        if (ord.stopOrderType === '' && (ord.orderStatus === 'New' || ord.orderStatus === 'PartiallyFilled')) {
+          activeIntrabar.add(ord.symbol);
+        }
+      }
+
+      if (activeIntrabar.size > 0) {
+        if (config.executionMode === 'AUTO_LIVE') {
+          for (const sym of activeIntrabar) {
+            const curBar = barIndexMap1h.get(sym)?.get(hourOpenMs);
+            if (curBar) {
+              twin.stepSymbolBar(sym, curBar, {
+                lastPriceWickBps,
+                endTimeMs: hourOpenMs + 35 * 60_000,
+              });
+            }
+          }
+        }
+        twin.nowMs = hourOpenMs + 35 * 60_000;
+        await watchdog.reconcileOnce({
+          nowMs: twin.nowMs,
+          bars1hBySymbol: buildVisibleBarsMap(activeIntrabar, twin.nowMs, 'FULL_BAR'),
+          instrumentOverrides: opts.instruments,
+        });
+        if (config.executionMode === 'AUTO_LIVE') {
+          oracle.assertPostReconcileInvariants({
+            twin,
+            store,
+            watchdog,
+            config,
+            initialEquityUsd,
+            alertTimestampsByKey,
+          });
+        }
+
+        // 7. At XX:46:00 UTC (> 45m TTL): Cancel stale resting POST_ONLY orders & settle delayed closed-pnl
+        twin.nowMs = hourOpenMs + 46 * 60_000;
+        await watchdog.reconcileOnce({
+          nowMs: twin.nowMs,
+          bars1hBySymbol: buildVisibleBarsMap(activeIntrabar, twin.nowMs, 'FULL_BAR'),
+          instrumentOverrides: opts.instruments,
+        });
+        if (config.executionMode === 'AUTO_LIVE') {
+          oracle.assertPostReconcileInvariants({
+            twin,
+            store,
+            watchdog,
+            config,
+            initialEquityUsd,
+            alertTimestampsByKey,
+          });
+        }
+      }
+
+      const curEq =
+        config.executionMode === 'AUTO_LIVE'
+          ? twin.computeAccountMetrics().totalEquityUsd
+          : (store.getKv<number>('shadow_equity_usd') ?? initialEquityUsd);
+      trackDrawdown(curEq);
+    }
+
+    // Optional clean close at end of replay so exact PnL conservation (`INV_08`) and SHADOW parity compare flat accounts
+    if (opts.closeRemainingAtEnd !== false) {
+      if (config.executionMode === 'AUTO_LIVE') {
+        const envScope = config.bybitEnvironment;
+        for (const ord of store.getPendingOrders('AUTO_LIVE', envScope)) {
+          await client.cancelOrder({ symbol: ord.symbol, orderLinkId: ord.orderLinkId }).catch(() => null);
+          store.updateOrderStatus({
+            orderLinkId: ord.orderLinkId,
+            status: 'CANCELLED',
+            updatedAtMs: twin.nowMs,
+            cancelReason: 'END_OF_REPLAY_CLEANUP',
+          });
+        }
+        for (const [sym, exPos] of Array.from(twin.positions.entries())) {
+          if (exPos.size > 0) {
+            await client.placeMarketReduceOnlyOrder({
+              symbol: sym,
+              side: exPos.side === 'Buy' ? 'Sell' : 'Buy',
+              qty: String(exPos.size),
+              orderLinkId: `v7-eof-${sym}-${twin.nowMs}`.slice(0, 36),
+            });
+          }
+        }
+        twin.nowMs += Math.max(5_000, twin.closedPnlSettlementDelayMs + 2_000);
+        await watchdog.reconcileOnce({
+          nowMs: twin.nowMs,
+          instrumentOverrides: opts.instruments,
+        });
+        oracle.assertPostReconcileInvariants({
+          twin,
+          store,
+          watchdog,
+          config,
+          initialEquityUsd,
+          alertTimestampsByKey,
+          checkExactPnlConservation: true,
+        });
+      } else {
+        for (const ord of store.getPendingOrders('SHADOW')) {
+          store.updateOrderStatus({
+            orderLinkId: ord.orderLinkId,
+            status: 'CANCELLED',
+            updatedAtMs: twin.nowMs,
+            cancelReason: 'END_OF_REPLAY_CLEANUP',
+          });
+        }
+        const entryFeeRate = config.entryOrderType === 'IOC_LIMIT' ? 0.00055 : 0.0002;
+        for (const pos of store.getOpenPositions('SHADOW')) {
+          const lastBar = sorted1hMap.get(pos.symbol)?.filter((b) => b.open_time <= alignedEnd).pop();
+          const exitPrice = lastBar ? lastBar.close : pos.entryPrice;
+          const grossPnl =
+            pos.side === 'LONG'
+              ? (exitPrice - pos.entryPrice) * pos.qty
+              : (pos.entryPrice - exitPrice) * pos.qty;
+          const feesUsd = Number(
+            (pos.entryPrice * pos.qty * entryFeeRate + exitPrice * pos.qty * 0.00055).toFixed(4)
+          );
+          const realisedPnlUsd = Number((grossPnl - feesUsd).toFixed(4));
+          const trueR = Number((realisedPnlUsd / pos.riskUsd).toFixed(4));
+          store.closePosition({
+            id: pos.id,
+            closedAtMs: twin.nowMs,
+            exitPrice,
+            realisedPnlUsd,
+            feesUsd,
+            fundingUsd: 0,
+            trueR,
+            closeReason: 'END_OF_REPLAY_CLEANUP',
+          });
+          const curShadow = store.getKv<number>('shadow_equity_usd') ?? initialEquityUsd;
+          store.setKv('shadow_equity_usd', Number((curShadow + realisedPnlUsd).toFixed(4)));
+        }
+      }
+    }
+
+    const envScope = config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+    const closedPositions = store
+      .getClosedPositions(50_000, config.executionMode, envScope)
+      .reverse();
+    const totalTrades = closedPositions.length;
+    const wins = closedPositions.filter((p) => (p.trueR ?? 0) > 0).length;
+    const winRatePct = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
+    const totalTrueR = closedPositions.reduce((s, p) => s + (p.trueR ?? 0), 0);
+    const avgTrueR = totalTrades > 0 ? totalTrueR / totalTrades : 0;
+    const posR = closedPositions
+      .filter((p) => (p.trueR ?? 0) > 0)
+      .reduce((s, p) => s + (p.trueR ?? 0), 0);
+    const negR = Math.abs(
+      closedPositions
+        .filter((p) => (p.trueR ?? 0) < 0)
+        .reduce((s, p) => s + (p.trueR ?? 0), 0)
+    );
+    const profitFactorR = negR > 0 ? posR / negR : posR > 0 ? Infinity : 0;
+
+    const dbSumPnl = closedPositions.reduce((s, p) => s + (p.realisedPnlUsd ?? 0), 0);
+    const finalEquityUsd =
+      config.executionMode === 'AUTO_LIVE'
+        ? twin.computeAccountMetrics().totalEquityUsd
+        : (store.getKv<number>('shadow_equity_usd') ?? initialEquityUsd);
+    trackDrawdown(finalEquityUsd);
+
+    const walletDbDriftUsd =
+      config.executionMode === 'AUTO_LIVE' && twin.positions.size === 0
+        ? Math.abs(twin.walletBalanceUsd - (initialEquityUsd + dbSumPnl))
+        : 0;
+
+    const orderStats = store.getOrderOutcomesStats(config.executionMode, envScope);
+    const fillDenom = orderStats.filled + orderStats.expired;
+    const fillRatePct =
+      fillDenom > 0 ? Number(((orderStats.filled / fillDenom) * 100).toFixed(1)) : null;
+
+    return {
+      mode: config.executionMode,
+      entryOrderType: config.entryOrderType,
+      chandelierMode: config.chandelierMode,
+      initialEquityUsd,
+      finalEquityUsd,
+      netPnlUsd: finalEquityUsd - initialEquityUsd,
+      returnPct: ((finalEquityUsd - initialEquityUsd) / initialEquityUsd) * 100,
+      maxDrawdownPct,
+      totalTrades,
+      winRatePct,
+      totalTrueR,
+      avgTrueR,
+      profitFactorR,
+      filledOrdersCount: orderStats.filled,
+      expiredOrdersCount: orderStats.expired,
+      fillRatePct,
+      walletDbDriftUsd,
+      violations: [...oracle.violations],
+      closedPositions,
+    };
+  } finally {
+    store.close();
+  }
+}

@@ -1,15 +1,18 @@
 import https from 'node:https';
 import type {
+  BybitEnvironment,
   BybitInstrumentSpec,
   OhlcvBar,
   OrderRecord,
   PositionRecord,
   RuntimeConfig,
+  RuntimeDiagnostics,
 } from '../../shared/types.ts';
 import { normalizeBybitSymbol } from '../config/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { ONE_HOUR_MS } from '../quant/pureSensorV7.ts';
 import {
+  BybitApiError,
   type BybitClosedPnlItem,
   type BybitOpenOrderItem,
   type BybitPositionItem,
@@ -43,6 +46,8 @@ export interface LiveAccountSnapshot {
   livePositions: BybitPositionItem[];
   totalEquityUsd: number;
   availableBalanceUsd: number;
+  walletMarginSchemaVerified: boolean;
+  oneWayModeVerified: boolean;
   marginMode: string;
   isolatedMarginVerified: boolean;
   foreignBotDetected: boolean;
@@ -55,7 +60,6 @@ const ntfyIpv4Agent = new https.Agent({
 });
 
 function sanitizeHeaderValue(val: string): string {
-  // Use RFC-2047 UTF-8 Base64 encoding if non-ASCII characters are present, otherwise strip control chars
   const cleaned = val.replace(/[\r\n]/g, ' ').trim();
   if (/^[\x20-\x7e]*$/.test(cleaned)) {
     return cleaned;
@@ -142,6 +146,7 @@ export interface ReconcileOnceOptions {
   bars1hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>;
   instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
   ntfyTopic?: string;
+  closedPnlGraceMs?: number;
 }
 
 export interface ReconcileCycleResult {
@@ -153,6 +158,9 @@ export interface ReconcileCycleResult {
   closedPositionIds: string[];
   warnings: string[];
 }
+
+const SELF_HEAL_ALERT_COOLDOWN_MS = 15 * 60_000;
+const DEFAULT_CLOSED_PNL_GRACE_MS = 65_000;
 
 export class ReconcilerWatchdog {
   private readonly store: SqliteStoreV7;
@@ -168,6 +176,17 @@ export class ReconcilerWatchdog {
   private refreshLiveSnapshotInFlight: Promise<LiveAccountSnapshot | null> | null = null;
   private readonly liveSnapshotTtlMs = 15_000;
 
+  private readonly pendingExitSinceByPos = new Map<string, number>();
+  private readonly timeStopSentAtByPos = new Map<string, number>();
+  private readonly forcedExitReasonByPos = new Map<string, string>();
+  private readonly selfHealAlertLastSentByPos = new Map<string, number>();
+  private readonly claimedClosedPnlIds = new Set<string>();
+  private claimedIdsLoaded = false;
+  private accountingMatchedCount = 0;
+  private accountingFallbackCount = 0;
+  private invariantViolationsCount = 0;
+  private lastInvariantWarning: string | null = null;
+
   constructor(deps: {
     store: SqliteStoreV7;
     client: BybitV5Client;
@@ -178,6 +197,72 @@ export class ReconcilerWatchdog {
     this.client = deps.client;
     this.engine = deps.engine;
     this.getConfig = deps.getConfig;
+  }
+
+  private ensureClaimedIdsLoaded(): void {
+    if (this.claimedIdsLoaded) return;
+    this.claimedIdsLoaded = true;
+    const saved = this.store.getKv<string[]>('claimed_closed_pnl_order_ids');
+    if (Array.isArray(saved)) {
+      for (const id of saved) {
+        if (typeof id === 'string' && id) this.claimedClosedPnlIds.add(id);
+      }
+    }
+  }
+
+  private isClosedPnlClaimed(orderId: string, envScope: BybitEnvironment): boolean {
+    if (!orderId) return false;
+    this.ensureClaimedIdsLoaded();
+    return this.claimedClosedPnlIds.has(`${envScope}:${orderId}`);
+  }
+
+  private markClosedPnlClaimed(orderIds: readonly string[], envScope: BybitEnvironment): void {
+    if (orderIds.length === 0) return;
+    this.ensureClaimedIdsLoaded();
+    for (const id of orderIds) {
+      if (id) this.claimedClosedPnlIds.add(`${envScope}:${id}`);
+    }
+    const tail = Array.from(this.claimedClosedPnlIds).slice(-2_000);
+    this.store.setKv('claimed_closed_pnl_order_ids', tail);
+  }
+
+  public getRuntimeDiagnostics(): RuntimeDiagnostics {
+    const config = this.getConfig();
+    const envScope: BybitEnvironment | undefined =
+      config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+    const stats = this.store.getOrderOutcomesStats(config.executionMode, envScope);
+    const denom = stats.filled + stats.expired;
+    const fillRatePct = denom > 0 ? Number(((stats.filled / denom) * 100).toFixed(1)) : null;
+
+    let riskVsKillSwitchWarning: string | null = null;
+    if (config.riskPct >= 1.8 && config.maxEquityDdPct <= 25.0) {
+      riskVsKillSwitchWarning = `Risiko ${config.riskPct.toFixed(1)}%/Trade erzeugt historisch ~${(config.riskPct * 13.5).toFixed(0)}%–${(config.riskPct * 15).toFixed(0)}% MaxDD und kann den ${config.maxEquityDdPct.toFixed(0)}% SAFE-04 Kill-Switch auslösen (empfohlen: 0.75%–1.5%).`;
+    }
+
+    return {
+      walletMarginSchemaVerified:
+        config.executionMode === 'SHADOW'
+          ? true
+          : (this.cachedLiveSnapshot?.walletMarginSchemaVerified ?? true),
+      oneWayModeVerified:
+        config.executionMode === 'SHADOW'
+          ? true
+          : (this.cachedLiveSnapshot?.oneWayModeVerified ?? true),
+      accountingMatchedCount: this.accountingMatchedCount,
+      accountingFallbackCount: this.accountingFallbackCount,
+      pendingExitAccountingCount: this.pendingExitSinceByPos.size,
+      filledOrdersCount: stats.filled,
+      expiredOrdersCount: stats.expired,
+      fillRatePct,
+      invariantViolationsCount: this.invariantViolationsCount,
+      lastInvariantWarning: this.lastInvariantWarning,
+      riskVsKillSwitchWarning,
+    };
+  }
+
+  private recordRuntimeInvariantViolation(warning: string): void {
+    this.invariantViolationsCount++;
+    this.lastInvariantWarning = warning;
   }
 
   public getCachedLiveSnapshot(maxAgeMs = this.liveSnapshotTtlMs, nowMs = Date.now()): LiveAccountSnapshot | null {
@@ -200,18 +285,23 @@ export class ReconcilerWatchdog {
 
     const work = (async (): Promise<LiveAccountSnapshot | null> => {
       const config = this.getConfig();
-      const [openOrders, livePositions, wallet, accountInfo] = await Promise.all([
+      const envScope = config.bybitEnvironment;
+      const [openOrders, livePositions, wallet, accountInfo, posMode] = await Promise.all([
         this.client.getOpenOrders(),
         this.client.getPositions(),
         config.executionMode === 'AUTO_LIVE'
           ? this.client.getWalletBalance('USDT')
           : Promise.resolve(null),
         this.client.getAccountInfo().catch(() => null),
+        this.client.checkOneWayPositionMode('BTCUSDT').catch(() => ({
+          oneWayMode: true,
+          detectedPositionIdx: [0],
+        })),
       ]);
 
       const knownSymbols = new Set([
-        ...this.store.getOpenPositions('AUTO_LIVE').map((p) => normalizeBybitSymbol(p.symbol)),
-        ...this.store.getPendingOrders('AUTO_LIVE').map((o) => normalizeBybitSymbol(o.symbol)),
+        ...this.store.getOpenPositions('AUTO_LIVE', envScope).map((p) => normalizeBybitSymbol(p.symbol)),
+        ...this.store.getPendingOrders('AUTO_LIVE', envScope).map((o) => normalizeBybitSymbol(o.symbol)),
       ]);
       const collision = checkForeignBotCollision(openOrders, livePositions, knownSymbols);
 
@@ -230,10 +320,14 @@ export class ReconcilerWatchdog {
         livePositions,
         totalEquityUsd: wallet?.totalEquityUsd ?? 0,
         availableBalanceUsd: wallet?.availableBalanceUsd ?? 0,
+        walletMarginSchemaVerified: wallet?.marginSchemaVerified ?? true,
+        oneWayModeVerified: posMode.oneWayMode,
         marginMode,
         isolatedMarginVerified,
-        foreignBotDetected: collision.collisionDetected,
-        foreignBotDetails: collision.warning,
+        foreignBotDetected: collision.collisionDetected || !posMode.oneWayMode,
+        foreignBotDetails: !posMode.oneWayMode
+          ? `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode.`
+          : collision.warning,
       };
       this.cachedLiveSnapshot = snapshot;
       return snapshot;
@@ -334,11 +428,36 @@ export class ReconcilerWatchdog {
     const norm = normalizeBybitSymbol(symbol);
     const provided = bars1hBySymbol?.get(norm);
     if (provided) return provided;
+    const cached = this.engine.getCachedClosedBars1h(norm);
+    if (cached && cached.length > 0) return cached;
     try {
       return await this.client.getKlines(norm, '60', 200);
     } catch {
       return [];
     }
+  }
+
+  private computeClosed1hExtremeSinceEntry(
+    bars: readonly OhlcvBar[],
+    side: 'LONG' | 'SHORT',
+    openedAtMs: number,
+    nowMs: number,
+    entryPrice: number
+  ): number {
+    const entryBarOpenMs = Math.floor(openedAtMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+    const firstPostEntryBarOpenMs =
+      openedAtMs - entryBarOpenMs <= 60_000 ? entryBarOpenMs : entryBarOpenMs + ONE_HOUR_MS;
+    let extreme = entryPrice;
+    for (const b of bars) {
+      if (b.open_time < firstPostEntryBarOpenMs) continue;
+      if (b.open_time + ONE_HOUR_MS > nowMs) continue;
+      if (side === 'LONG') {
+        if (b.high > extreme) extreme = b.high;
+      } else {
+        if (b.low < extreme) extreme = b.low;
+      }
+    }
+    return extreme;
   }
 
   private updateShadowEquity(realisedPnlUsd: number, config: RuntimeConfig): void {
@@ -352,6 +471,7 @@ export class ReconcilerWatchdog {
     pos: PositionRecord;
     nowMs: number;
     fallbackExitPrice: number;
+    envScope: BybitEnvironment;
   }): Promise<{
     exitPrice: number;
     realisedPnlUsd: number;
@@ -359,14 +479,19 @@ export class ReconcilerWatchdog {
     fundingUsd: number;
     trueR: number;
     matchedExchange: boolean;
+    claimedOrderIds: string[];
   }> {
-    const { pos, nowMs, fallbackExitPrice } = params;
-    const searchStartMs = Math.max(0, pos.openedAtMs - 10_000);
+    const { pos, nowMs, fallbackExitPrice, envScope } = params;
+    const origOrder = this.store.getOrderByLinkId(pos.orderLinkId);
+    const minCausalMs = Math.max(
+      0,
+      Math.min(pos.openedAtMs, origOrder?.createdAtMs ?? pos.openedAtMs)
+    );
     const expectedCloseSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
 
     let closedRecords: BybitClosedPnlItem[] = [];
     try {
-      closedRecords = await this.client.getClosedPnl(pos.symbol, searchStartMs, nowMs + 60_000, 50);
+      closedRecords = await this.client.getClosedPnl(pos.symbol, minCausalMs, nowMs + 60_000, 50);
     } catch {
       closedRecords = [];
     }
@@ -374,17 +499,18 @@ export class ReconcilerWatchdog {
     const matching = closedRecords
       .filter((c) => {
         const ts = c.updatedTime || c.createdTime;
-        if (ts < searchStartMs) return false;
+        if (ts < minCausalMs) return false;
         if (c.side && c.side !== expectedCloseSide) return false;
+        if (c.orderId && this.isClosedPnlClaimed(c.orderId, envScope)) return false;
         return c.closedSize > 0 || c.avgExitPrice > 0;
       })
-      .sort((a, b) => (b.updatedTime || b.createdTime) - (a.updatedTime || a.createdTime));
+      .sort((a, b) => (a.updatedTime || a.createdTime) - (b.updatedTime || b.createdTime));
 
     let fundingUsd = 0;
     try {
       const settlements = await this.client.getFundingSettlements(
         pos.symbol,
-        pos.openedAtMs,
+        minCausalMs,
         nowMs
       );
       for (const s of settlements) {
@@ -396,15 +522,16 @@ export class ReconcilerWatchdog {
     }
 
     if (matching.length > 0) {
-      // Aggregate partial closing records if a position closed in multiple fills within the trade lifetime
       let totalClosedSize = 0;
       let weightedExitSum = 0;
       let totalClosedPnl = 0;
       let totalFees = 0;
       let hasExplicitFees = false;
+      const claimedOrderIds: string[] = [];
 
       for (const rec of matching) {
         totalClosedPnl += rec.closedPnl;
+        if (rec.orderId) claimedOrderIds.push(rec.orderId);
         const sz = rec.closedSize > 0 ? rec.closedSize : pos.qty;
         if (rec.avgExitPrice > 0) {
           totalClosedSize += sz;
@@ -414,8 +541,6 @@ export class ReconcilerWatchdog {
           hasExplicitFees = true;
           totalFees += (rec.openFee ?? 0) + (rec.closeFee ?? 0);
         }
-        // Stop aggregating once we've covered the full position size
-        if (totalClosedSize >= pos.qty * 0.999) break;
       }
 
       const exitPrice =
@@ -425,14 +550,19 @@ export class ReconcilerWatchdog {
             ? matching[0].avgExitPrice
             : fallbackExitPrice;
 
+      const effectiveQty = Math.max(pos.qty, totalClosedSize);
+      const effectiveRiskUsd =
+        effectiveQty > pos.qty * 1.001 && pos.qty > 0
+          ? Number(((pos.riskUsd * effectiveQty) / pos.qty).toFixed(4))
+          : pos.riskUsd;
+
       const feesUsd = hasExplicitFees
         ? Number(totalFees.toFixed(4))
-        : Number((pos.entryPrice * pos.qty * 0.0002 + exitPrice * pos.qty * 0.00055).toFixed(4));
+        : Number((pos.entryPrice * effectiveQty * 0.0002 + exitPrice * effectiveQty * 0.00055).toFixed(4));
 
-      // Bybit V5 closedPnl already equals net PnL after fees & funding (when closedPnl != 0);
-      // if closedPnl is explicitly returned, use it directly as realisedPnlUsd.
+      // Official Bybit V5 USDT Perpetual Closed P&L already includes trading fees and pro-rated funding fees
       const realisedPnlUsd = Number(totalClosedPnl.toFixed(4));
-      const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
+      const trueR = computeTrueR(realisedPnlUsd, effectiveRiskUsd);
 
       return {
         exitPrice,
@@ -441,6 +571,7 @@ export class ReconcilerWatchdog {
         fundingUsd,
         trueR,
         matchedExchange: true,
+        claimedOrderIds,
       };
     }
 
@@ -449,7 +580,7 @@ export class ReconcilerWatchdog {
         ? (fallbackExitPrice - pos.entryPrice) * pos.qty
         : (pos.entryPrice - fallbackExitPrice) * pos.qty;
     const feesUsd = Number(
-      (pos.entryPrice * pos.qty * 0.0002 + fallbackExitPrice * pos.qty * 0.00055).toFixed(4)
+      (pos.entryPrice * pos.qty * 0.00055 + fallbackExitPrice * pos.qty * 0.00055).toFixed(4)
     );
     const realisedPnlUsd = Number((grossPnl - feesUsd + fundingUsd).toFixed(4));
     const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
@@ -461,6 +592,7 @@ export class ReconcilerWatchdog {
       fundingUsd,
       trueR,
       matchedExchange: false,
+      claimedOrderIds: [],
     };
   }
 
@@ -469,10 +601,10 @@ export class ReconcilerWatchdog {
     config: RuntimeConfig,
     result: ReconcileCycleResult
   ): Promise<void> {
-    const pending = this.store.getPendingOrders();
-    const staleShadow = pending.filter(
-      (o) => o.mode === 'SHADOW' && nowMs - o.createdAtMs >= config.limitTtlMs
-    );
+    const envScope = config.bybitEnvironment;
+    const staleShadow = this.store
+      .getPendingOrders('SHADOW')
+      .filter((o) => nowMs - o.createdAtMs >= config.limitTtlMs);
     for (const order of staleShadow) {
       this.store.updateOrderStatus({
         orderLinkId: order.orderLinkId,
@@ -483,9 +615,9 @@ export class ReconcilerWatchdog {
       result.expiredOrderIds.push(order.orderLinkId);
     }
 
-    const staleLive = pending.filter(
-      (o) => o.mode === 'AUTO_LIVE' && nowMs - o.createdAtMs >= config.limitTtlMs
-    );
+    const staleLive = this.store
+      .getPendingOrders('AUTO_LIVE', envScope)
+      .filter((o) => nowMs - o.createdAtMs >= config.limitTtlMs);
     if (staleLive.length === 0) return;
 
     let liveOrders: BybitOpenOrderItem[] = [];
@@ -503,117 +635,116 @@ export class ReconcilerWatchdog {
     }
 
     for (const order of staleLive) {
-      await this.engine.getSymbolMutex().withLock(order.symbol, async () => {
-        const currentOrder = this.store.getOrderByLinkId(order.orderLinkId);
-        if (!currentOrder || currentOrder.status !== 'PENDING_LIMIT') return;
+      try {
+        await this.engine.getSymbolMutex().withLock(order.symbol, async () => {
+          const currentOrder = this.store.getOrderByLinkId(order.orderLinkId);
+          if (!currentOrder || currentOrder.status !== 'PENDING_LIMIT') return;
 
-        const remoteOrder = liveOrders.find(
-          (o) =>
-            o.orderLinkId === order.orderLinkId ||
-            (order.bybitOrderId !== null && o.orderId === order.bybitOrderId)
-        );
-        const expectedSide = order.side === 'LONG' ? 'Buy' : 'Sell';
-        const livePos = livePositions.find(
-          (p) =>
-            normalizeBybitSymbol(p.symbol) === order.symbol &&
-            p.side === expectedSide &&
-            p.size > 0
-        );
-
-        // If already filled or partially filled on Bybit, NEVER mark EXPIRED blindly!
-        if (livePos || (remoteOrder && remoteOrder.cumExecQty > 0)) {
-          if (remoteOrder) {
-            try {
-              await this.client.cancelOrder({
-                symbol: order.symbol,
-                orderLinkId: order.orderLinkId,
-                orderId: order.bybitOrderId ?? remoteOrder.orderId,
-              });
-            } catch (err) {
-              result.warnings.push(
-                `Cancel remainder for partially filled ${order.orderLinkId} failed: ${err instanceof Error ? err.message : String(err)}`
-              );
-              return;
-            }
-          }
-          // Re-check live position after cancelling remainder and adopt into positions table
-          const refreshedPos =
-            livePos ??
-            (await this.client.getPositions(order.symbol)).find(
-              (p) =>
-                normalizeBybitSymbol(p.symbol) === order.symbol &&
-                p.side === expectedSide &&
-                p.size > 0
-            );
-          if (refreshedPos) {
-            const adopted = await this.adoptFilledLiveOrder(
-              order,
-              refreshedPos,
-              nowMs,
-              config,
-              undefined,
-              result
-            );
-            if (adopted) return;
-          }
-          // If no position yet despite partial fill claim, leave for next reconcile tick instead of marking EXPIRED
-          result.warnings.push(
-            `Stale order ${order.orderLinkId} had live position/partial fill; deferred EXPIRED until verified`
+          const remoteOrder = liveOrders.find(
+            (o) =>
+              o.orderLinkId === order.orderLinkId ||
+              (order.bybitOrderId !== null && o.orderId === order.bybitOrderId)
           );
-          return;
-        }
-
-        if (!remoteOrder) {
-          // Order disappeared without a live position (already filled+closed or externally cancelled)
-          // Check closed-pnl/order history on next reconcile or mark CANCELLED if confirmed absent
-          this.store.updateOrderStatus({
-            orderLinkId: order.orderLinkId,
-            status: 'CANCELLED',
-            updatedAtMs: nowMs,
-            cancelReason: 'LIMIT_TTL_ALREADY_CLOSED_ON_EXCHANGE',
-          });
-          return;
-        }
-
-        // Order is confirmed open with cumExecQty === 0 -> cancel it cleanly; only mark EXPIRED if cancel succeeds
-        try {
-          await this.client.cancelOrder({
-            symbol: order.symbol,
-            orderLinkId: order.orderLinkId,
-            orderId: order.bybitOrderId ?? remoteOrder.orderId,
-          });
-        } catch (err) {
-          result.warnings.push(
-            `Cancel stale order ${order.orderLinkId} failed (kept PENDING_LIMIT for retry): ${err instanceof Error ? err.message : String(err)}`
-          );
-          return;
-        }
-
-        // Verify cancel did not race with a last-millisecond fill before marking EXPIRED
-        try {
-          const postCancelPositions = await this.client.getPositions(order.symbol);
-          const racePos = postCancelPositions.find(
+          const expectedSide = order.side === 'LONG' ? 'Buy' : 'Sell';
+          const livePos = livePositions.find(
             (p) =>
               normalizeBybitSymbol(p.symbol) === order.symbol &&
               p.side === expectedSide &&
               p.size > 0
           );
-          if (racePos) {
-            await this.adoptFilledLiveOrder(order, racePos, nowMs, config, undefined, result);
+
+          if (livePos || (remoteOrder && remoteOrder.cumExecQty > 0)) {
+            if (remoteOrder) {
+              try {
+                await this.client.cancelOrder({
+                  symbol: order.symbol,
+                  orderLinkId: order.orderLinkId,
+                  orderId: order.bybitOrderId ?? remoteOrder.orderId,
+                });
+              } catch (err) {
+                result.warnings.push(
+                  `Cancel remainder for partially filled ${order.orderLinkId} failed: ${err instanceof Error ? err.message : String(err)}`
+                );
+                return;
+              }
+            }
+            const refreshedPos =
+              livePos ??
+              (await this.client.getPositions(order.symbol)).find(
+                (p) =>
+                  normalizeBybitSymbol(p.symbol) === order.symbol &&
+                  p.side === expectedSide &&
+                  p.size > 0
+              );
+            if (refreshedPos) {
+              const adopted = await this.adoptFilledLiveOrder(
+                order,
+                refreshedPos,
+                nowMs,
+                config,
+                undefined,
+                result
+              );
+              if (adopted) return;
+            }
+            result.warnings.push(
+              `Stale order ${order.orderLinkId} had partial fill without open position; will reconcile closed-pnl`
+            );
             return;
           }
-        } catch {
-          // Proceed carefully; cancel succeeded and no prior position existed
-        }
 
-        this.store.updateOrderStatus({
-          orderLinkId: order.orderLinkId,
-          status: 'EXPIRED',
-          updatedAtMs: nowMs,
-          cancelReason: 'LIMIT_TTL_45M_EXPIRED',
+          if (!remoteOrder) {
+            this.store.updateOrderStatus({
+              orderLinkId: order.orderLinkId,
+              status: 'CANCELLED',
+              updatedAtMs: nowMs,
+              cancelReason: 'LIMIT_TTL_ALREADY_CLOSED_ON_EXCHANGE',
+            });
+            return;
+          }
+
+          try {
+            await this.client.cancelOrder({
+              symbol: order.symbol,
+              orderLinkId: order.orderLinkId,
+              orderId: order.bybitOrderId ?? remoteOrder.orderId,
+            });
+          } catch (err) {
+            result.warnings.push(
+              `Cancel stale order ${order.orderLinkId} failed (kept PENDING_LIMIT for retry): ${err instanceof Error ? err.message : String(err)}`
+            );
+            return;
+          }
+
+          try {
+            const postCancelPositions = await this.client.getPositions(order.symbol);
+            const racePos = postCancelPositions.find(
+              (p) =>
+                normalizeBybitSymbol(p.symbol) === order.symbol &&
+                p.side === expectedSide &&
+                p.size > 0
+            );
+            if (racePos) {
+              await this.adoptFilledLiveOrder(order, racePos, nowMs, config, undefined, result);
+              return;
+            }
+          } catch {
+            // Proceed safely; cancel succeeded and no prior position existed
+          }
+
+          this.store.updateOrderStatus({
+            orderLinkId: order.orderLinkId,
+            status: 'EXPIRED',
+            updatedAtMs: nowMs,
+            cancelReason: 'LIMIT_TTL_45M_EXPIRED',
+          });
+          result.expiredOrderIds.push(order.orderLinkId);
         });
-        result.expiredOrderIds.push(order.orderLinkId);
-      });
+      } catch (err) {
+        result.warnings.push(
+          `Stale order error on ${order.symbol}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
   }
 
@@ -627,7 +758,7 @@ export class ReconcilerWatchdog {
   ): Promise<string | null> {
     const posId = `pos_${order.orderLinkId}`;
     const alreadyOpen = this.store
-      .getOpenPositions('AUTO_LIVE')
+      .getOpenPositions('AUTO_LIVE', config.bybitEnvironment)
       .some((p) => p.id === posId || p.orderLinkId === order.orderLinkId);
     if (alreadyOpen) {
       return posId;
@@ -656,6 +787,7 @@ export class ReconcilerWatchdog {
       leverage: livePos.leverage > 0 ? livePos.leverage : computeZeroLiqLeverage(order.slDistPct),
       marginMode: 'ISOLATED_MARGIN',
       mode: 'AUTO_LIVE',
+      bybitEnv: order.bybitEnv ?? config.bybitEnvironment,
       status: 'OPEN',
       openedAtMs: nowMs,
       closedAtMs: null,
@@ -683,6 +815,12 @@ export class ReconcilerWatchdog {
       options?.instrumentOverrides
     );
     const tickSize = resolveTickSize(spec, fillPrice);
+    let tickerLastPrice: number | undefined;
+    if (config.chandelierMode === 'BYBIT_LASTPRICE_TICK') {
+      const bbo = await this.client.getTickerBbo(pos.symbol).catch(() => null);
+      tickerLastPrice = bbo?.lastPrice;
+    }
+
     const attach = await attachHardwareChandelier({
       client: this.client,
       symbol: pos.symbol,
@@ -690,15 +828,22 @@ export class ReconcilerWatchdog {
       entryPrice: fillPrice,
       slPrice: pos.slPrice,
       markPrice: livePos.markPrice > 0 ? livePos.markPrice : fillPrice,
+      lastPrice: tickerLastPrice,
       tickSize,
       trailR: config.trailR,
       activationR: config.activationR,
+      trailingStopDistOverride: pos.trailingStopDist,
+      activationPriceOverride: pos.activationPrice,
+      chandelierMode: config.chandelierMode,
+      closed1hExtremePrice: fillPrice,
       currentSl: livePos.stopLoss > 0 ? livePos.stopLoss : null,
+      currentTrailingStop: livePos.trailingStop > 0 ? livePos.trailingStop : null,
       positionIdx: livePos.positionIdx,
     });
 
     if (attach.ok) {
       this.store.markHardwareStopVerified(pos.id, true);
+      this.store.updatePositionSlPrice(pos.id, attach.stopLoss);
       result.hardwareStopsAttached.push(pos.id);
     } else {
       const warnMsg = `Initial hardware chandelier failed for ${pos.symbol} (${pos.id}), will self-heal: ${attach.error ?? attach.retMsg ?? 'unknown'}`;
@@ -722,11 +867,12 @@ export class ReconcilerWatchdog {
     result: ReconcileCycleResult
   ): Promise<void> {
     const pendingShadow = this.store.getPendingOrders('SHADOW');
+    const isIocMode = config.entryOrderType === 'IOC_LIMIT';
+    // Realistic 2 bps passive queue-cross requirement for SHADOW PostOnly (prevents 100% open-touch mirage)
+    const postOnlyCrossFrac = 0.0002;
 
     for (const order of pendingShadow) {
       const bars = await this.getBars1h(order.symbol, options.bars1hBySymbol);
-      // Evaluate 1h bars overlapping [order.createdAtMs, min(nowMs, createdAtMs + limitTtlMs)).
-      // Forming-bar touch can fill within the 45m TTL; closed-bar fill sets fillTsMs to bar close.
       const eligibleBars = bars.filter(
         (b) =>
           b.open_time + ONE_HOUR_MS > order.createdAtMs &&
@@ -735,23 +881,34 @@ export class ReconcilerWatchdog {
       );
 
       let fillBar: OhlcvBar | null = null;
-      for (const bar of eligibleBars) {
-        const touched =
-          order.side === 'LONG' ? bar.low <= order.limitPrice : bar.high >= order.limitPrice;
-        if (touched) {
-          fillBar = bar;
-          break;
+      let fillPrice = order.limitPrice;
+
+      if (isIocMode && eligibleBars.length > 0) {
+        fillBar = eligibleBars[0];
+        fillPrice = order.limitPrice;
+      } else {
+        for (const bar of eligibleBars) {
+          const triggerPrice =
+            order.side === 'LONG'
+              ? order.limitPrice * (1 - postOnlyCrossFrac)
+              : order.limitPrice * (1 + postOnlyCrossFrac);
+          const crossed =
+            order.side === 'LONG' ? bar.low <= triggerPrice : bar.high >= triggerPrice;
+          if (crossed) {
+            fillBar = bar;
+            break;
+          }
         }
       }
 
       if (!fillBar) continue;
 
       const fillBarCloseMs = fillBar.open_time + ONE_HOUR_MS;
-      const fillTsMs =
-        fillBarCloseMs <= nowMs
+      const fillTsMs = isIocMode
+        ? order.createdAtMs
+        : fillBarCloseMs <= nowMs
           ? Math.max(order.createdAtMs, fillBarCloseMs)
           : Math.max(order.createdAtMs, nowMs === fillBar.open_time ? fillBar.open_time + 1 : nowMs);
-      const fillPrice = order.limitPrice;
 
       const pos: PositionRecord = {
         id: `pos_${order.orderLinkId}`,
@@ -769,6 +926,7 @@ export class ReconcilerWatchdog {
         leverage: computeZeroLiqLeverage(order.slDistPct),
         marginMode: 'ISOLATED_MARGIN',
         mode: 'SHADOW',
+        bybitEnv: 'ALL',
         status: 'OPEN',
         openedAtMs: fillTsMs,
         closedAtMs: null,
@@ -789,17 +947,44 @@ export class ReconcilerWatchdog {
       });
       result.filledOrderIds.push(order.orderLinkId);
       result.hardwareStopsAttached.push(pos.id);
+
+      // Anti-Mirage Fix: For passive mid-bar fills, if the fill bar itself crashed through initial SL, record same-hour stop-out!
+      const fillBarHitSl =
+        order.side === 'LONG' ? fillBar.low <= order.slPrice : fillBar.high >= order.slPrice;
+      if (!isIocMode && fillBarHitSl && fillBarCloseMs <= nowMs) {
+        const entryFeeRate = 0.0002;
+        const exitPrice = order.slPrice;
+        const grossPnl =
+          pos.side === 'LONG'
+            ? (exitPrice - pos.entryPrice) * pos.qty
+            : (pos.entryPrice - exitPrice) * pos.qty;
+        const feesUsd = Number(
+          (pos.entryPrice * pos.qty * entryFeeRate + exitPrice * pos.qty * 0.00055).toFixed(4)
+        );
+        const realisedPnlUsd = Number((grossPnl - feesUsd).toFixed(4));
+        const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
+        this.store.closePosition({
+          id: pos.id,
+          closedAtMs: Math.min(nowMs, fillBarCloseMs),
+          exitPrice,
+          realisedPnlUsd,
+          feesUsd,
+          fundingUsd: 0,
+          trueR,
+          closeReason: 'STOP_LOSS',
+        });
+        this.updateShadowEquity(realisedPnlUsd, config);
+        result.closedPositionIds.push(pos.id);
+      }
     }
 
     const openShadow = this.store.getOpenPositions('SHADOW');
 
     for (const pos of openShadow) {
       const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol);
-      // Anti-Schönwetter Law #1: Only evaluate closed bars strictly AFTER the fill bar
+      const entryBarOpenMs = Math.floor(pos.openedAtMs / ONE_HOUR_MS) * ONE_HOUR_MS;
       const firstPostEntryBarOpenMs =
-        pos.openedAtMs % ONE_HOUR_MS === 0
-          ? pos.openedAtMs
-          : Math.floor(pos.openedAtMs / ONE_HOUR_MS) * ONE_HOUR_MS + ONE_HOUR_MS;
+        pos.openedAtMs - entryBarOpenMs <= 60_000 ? entryBarOpenMs : entryBarOpenMs + ONE_HOUR_MS;
       const postEntryBars = bars.filter(
         (b) => b.open_time >= firstPostEntryBarOpenMs && b.open_time + ONE_HOUR_MS <= nowMs
       );
@@ -813,16 +998,15 @@ export class ReconcilerWatchdog {
       let trailingActive = false;
       let currentStop = pos.slPrice;
 
+      const isBarCloseTrail = config.chandelierMode === 'BAR_1H_MARK';
       for (const bar of postEntryBars) {
         if (pos.side === 'LONG') {
-          // 1. Worst-case Intrabar: Check existing stop carried in from prior bars FIRST (zero same-candle lookback!)
           if (bar.low <= currentStop) {
-            exitPrice = currentStop;
+            exitPrice = isBarCloseTrail ? Math.min(bar.open, currentStop) : currentStop;
             closeReason = trailingActive ? 'TRAILING_CHANDELIER_1_4R' : 'STOP_LOSS';
             closedAtMs = Math.min(nowMs, bar.open_time + ONE_HOUR_MS);
             break;
           }
-          // 2. Only update peak & chandelier trailing stop AFTER surviving bar `t` -> applies from bar `t + 1` onwards
           if (bar.high > peak) peak = bar.high;
           if (peak >= pos.activationPrice) {
             trailingActive = true;
@@ -830,14 +1014,12 @@ export class ReconcilerWatchdog {
             if (candidateTrail > currentStop) currentStop = candidateTrail;
           }
         } else {
-          // 1. Worst-case Intrabar: Check existing stop carried in from prior bars FIRST
           if (bar.high >= currentStop) {
-            exitPrice = currentStop;
+            exitPrice = isBarCloseTrail ? Math.max(bar.open, currentStop) : currentStop;
             closeReason = trailingActive ? 'TRAILING_CHANDELIER_1_4R' : 'STOP_LOSS';
             closedAtMs = Math.min(nowMs, bar.open_time + ONE_HOUR_MS);
             break;
           }
-          // 2. Update trough & chandelier trailing stop for bar `t + 1` onwards
           if (bar.low < trough) trough = bar.low;
           if (trough <= pos.activationPrice) {
             trailingActive = true;
@@ -858,12 +1040,13 @@ export class ReconcilerWatchdog {
       }
 
       if (exitPrice !== null && closeReason !== null) {
+        const entryFeeRate = isIocMode ? 0.00055 : 0.0002;
         const grossPnl =
           pos.side === 'LONG'
             ? (exitPrice - pos.entryPrice) * pos.qty
             : (pos.entryPrice - exitPrice) * pos.qty;
         const feesUsd = Number(
-          (pos.entryPrice * pos.qty * 0.0002 + exitPrice * pos.qty * 0.00055).toFixed(4)
+          (pos.entryPrice * pos.qty * entryFeeRate + exitPrice * pos.qty * 0.00055).toFixed(4)
         );
         const realisedPnlUsd = Number((grossPnl - feesUsd).toFixed(4));
         const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
@@ -890,20 +1073,38 @@ export class ReconcilerWatchdog {
     options: ReconcileOnceOptions,
     result: ReconcileCycleResult
   ): Promise<void> {
-    const [openOrders, livePositions, wallet, accountInfo] = await Promise.all([
+    const envScope = config.bybitEnvironment;
+    const graceMs = options.closedPnlGraceMs ?? DEFAULT_CLOSED_PNL_GRACE_MS;
+
+    const [openOrders, livePositions, wallet, accountInfo, posMode] = await Promise.all([
       this.client.getOpenOrders(),
       this.client.getPositions(),
       this.client.getWalletBalance('USDT'),
       this.client.getAccountInfo().catch(() => null),
+      this.client.checkOneWayPositionMode('BTCUSDT').catch(() => ({
+        oneWayMode: true,
+        detectedPositionIdx: [0],
+      })),
     ]);
 
     if (wallet.totalEquityUsd > 0) {
-      this.store.setPeakEquityUsd(wallet.totalEquityUsd, 'AUTO_LIVE');
+      this.store.setPeakEquityUsd(wallet.totalEquityUsd, 'AUTO_LIVE', envScope);
+    }
+
+    // Runtime self-audit check: if live positions/orders exist on UTA Isolated, availableBalance should reflect margin lock!
+    if (
+      (livePositions.length > 0 || openOrders.length > 0) &&
+      !wallet.marginSchemaVerified
+    ) {
+      const warn =
+        'WALLET_SCHEMA_DRIFT: Bybit /v5/account/wallet-balance returned no explicit Isolated Margin deduction fields while positions/orders are open.';
+      this.recordRuntimeInvariantViolation(warn);
+      result.warnings.push(warn);
     }
 
     const knownSymbols = new Set([
-      ...this.store.getOpenPositions('AUTO_LIVE').map((p) => normalizeBybitSymbol(p.symbol)),
-      ...this.store.getPendingOrders('AUTO_LIVE').map((o) => normalizeBybitSymbol(o.symbol)),
+      ...this.store.getOpenPositions('AUTO_LIVE', envScope).map((p) => normalizeBybitSymbol(p.symbol)),
+      ...this.store.getPendingOrders('AUTO_LIVE', envScope).map((o) => normalizeBybitSymbol(o.symbol)),
     ]);
     const collision = checkForeignBotCollision(openOrders, livePositions, knownSymbols);
     const marginMode = String(accountInfo?.marginMode ?? '').trim().toUpperCase();
@@ -918,301 +1119,607 @@ export class ReconcilerWatchdog {
       livePositions,
       totalEquityUsd: wallet.totalEquityUsd,
       availableBalanceUsd: wallet.availableBalanceUsd,
+      walletMarginSchemaVerified: wallet.marginSchemaVerified,
+      oneWayModeVerified: posMode.oneWayMode,
       marginMode,
       isolatedMarginVerified: accountInfo !== null && (utaIsolated || classicIsolated),
-      foreignBotDetected: collision.collisionDetected,
-      foreignBotDetails: collision.warning,
+      foreignBotDetected: collision.collisionDetected || !posMode.oneWayMode,
+      foreignBotDetails: !posMode.oneWayMode
+        ? `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode.`
+        : collision.warning,
     };
 
-    const pendingLive = this.store.getPendingOrders('AUTO_LIVE');
+    const pendingLive = this.store.getPendingOrders('AUTO_LIVE', envScope);
     const newlyFilledPositionIds = new Set<string>();
 
     for (const order of pendingLive) {
-      await this.engine.getSymbolMutex().withLock(order.symbol, async () => {
-        const remoteOrder = openOrders.find(
-          (o) =>
-            o.orderLinkId === order.orderLinkId ||
-            (order.bybitOrderId !== null && o.orderId === order.bybitOrderId)
-        );
-        const expectedSide = order.side === 'LONG' ? 'Buy' : 'Sell';
-        const livePos = livePositions.find(
-          (p) =>
-            normalizeBybitSymbol(p.symbol) === order.symbol &&
-            p.side === expectedSide &&
-            p.size > 0
-        );
-
-        // P0-2: If order is still open with zero execution, wait for fill or TTL expiry
-        if (remoteOrder && remoteOrder.cumExecQty <= 0 && !livePos) {
-          return;
-        }
-
-        // P0-2: PartiallyFilled order with resting remainder still open on Bybit:
-        // Protect the partial live position with Hardware Chandelier immediately,
-        // while keeping the order PENDING_LIMIT so cancelStalePendingOrders() cancels the remainder at 45m TTL (or full fill completes cleanly).
-        if (livePos && remoteOrder && remoteOrder.leavesQty > 0) {
-          if (livePos.stopLoss <= 0 || livePos.trailingStop <= 0) {
-            const spec = await this.engine.resolveInstrumentSpec(
-              order.symbol,
-              options.instrumentOverrides
-            );
-            const fillPrice = livePos.avgPrice > 0 ? livePos.avgPrice : order.limitPrice;
-            const tickSize = resolveTickSize(spec, fillPrice);
-            await attachHardwareChandelier({
-              client: this.client,
-              symbol: order.symbol,
-              side: order.side,
-              entryPrice: fillPrice,
-              slPrice: order.slPrice,
-              markPrice: livePos.markPrice > 0 ? livePos.markPrice : fillPrice,
-              tickSize,
-              trailR: config.trailR,
-              activationR: config.activationR,
-              currentSl: livePos.stopLoss > 0 ? livePos.stopLoss : null,
-              positionIdx: livePos.positionIdx,
-            });
-          }
-          return;
-        }
-
-        // Fully filled order (no resting remainder) -> adopt into positions table & attach Hardware Chandelier
-        if (livePos) {
-          const adoptedPosId = await this.adoptFilledLiveOrder(
-            order,
-            livePos,
-            nowMs,
-            config,
-            options,
-            result
-          );
-          if (adoptedPosId) {
-            newlyFilledPositionIds.add(adoptedPosId);
-          }
-          return;
-        }
-
-        if (remoteOrder) {
-          // Partially filled flag without position (transient), wait for next tick
-          return;
-        }
-
-        // Neither in openOrders nor in livePositions -> check if it filled AND closed within the same tick via closed-pnl
-        let closedMatches: BybitClosedPnlItem[] = [];
-        try {
-          closedMatches = await this.client.getClosedPnl(
-            order.symbol,
-            Math.max(0, order.createdAtMs - 10_000),
-            nowMs + 60_000,
-            20
-          );
-        } catch {
-          closedMatches = [];
-        }
-        const matchedClosed = closedMatches.find((c) => {
-          const ts = c.updatedTime || c.createdTime;
-          return ts >= order.createdAtMs - 10_000 && c.closedSize > 0;
-        });
-
-        if (matchedClosed) {
-          const fillPrice = matchedClosed.avgEntryPrice > 0 ? matchedClosed.avgEntryPrice : order.limitPrice;
-          const exitPrice = matchedClosed.avgExitPrice > 0 ? matchedClosed.avgExitPrice : fillPrice;
-          const posId = `pos_${order.orderLinkId}`;
-          const pos: PositionRecord = {
-            id: posId,
-            orderLinkId: order.orderLinkId,
-            signalId: order.signalId,
-            symbol: order.symbol,
-            side: order.side,
-            qty: matchedClosed.closedSize > 0 ? matchedClosed.closedSize : order.qty,
-            entryPrice: fillPrice,
-            slPrice: order.slPrice,
-            trailingStopDist: order.trailingStopDist,
-            activationPrice: order.activationPrice,
-            riskUsd: order.riskUsd,
-            slDistPct: order.slDistPct,
-            leverage: matchedClosed.leverage > 0 ? matchedClosed.leverage : computeZeroLiqLeverage(order.slDistPct),
-            marginMode: 'ISOLATED_MARGIN',
-            mode: 'AUTO_LIVE',
-            status: 'OPEN',
-            openedAtMs: order.createdAtMs,
-            closedAtMs: null,
-            exitPrice: null,
-            realisedPnlUsd: null,
-            feesUsd: 0,
-            fundingUsd: 0,
-            trueR: null,
-            closeReason: null,
-            hardwareStopVerified: true,
-          };
-          this.store.fillOrderAndInsertPosition({
-            orderLinkId: order.orderLinkId,
-            updatedAtMs: nowMs,
-            filledAtMs: order.createdAtMs,
-            fillPrice,
-            bybitOrderId: order.bybitOrderId,
-            position: pos,
-          });
-          result.filledOrderIds.push(order.orderLinkId);
-
-          const feesUsd =
-            matchedClosed.openFee !== null || matchedClosed.closeFee !== null
-              ? Number(((matchedClosed.openFee ?? 0) + (matchedClosed.closeFee ?? 0)).toFixed(4))
-              : Number((fillPrice * pos.qty * 0.0002 + exitPrice * pos.qty * 0.00055).toFixed(4));
-          const realisedPnlUsd = Number(matchedClosed.closedPnl.toFixed(4));
-          const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
-          this.store.closePosition({
-            id: posId,
-            closedAtMs: matchedClosed.updatedTime || nowMs,
-            exitPrice,
-            realisedPnlUsd,
-            feesUsd,
-            fundingUsd: 0,
-            trueR,
-            closeReason: 'BYBIT_HARDWARE_EXIT',
-          });
-          result.closedPositionIds.push(posId);
-          return;
-        }
-
-        let cancelReason = 'EXTERNAL_CANCEL_OR_REJECT';
-        try {
-          const history = await this.client.getOpenOrders(order.symbol, {
-            openOnly: 1,
-            orderLinkId: order.orderLinkId,
-          });
-          const histMatch = history.find(
+      try {
+        await this.engine.getSymbolMutex().withLock(order.symbol, async () => {
+          const remoteOrder = openOrders.find(
             (o) =>
               o.orderLinkId === order.orderLinkId ||
               (order.bybitOrderId !== null && o.orderId === order.bybitOrderId)
           );
-          if (histMatch?.rejectReason) {
-            cancelReason = `BYBIT_REJECT:${histMatch.rejectReason}`;
-          }
-        } catch {
-          // Best-effort forensic enrichment
-        }
+          const expectedSide = order.side === 'LONG' ? 'Buy' : 'Sell';
+          const expectedCloseSide = order.side === 'LONG' ? 'Sell' : 'Buy';
+          const livePos = livePositions.find(
+            (p) =>
+              normalizeBybitSymbol(p.symbol) === order.symbol &&
+              p.side === expectedSide &&
+              p.size > 0
+          );
 
-        this.store.updateOrderStatus({
-          orderLinkId: order.orderLinkId,
-          status: 'CANCELLED',
-          updatedAtMs: nowMs,
-          cancelReason,
+          // Order still resting with zero execution
+          if (remoteOrder && remoteOrder.cumExecQty <= 0 && !livePos) {
+            return;
+          }
+
+          // PartiallyFilled order with live position AND resting remainder still open on Bybit:
+          if (livePos && remoteOrder && remoteOrder.leavesQty > 0) {
+            const needsInitialStop = livePos.stopLoss <= 0;
+            const needsTickTrail =
+              config.chandelierMode === 'BYBIT_LASTPRICE_TICK' && livePos.trailingStop <= 0;
+
+            if (needsInitialStop || needsTickTrail) {
+              const spec = await this.engine.resolveInstrumentSpec(
+                order.symbol,
+                options.instrumentOverrides
+              );
+              const fillPrice = livePos.avgPrice > 0 ? livePos.avgPrice : order.limitPrice;
+              const tickSize = resolveTickSize(spec, fillPrice);
+              const attachRes = await attachHardwareChandelier({
+                client: this.client,
+                symbol: order.symbol,
+                side: order.side,
+                entryPrice: fillPrice,
+                slPrice: order.slPrice,
+                markPrice: livePos.markPrice > 0 ? livePos.markPrice : fillPrice,
+                tickSize,
+                trailR: config.trailR,
+                activationR: config.activationR,
+                trailingStopDistOverride: order.trailingStopDist,
+                activationPriceOverride: order.activationPrice,
+                chandelierMode: config.chandelierMode,
+                currentSl: livePos.stopLoss > 0 ? livePos.stopLoss : null,
+                currentTrailingStop: livePos.trailingStop > 0 ? livePos.trailingStop : null,
+                positionIdx: livePos.positionIdx,
+              });
+              // Bybit 110059/110060 forbids modifying TP/SL while a partially filled order with attached SL is open;
+              // if order/create already set livePos.stopLoss > 0, the partial fill is already hardware-protected!
+              if (!attachRes.ok && livePos.stopLoss <= 0) {
+                result.warnings.push(
+                  `Partial-fill SL attach warning on ${order.symbol}: ${attachRes.error ?? attachRes.retMsg ?? 'unknown'}`
+                );
+              }
+            }
+            return;
+          }
+
+          // Partial fill whose partial position ALREADY hit SL & closed while resting remainder is STILL open on Bybit!
+          // Immediately cancel the resting remainder so it can NEVER fill a second entry after stopping out!
+          if (!livePos && remoteOrder && remoteOrder.cumExecQty > 0 && remoteOrder.leavesQty > 0) {
+            try {
+              await this.client.cancelOrder({
+                symbol: order.symbol,
+                orderLinkId: order.orderLinkId,
+                orderId: order.bybitOrderId ?? remoteOrder.orderId,
+              });
+            } catch (err) {
+              result.warnings.push(
+                `Failed to cancel orphan partial remainder ${order.orderLinkId}: ${err instanceof Error ? err.message : String(err)}`
+              );
+              return;
+            }
+            // Fall through to closed-pnl accounting below to record the closed partial fill!
+          }
+
+          // Fully filled order (or partial after remainder cancelled with livePos) -> adopt into positions table
+          if (livePos) {
+            const adoptedPosId = await this.adoptFilledLiveOrder(
+              order,
+              livePos,
+              nowMs,
+              config,
+              options,
+              result
+            );
+            if (adoptedPosId) {
+              newlyFilledPositionIds.add(adoptedPosId);
+            }
+            return;
+          }
+
+          if (remoteOrder && remoteOrder.cumExecQty <= 0) {
+            return;
+          }
+
+          // Inspect Bybit order history FIRST so cancelled 0-fill IOC/PostOnly orders NEVER claim a prior trade's closed-pnl!
+          let histMatch: BybitOpenOrderItem | undefined;
+          try {
+            const history = await this.client.getOpenOrders(order.symbol, {
+              openOnly: 1,
+              orderLinkId: order.orderLinkId,
+            });
+            histMatch = history.find(
+              (o) =>
+                o.orderLinkId === order.orderLinkId ||
+                (order.bybitOrderId !== null && o.orderId === order.bybitOrderId)
+            );
+          } catch {
+            histMatch = undefined;
+          }
+
+          const executedQty = Math.max(remoteOrder?.cumExecQty ?? 0, histMatch?.cumExecQty ?? 0);
+          if (histMatch && executedQty <= 0) {
+            const cancelReason = histMatch.rejectReason
+              ? `BYBIT_REJECT:${histMatch.rejectReason}`
+              : 'ZERO_FILL_CANCELLED';
+            this.store.updateOrderStatus({
+              orderLinkId: order.orderLinkId,
+              status: 'CANCELLED',
+              updatedAtMs: nowMs,
+              cancelReason,
+            });
+            return;
+          }
+
+          // Order genuinely executed (or history unavailable) and position already closed -> match unclaimed closed-pnl causally!
+          let closedMatches: BybitClosedPnlItem[] = [];
+          try {
+            closedMatches = await this.client.getClosedPnl(
+              order.symbol,
+              order.createdAtMs,
+              nowMs + 60_000,
+              20
+            );
+          } catch {
+            closedMatches = [];
+          }
+          const matchingClosedList = closedMatches
+            .filter((c) => {
+              const ts = c.updatedTime || c.createdTime;
+              if (ts < order.createdAtMs) return false;
+              if (c.side && c.side !== expectedCloseSide) return false;
+              if (c.orderId && this.isClosedPnlClaimed(c.orderId, envScope)) return false;
+              return c.closedSize > 0;
+            })
+            .sort((a, b) => (a.updatedTime || a.createdTime) - (b.updatedTime || b.createdTime));
+
+          if (matchingClosedList.length > 0) {
+            const claimedIds = matchingClosedList.map((c) => c.orderId).filter(Boolean);
+            this.markClosedPnlClaimed(claimedIds, envScope);
+            this.pendingExitSinceByPos.delete(order.orderLinkId);
+
+            let totalSize = 0;
+            let weightedEntry = 0;
+            let weightedExit = 0;
+            let totalPnl = 0;
+            let totalFees = 0;
+            let hasFees = false;
+            let lastUpdated = nowMs;
+
+            for (const c of matchingClosedList) {
+              const sz = c.closedSize > 0 ? c.closedSize : order.qty;
+              totalSize += sz;
+              weightedEntry += (c.avgEntryPrice > 0 ? c.avgEntryPrice : order.limitPrice) * sz;
+              weightedExit += (c.avgExitPrice > 0 ? c.avgExitPrice : order.limitPrice) * sz;
+              totalPnl += c.closedPnl;
+              if (c.openFee !== null || c.closeFee !== null) {
+                hasFees = true;
+                totalFees += (c.openFee ?? 0) + (c.closeFee ?? 0);
+              }
+              if (c.updatedTime > 0) lastUpdated = c.updatedTime;
+            }
+
+            const actualQty = totalSize > 0 ? Number(totalSize.toFixed(10)) : order.qty;
+            const fillPrice =
+              totalSize > 0 ? Number((weightedEntry / totalSize).toFixed(8)) : order.limitPrice;
+            const exitPrice =
+              totalSize > 0 ? Number((weightedExit / totalSize).toFixed(8)) : fillPrice;
+            const actualSlDist = Math.abs(fillPrice - order.slPrice);
+            const scaledRiskUsd =
+              actualQty > 0 && actualSlDist > 0
+                ? Number((actualQty * actualSlDist).toFixed(4))
+                : order.riskUsd;
+            const posId = `pos_${order.orderLinkId}`;
+            const firstMatch = matchingClosedList[0];
+            const pos: PositionRecord = {
+              id: posId,
+              orderLinkId: order.orderLinkId,
+              signalId: order.signalId,
+              symbol: order.symbol,
+              side: order.side,
+              qty: actualQty,
+              entryPrice: fillPrice,
+              slPrice: order.slPrice,
+              trailingStopDist: order.trailingStopDist,
+              activationPrice: order.activationPrice,
+              riskUsd: scaledRiskUsd > 0 ? scaledRiskUsd : order.riskUsd,
+              slDistPct: order.slDistPct,
+              leverage: firstMatch.leverage > 0 ? firstMatch.leverage : computeZeroLiqLeverage(order.slDistPct),
+              marginMode: 'ISOLATED_MARGIN',
+              mode: 'AUTO_LIVE',
+              bybitEnv: order.bybitEnv ?? envScope,
+              status: 'OPEN',
+              openedAtMs: order.createdAtMs,
+              closedAtMs: null,
+              exitPrice: null,
+              realisedPnlUsd: null,
+              feesUsd: 0,
+              fundingUsd: 0,
+              trueR: null,
+              closeReason: null,
+              hardwareStopVerified: true,
+            };
+            this.store.fillOrderAndInsertPosition({
+              orderLinkId: order.orderLinkId,
+              updatedAtMs: nowMs,
+              filledAtMs: order.createdAtMs,
+              fillPrice,
+              bybitOrderId: order.bybitOrderId,
+              position: pos,
+            });
+            result.filledOrderIds.push(order.orderLinkId);
+
+            let fundingUsd = 0;
+            try {
+              const settlements = await this.client.getFundingSettlements(
+                order.symbol,
+                order.createdAtMs,
+                nowMs
+              );
+              for (const s of settlements) fundingUsd += s.funding;
+              fundingUsd = Number(fundingUsd.toFixed(4));
+            } catch {
+              fundingUsd = 0;
+            }
+
+            const feesUsd = hasFees
+              ? Number(totalFees.toFixed(4))
+              : Number((fillPrice * pos.qty * 0.0002 + exitPrice * pos.qty * 0.00055).toFixed(4));
+            const realisedPnlUsd = Number(totalPnl.toFixed(4));
+            const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
+            this.store.closePosition({
+              id: posId,
+              closedAtMs: lastUpdated,
+              exitPrice,
+              realisedPnlUsd,
+              feesUsd,
+              fundingUsd,
+              trueR,
+              closeReason: 'BYBIT_HARDWARE_EXIT',
+            });
+            this.accountingMatchedCount++;
+            result.closedPositionIds.push(posId);
+            return;
+          }
+
+          // If order had genuine execution (`executedQty > 0`), wait up to graceMs for async closed-pnl settlement!
+          if (executedQty > 0 && graceMs > 0) {
+            const firstWait = this.pendingExitSinceByPos.get(order.orderLinkId);
+            if (firstWait === undefined) {
+              this.pendingExitSinceByPos.set(order.orderLinkId, nowMs);
+              return;
+            }
+            if (nowMs - firstWait < graceMs) {
+              return;
+            }
+            this.pendingExitSinceByPos.delete(order.orderLinkId);
+          }
+
+          const cancelReason = histMatch?.rejectReason
+            ? `BYBIT_REJECT:${histMatch.rejectReason}`
+            : 'EXTERNAL_CANCEL_OR_REJECT';
+
+          this.store.updateOrderStatus({
+            orderLinkId: order.orderLinkId,
+            status: 'CANCELLED',
+            updatedAtMs: nowMs,
+            cancelReason,
+          });
         });
-      });
+      } catch (err) {
+        result.warnings.push(
+          `Reconcile pending order error on ${order.symbol}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
 
-    const openLive = this.store.getOpenPositions('AUTO_LIVE');
+    const openLive = this.store.getOpenPositions('AUTO_LIVE', envScope);
 
     for (const pos of openLive) {
-      await this.engine.getSymbolMutex().withLock(pos.symbol, async () => {
-        const expectedSide = pos.side === 'LONG' ? 'Buy' : 'Sell';
-        const livePos = livePositions.find(
-          (p) =>
-            normalizeBybitSymbol(p.symbol) === pos.symbol &&
-            p.side === expectedSide &&
-            p.size > 0
-        );
-
-        if (!livePos) {
-          const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol);
-          const closedBars = bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs);
-          const fallbackExitPrice =
-            closedBars.length > 0 ? closedBars[closedBars.length - 1].close : pos.slPrice;
-
-          const acct = await this.fetchRealizedExitAccounting({
-            pos,
-            nowMs,
-            fallbackExitPrice,
-          });
-
-          this.store.closePosition({
-            id: pos.id,
-            closedAtMs: nowMs,
-            exitPrice: acct.exitPrice,
-            realisedPnlUsd: acct.realisedPnlUsd,
-            feesUsd: acct.feesUsd,
-            fundingUsd: acct.fundingUsd,
-            trueR: acct.trueR,
-            closeReason: 'BYBIT_HARDWARE_EXIT',
-          });
-          result.closedPositionIds.push(pos.id);
-          return;
-        }
-
-        if (
-          !newlyFilledPositionIds.has(pos.id) &&
-          (!pos.hardwareStopVerified || livePos.stopLoss <= 0 || livePos.trailingStop <= 0)
-        ) {
-          const spec = await this.engine.resolveInstrumentSpec(
-            pos.symbol,
-            options.instrumentOverrides
+      try {
+        await this.engine.getSymbolMutex().withLock(pos.symbol, async () => {
+          const expectedSide = pos.side === 'LONG' ? 'Buy' : 'Sell';
+          const livePos = livePositions.find(
+            (p) =>
+              normalizeBybitSymbol(p.symbol) === pos.symbol &&
+              p.side === expectedSide &&
+              p.size > 0
           );
-          const tickSize = resolveTickSize(spec, pos.entryPrice);
-          const heal = await attachHardwareChandelier({
-            client: this.client,
-            symbol: pos.symbol,
-            side: pos.side,
-            entryPrice: pos.entryPrice,
-            slPrice: pos.slPrice,
-            markPrice: livePos.markPrice > 0 ? livePos.markPrice : pos.entryPrice,
-            tickSize,
-            trailR: config.trailR,
-            activationR: config.activationR,
-            currentSl: livePos.stopLoss > 0 ? livePos.stopLoss : null,
-            positionIdx: livePos.positionIdx,
-          });
 
-          if (heal.ok) {
-            this.store.markHardwareStopVerified(pos.id, true);
-            result.hardwareStopsHealed.push(pos.id);
-          } else {
-            const warnMsg = `Self-heal chandelier failed for ${pos.symbol} (${pos.id}): ${heal.error ?? heal.retMsg ?? 'unknown'}`;
-            result.warnings.push(warnMsg);
-            void sendNtfyNotification({
-              topic: options.ntfyTopic,
-              title: `Apex v7 Self-Heal Failed (${pos.symbol})`,
-              message: warnMsg,
-              priority: 'urgent',
-              tags: ['rotating_light'],
+          if (!livePos) {
+            const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol);
+            const closedBars = bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs);
+            const fallbackExitPrice =
+              closedBars.length > 0 ? closedBars[closedBars.length - 1].close : pos.slPrice;
+
+            const acct = await this.fetchRealizedExitAccounting({
+              pos,
+              nowMs,
+              fallbackExitPrice,
+              envScope,
             });
+
+            if (!acct.matchedExchange && graceMs > 0) {
+              const firstMissingMs = this.pendingExitSinceByPos.get(pos.id);
+              if (firstMissingMs === undefined) {
+                this.pendingExitSinceByPos.set(pos.id, nowMs);
+                return;
+              }
+              if (nowMs - firstMissingMs < graceMs) {
+                return;
+              }
+            }
+
+            if (acct.claimedOrderIds.length > 0) {
+              this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
+            }
+            const wasForcedExitReason = this.forcedExitReasonByPos.get(pos.id);
+            this.pendingExitSinceByPos.delete(pos.id);
+            this.timeStopSentAtByPos.delete(pos.id);
+            this.forcedExitReasonByPos.delete(pos.id);
+            if (acct.matchedExchange) this.accountingMatchedCount++;
+            else this.accountingFallbackCount++;
+
+            this.store.closePosition({
+              id: pos.id,
+              closedAtMs: nowMs,
+              exitPrice: acct.exitPrice,
+              realisedPnlUsd: acct.realisedPnlUsd,
+              feesUsd: acct.feesUsd,
+              fundingUsd: acct.fundingUsd,
+              trueR: acct.trueR,
+              closeReason:
+                wasForcedExitReason ??
+                (this.timeStopSentAtByPos.has(pos.id) ? 'TIME_STOP_140H' : 'BYBIT_HARDWARE_EXIT'),
+            });
+            result.closedPositionIds.push(pos.id);
+            return;
           }
-        }
 
-        const timeStopMs = config.timeStopHours * ONE_HOUR_MS;
-        if (nowMs - pos.openedAtMs >= timeStopMs) {
-          const closeSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
-          const spec = await this.engine.resolveInstrumentSpec(
-            pos.symbol,
-            options.instrumentOverrides
-          );
-          await this.client.placeMarketReduceOnlyOrder({
-            symbol: pos.symbol,
-            side: closeSide,
-            qty: formatFixedDecimal(livePos.size, spec.qtyStep),
-            orderLinkId: buildV7OrderLinkId(`ts_${pos.signalId}`),
-            positionIdx: livePos.positionIdx,
-          });
+          // Position is still alive on exchange -> clear any transient missing-position grace state
+          this.pendingExitSinceByPos.delete(pos.id);
 
-          const fallbackExitPrice = livePos.markPrice > 0 ? livePos.markPrice : pos.entryPrice;
-          const acct = await this.fetchRealizedExitAccounting({
-            pos: { ...pos, qty: livePos.size > 0 ? livePos.size : pos.qty },
-            nowMs,
-            fallbackExitPrice,
-          });
+          // 1. Hardware Stop Self-Heal & BAR_1H_MARK Closed-1h-Bar Chandelier Ratchet / Immediate Breach Exit
+          if (!newlyFilledPositionIds.has(pos.id)) {
+            const isBar1hMode = config.chandelierMode === 'BAR_1H_MARK';
+            let closed1hExtreme = pos.entryPrice;
+            if (isBar1hMode) {
+              const bars1h = await this.getBars1h(pos.symbol, options.bars1hBySymbol);
+              closed1hExtreme = this.computeClosed1hExtremeSinceEntry(
+                bars1h,
+                pos.side,
+                pos.openedAtMs,
+                nowMs,
+                pos.entryPrice
+              );
+            }
 
-          this.store.closePosition({
-            id: pos.id,
-            closedAtMs: nowMs,
-            exitPrice: acct.exitPrice,
-            realisedPnlUsd: acct.realisedPnlUsd,
-            feesUsd: acct.feesUsd,
-            fundingUsd: acct.fundingUsd,
-            trueR: acct.trueR,
-            closeReason: 'TIME_STOP_140H',
-          });
-          result.closedPositionIds.push(pos.id);
-        }
-      });
+            const chandelierActivated =
+              isBar1hMode &&
+              (pos.side === 'LONG'
+                ? closed1hExtreme >= pos.activationPrice - 1e-12
+                : closed1hExtreme <= pos.activationPrice + 1e-12);
+            const candidateChandelierSl =
+              pos.side === 'LONG'
+                ? closed1hExtreme - pos.trailingStopDist
+                : closed1hExtreme + pos.trailingStopDist;
+
+            const needsTickHeal =
+              !isBar1hMode &&
+              (!pos.hardwareStopVerified || livePos.stopLoss <= 0 || livePos.trailingStop <= 0);
+            const needsBar1hSync =
+              isBar1hMode &&
+              (!pos.hardwareStopVerified ||
+                livePos.stopLoss <= 0 ||
+                livePos.trailingStop > 0 ||
+                (chandelierActivated &&
+                  (pos.side === 'LONG'
+                    ? candidateChandelierSl > livePos.stopLoss + 1e-9
+                    : candidateChandelierSl < livePos.stopLoss - 1e-9)));
+
+            if (needsTickHeal || needsBar1hSync) {
+              const spec = await this.engine.resolveInstrumentSpec(
+                pos.symbol,
+                options.instrumentOverrides
+              );
+              const tickSize = resolveTickSize(spec, pos.entryPrice);
+
+              // CRITICAL: If a 1h candle pumped past activation and pulled back >1.4R BEFORE closing,
+              // `livePos.markPrice` is ALREADY past `candidateChandelierSl` (so Bybit /trading-stop cannot place a resting SL).
+              // Execute immediate reduceOnly Market close to lock in the 1.4R Chandelier exit!
+              const chandelierAlreadyBreached =
+                chandelierActivated &&
+                livePos.markPrice > 0 &&
+                (pos.side === 'LONG'
+                  ? livePos.markPrice <= candidateChandelierSl + 3 * tickSize
+                  : livePos.markPrice >= candidateChandelierSl - 3 * tickSize);
+
+              if (chandelierAlreadyBreached) {
+                const closeSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
+                if (!this.forcedExitReasonByPos.has(pos.id)) {
+                  try {
+                    await this.client.placeMarketReduceOnlyOrder({
+                      symbol: pos.symbol,
+                      side: closeSide,
+                      qty: formatFixedDecimal(livePos.size, spec.qtyStep),
+                      orderLinkId: buildV7OrderLinkId(`ch_${pos.orderLinkId.slice(3)}`),
+                      positionIdx: livePos.positionIdx,
+                    });
+                    this.forcedExitReasonByPos.set(pos.id, 'TRAILING_CHANDELIER_1_4R');
+                  } catch (err) {
+                    if (err instanceof BybitApiError && err.retCode === 110017) {
+                      this.forcedExitReasonByPos.set(pos.id, 'TRAILING_CHANDELIER_1_4R');
+                    } else {
+                      throw err;
+                    }
+                  }
+                }
+
+                const acct = await this.fetchRealizedExitAccounting({
+                  pos: { ...pos, qty: livePos.size > 0 ? livePos.size : pos.qty },
+                  nowMs,
+                  fallbackExitPrice: livePos.markPrice,
+                  envScope,
+                });
+                if (!acct.matchedExchange && graceMs > 0) {
+                  this.pendingExitSinceByPos.set(pos.id, nowMs);
+                  return;
+                }
+                if (acct.claimedOrderIds.length > 0) {
+                  this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
+                }
+                this.pendingExitSinceByPos.delete(pos.id);
+                this.forcedExitReasonByPos.delete(pos.id);
+                if (acct.matchedExchange) this.accountingMatchedCount++;
+                else this.accountingFallbackCount++;
+
+                this.store.closePosition({
+                  id: pos.id,
+                  closedAtMs: nowMs,
+                  exitPrice: acct.exitPrice,
+                  realisedPnlUsd: acct.realisedPnlUsd,
+                  feesUsd: acct.feesUsd,
+                  fundingUsd: acct.fundingUsd,
+                  trueR: acct.trueR,
+                  closeReason: 'TRAILING_CHANDELIER_1_4R',
+                });
+                result.closedPositionIds.push(pos.id);
+                return;
+              }
+
+              let tickerLastPrice: number | undefined;
+              if (!isBar1hMode) {
+                const bbo = await this.client.getTickerBbo(pos.symbol).catch(() => null);
+                tickerLastPrice = bbo?.lastPrice;
+              }
+
+              const heal = await attachHardwareChandelier({
+                client: this.client,
+                symbol: pos.symbol,
+                side: pos.side,
+                entryPrice: pos.entryPrice,
+                slPrice: pos.slPrice,
+                markPrice: livePos.markPrice > 0 ? livePos.markPrice : pos.entryPrice,
+                lastPrice: tickerLastPrice,
+                tickSize,
+                trailR: config.trailR,
+                activationR: config.activationR,
+                trailingStopDistOverride: pos.trailingStopDist,
+                activationPriceOverride: pos.activationPrice,
+                chandelierMode: config.chandelierMode,
+                closed1hExtremePrice: closed1hExtreme,
+                currentSl: livePos.stopLoss > 0 ? livePos.stopLoss : null,
+                currentTrailingStop: livePos.trailingStop > 0 ? livePos.trailingStop : null,
+                positionIdx: livePos.positionIdx,
+              });
+
+              if (heal.ok) {
+                this.store.markHardwareStopVerified(pos.id, true);
+                this.store.updatePositionSlPrice(pos.id, heal.stopLoss);
+                if (!heal.skippedUnchanged) {
+                  result.hardwareStopsHealed.push(pos.id);
+                }
+              } else {
+                const warnMsg = `Self-heal chandelier failed for ${pos.symbol} (${pos.id}): ${heal.error ?? heal.retMsg ?? 'unknown'}`;
+                result.warnings.push(warnMsg);
+                const lastAlertMs = this.selfHealAlertLastSentByPos.get(pos.id) ?? -Infinity;
+                if (nowMs - lastAlertMs >= SELF_HEAL_ALERT_COOLDOWN_MS) {
+                  this.selfHealAlertLastSentByPos.set(pos.id, nowMs);
+                  void sendNtfyNotification({
+                    topic: options.ntfyTopic,
+                    title: `Apex v7 Self-Heal Failed (${pos.symbol})`,
+                    message: warnMsg,
+                    priority: 'urgent',
+                    tags: ['rotating_light'],
+                  });
+                }
+              }
+            }
+          }
+
+          // 2. 140h Time-Stop with 110017 SL-race safety & eventual-consistency closed-pnl grace
+          const timeStopMs = config.timeStopHours * ONE_HOUR_MS;
+          if (nowMs - pos.openedAtMs >= timeStopMs) {
+            const closeSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
+            const spec = await this.engine.resolveInstrumentSpec(
+              pos.symbol,
+              options.instrumentOverrides
+            );
+
+            if (!this.timeStopSentAtByPos.has(pos.id)) {
+              try {
+                await this.client.placeMarketReduceOnlyOrder({
+                  symbol: pos.symbol,
+                  side: closeSide,
+                  qty: formatFixedDecimal(livePos.size, spec.qtyStep),
+                  orderLinkId: buildV7OrderLinkId(`ts_${pos.orderLinkId.slice(3)}`),
+                  positionIdx: livePos.positionIdx,
+                });
+                this.timeStopSentAtByPos.set(pos.id, nowMs);
+                this.forcedExitReasonByPos.set(pos.id, 'TIME_STOP_140H');
+              } catch (err) {
+                // 110017: Hardware SL/Chandelier closed the position milliseconds before our reduceOnly order arrived!
+                if (err instanceof BybitApiError && err.retCode === 110017) {
+                  this.timeStopSentAtByPos.set(pos.id, nowMs);
+                  this.forcedExitReasonByPos.set(pos.id, 'TIME_STOP_140H');
+                } else {
+                  throw err;
+                }
+              }
+            }
+
+            const fallbackExitPrice = livePos.markPrice > 0 ? livePos.markPrice : pos.entryPrice;
+            const acct = await this.fetchRealizedExitAccounting({
+              pos: { ...pos, qty: livePos.size > 0 ? livePos.size : pos.qty },
+              nowMs,
+              fallbackExitPrice,
+              envScope,
+            });
+
+            if (!acct.matchedExchange && graceMs > 0) {
+              this.pendingExitSinceByPos.set(pos.id, nowMs);
+              return;
+            }
+
+            if (acct.claimedOrderIds.length > 0) {
+              this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
+            }
+            this.pendingExitSinceByPos.delete(pos.id);
+            this.timeStopSentAtByPos.delete(pos.id);
+            this.forcedExitReasonByPos.delete(pos.id);
+            if (acct.matchedExchange) this.accountingMatchedCount++;
+            else this.accountingFallbackCount++;
+
+            this.store.closePosition({
+              id: pos.id,
+              closedAtMs: nowMs,
+              exitPrice: acct.exitPrice,
+              realisedPnlUsd: acct.realisedPnlUsd,
+              feesUsd: acct.feesUsd,
+              fundingUsd: acct.fundingUsd,
+              trueR: acct.trueR,
+              closeReason: 'TIME_STOP_140H',
+            });
+            result.closedPositionIds.push(pos.id);
+          }
+        });
+      } catch (err) {
+        result.warnings.push(
+          `Reconcile open position error on ${pos.symbol}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
   }
 
@@ -1233,6 +1740,7 @@ export class ReconcilerWatchdog {
     try {
       const nowMs = options.nowMs ?? Date.now();
       const config = this.getConfig();
+      const envScope = config.bybitEnvironment;
       const result: ReconcileCycleResult = {
         timestampMs: nowMs,
         expiredOrderIds: [],
@@ -1243,12 +1751,10 @@ export class ReconcilerWatchdog {
         warnings: [],
       };
 
-      // P0-1 & P1-4: Always check live fills/positions FIRST before cancelling stale pending orders!
-      // Also keep reconciling AUTO_LIVE whenever mode === 'AUTO_LIVE' OR open AUTO_LIVE positions/pending orders exist.
       const hasLiveWork =
         config.executionMode === 'AUTO_LIVE' ||
-        this.store.getOpenPositions('AUTO_LIVE').length > 0 ||
-        this.store.getPendingOrders('AUTO_LIVE').length > 0;
+        this.store.getOpenPositions('AUTO_LIVE', envScope).length > 0 ||
+        this.store.getPendingOrders('AUTO_LIVE', envScope).length > 0;
 
       if (hasLiveWork) {
         await this.reconcileAutoLive(nowMs, config, options, result);
@@ -1258,13 +1764,24 @@ export class ReconcilerWatchdog {
       await this.cancelStalePendingOrders(nowMs, config, result);
 
       if (
-        (result.filledOrderIds.length > 0 || result.closedPositionIds.length > 0) &&
-        (options.ntfyTopic ?? process.env.NTFY_TOPIC)
+        result.filledOrderIds.length > 0 ||
+        result.closedPositionIds.length > 0 ||
+        result.hardwareStopsHealed.length > 0
       ) {
+        const summary = [
+          result.filledOrderIds.length ? `Filled: ${result.filledOrderIds.length}` : '',
+          result.hardwareStopsAttached.length ? `Chandelier: ${result.hardwareStopsAttached.length}` : '',
+          result.hardwareStopsHealed.length ? `Self-Healed: ${result.hardwareStopsHealed.length}` : '',
+          result.closedPositionIds.length ? `Closed: ${result.closedPositionIds.length}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
         void sendNtfyNotification({
           topic: options.ntfyTopic,
           title: `Apex v7 (${config.executionMode})`,
-          message: `Fills: ${result.filledOrderIds.length}, Closed: ${result.closedPositionIds.length}, Healed: ${result.hardwareStopsHealed.length}`,
+          message: summary,
+          priority: 'default',
+          tags: ['chart_with_upwards_trend'],
         });
       }
 

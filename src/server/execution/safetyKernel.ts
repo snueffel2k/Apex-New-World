@@ -246,7 +246,7 @@ export function computeOneShotSizing(params: {
   if (
     typeof params.availableBalanceUsd === 'number' &&
     Number.isFinite(params.availableBalanceUsd) &&
-    params.availableBalanceUsd > 0 &&
+    params.availableBalanceUsd >= 0 &&
     requiredMarginUsd > params.availableBalanceUsd
   ) {
     return {
@@ -400,6 +400,7 @@ export interface ForeignBotCollisionResult {
   blockAutoLive: boolean;
   foreignOrders: BybitOpenOrderItem[];
   unknownPositions: BybitPositionItem[];
+  hedgeModePositions?: BybitPositionItem[];
   warning: string | null;
 }
 
@@ -408,14 +409,35 @@ export function checkForeignBotCollision(
   openPositions: BybitPositionItem[],
   knownOpenPositionSymbols: ReadonlySet<string> = new Set()
 ): ForeignBotCollisionResult {
-  const foreignOrders = openOrders.filter(
-    (o) => o.orderLinkId.startsWith('apex-') || !o.orderLinkId.startsWith('v7-')
-  );
+  const normKnown = new Set(Array.from(knownOpenPositionSymbols).map((s) => s.toUpperCase()));
+
+  const foreignOrders = openOrders.filter((o) => {
+    const linkId = o.orderLinkId ?? '';
+    if (linkId.startsWith('apex-')) return true;
+
+    // Bybit V5 internal position TP/SL conditional orders (`stopOrderType` set, `orderLinkId: ""`, `reduceOnly: true`)
+    // on our own known symbols are created automatically by `/v5/position/trading-stop` and `/v5/order/create(stopLoss)`.
+    const isInternalPositionStop =
+      Boolean(o.stopOrderType) &&
+      linkId === '' &&
+      o.reduceOnly !== false &&
+      normKnown.has(o.symbol.toUpperCase());
+    if (isInternalPositionStop) {
+      return false;
+    }
+
+    return !linkId.startsWith('v7-');
+  });
+
   const unknownPositions = openPositions.filter(
-    (p) => p.size > 0 && !knownOpenPositionSymbols.has(p.symbol)
+    (p) => p.size > 0 && !normKnown.has(p.symbol.toUpperCase())
+  );
+  const hedgeModePositions = openPositions.filter(
+    (p) => p.size > 0 && p.positionIdx !== 0
   );
 
-  const collisionDetected = foreignOrders.length > 0 || unknownPositions.length > 0;
+  const collisionDetected =
+    foreignOrders.length > 0 || unknownPositions.length > 0 || hedgeModePositions.length > 0;
   let warning: string | null = null;
   if (collisionDetected) {
     const parts: string[] = [];
@@ -429,6 +451,11 @@ export function checkForeignBotCollision(
         `${unknownPositions.length} untracked open position(s) [${unknownPositions.map((p) => p.symbol).join(', ')}]`
       );
     }
+    if (hedgeModePositions.length > 0) {
+      parts.push(
+        `Hedge-Mode position(s) detected [${hedgeModePositions.map((p) => `${p.symbol}:idx=${p.positionIdx}`).join(', ')}] (Apex v7 requires One-Way Mode idx=0)`
+      );
+    }
     warning = `AUTO_LIVE blocked: detected ${parts.join(' and ')} on Bybit account. Foreign orders/positions will not be touched.`;
   }
 
@@ -437,6 +464,7 @@ export function checkForeignBotCollision(
     blockAutoLive: collisionDetected,
     foreignOrders,
     unknownPositions,
+    hedgeModePositions,
     warning,
   };
 }
