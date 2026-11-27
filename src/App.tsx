@@ -168,7 +168,7 @@ export default function App() {
         const warnSuffix = warnCount > 0 ? ` · ${warnCount} Warnung(en): ${data.warnings?.[0]}` : '';
         setScanResult({
           type: warnCount > 0 && data.scannedSymbols === 0 ? 'err' : 'ok',
-          text: `Scan abgeschlossen: ${data.scannedSymbols} Symbole geprüft · ${data.signalsFound} frische E1_PURE Signale · ${placedCount} Order(s) platziert${warnSuffix}`,
+          text: `Scan abgeschlossen: ${data.scannedSymbols} Symbole geprüft · ${data.signalsFound} frische Dual-Sleeve Signale · ${placedCount} Order(s) platziert${warnSuffix}`,
         });
         await refreshAll();
       }
@@ -217,15 +217,15 @@ export default function App() {
       <header className="border-b border-slate-800 bg-slate-950/90 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 font-mono text-sm font-bold text-emerald-400 ring-1 ring-emerald-500/30">
-              v7
+            <div className="flex h-8 min-w-9 items-center justify-center rounded-lg bg-emerald-500/15 px-1.5 font-mono text-xs font-bold text-emerald-400 ring-1 ring-emerald-500/30">
+              v7.1
             </div>
             <div>
               <h1 className="text-sm font-bold tracking-tight text-slate-100">
-                Apex v7.0 <span className="font-normal text-slate-400">Pure Quant</span>
+                Apex v7.1 <span className="font-normal text-slate-400">Pure Quant · Dual-Sleeve + GUARD-2</span>
               </h1>
               <p className="font-mono text-[11px] text-slate-500">
-                1h E1_PURE · 4h SuperTrend · 20d Breadth · 1.4R Hardware-Chandelier
+                E1_PURE (1h) + S4B_XSEC (00:00 UTC) · 4h SuperTrend · 20d Breadth · InvVol + Hardware-Chandelier
               </p>
             </div>
           </div>

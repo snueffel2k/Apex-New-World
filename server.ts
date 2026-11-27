@@ -10,11 +10,14 @@ import type {
   RuntimeConfig,
 } from './src/shared/types.ts';
 import {
+  clampAdverseFundingVetoBps,
   clampHtfAdxThreshold,
   clampHtfSuperTrendFactor,
   clampRiskPct,
+  clampS4bMaxSlPct,
   isLiveExecutionPermitted,
   loadRuntimeConfigFromEnv,
+  normalizeCppiMode,
   resolveBybitEnvironment,
 } from './src/server/config/runtimeConfig.ts';
 import { SqliteStoreV7 } from './src/server/db/sqliteStoreV7.ts';
@@ -95,6 +98,27 @@ export async function createApexV7Server(
     riskPct: clampRiskPct(
       savedOverrides?.riskPct ?? envConfig.riskPct,
       envConfig.maxRiskPct
+    ),
+    s4bEnabled:
+      typeof savedOverrides?.s4bEnabled === 'boolean'
+        ? savedOverrides.s4bEnabled
+        : envConfig.s4bEnabled,
+    s4bRiskPct: clampRiskPct(
+      savedOverrides?.s4bRiskPct ?? envConfig.s4bRiskPct,
+      envConfig.maxRiskPct
+    ),
+    inverseVolEnabled:
+      typeof savedOverrides?.inverseVolEnabled === 'boolean'
+        ? savedOverrides.inverseVolEnabled
+        : envConfig.inverseVolEnabled,
+    cppiMode: savedOverrides?.cppiMode
+      ? normalizeCppiMode(savedOverrides.cppiMode)
+      : envConfig.cppiMode,
+    e1AdverseFundingVetoBps: clampAdverseFundingVetoBps(
+      savedOverrides?.e1AdverseFundingVetoBps ?? envConfig.e1AdverseFundingVetoBps
+    ),
+    s4bMaxSlPct: clampS4bMaxSlPct(
+      savedOverrides?.s4bMaxSlPct ?? envConfig.s4bMaxSlPct
     ),
     htfSuperTrendFactor: clampHtfSuperTrendFactor(
       savedOverrides?.htfSuperTrendFactor ?? envConfig.htfSuperTrendFactor
@@ -233,7 +257,7 @@ export async function createApexV7Server(
     return new Promise((resolve) => {
       httpServer = app.listen(port, '0.0.0.0', () => {
         console.log(
-          `[Apex v7] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, breadth=${runtimeConfig.breadthMode})`
+          `[Apex v7.1] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, breadth=${runtimeConfig.breadthMode}, s4b=${runtimeConfig.s4bEnabled}, invVol=${runtimeConfig.inverseVolEnabled}, cppi=${runtimeConfig.cppiMode})`
         );
         resolve(httpServer as Server);
       });

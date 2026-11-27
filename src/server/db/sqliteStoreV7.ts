@@ -10,6 +10,8 @@ import type {
   PositionRecord,
   PureSignalV7,
   RuntimeConfig,
+  SleeveId,
+  SleevePerfStats,
 } from '../../shared/types.ts';
 
 export interface KillSwitchState {
@@ -77,6 +79,7 @@ export class SqliteStoreV7 {
         order_link_id TEXT NOT NULL UNIQUE,
         bybit_order_id TEXT,
         signal_id TEXT NOT NULL,
+        sleeve TEXT NOT NULL DEFAULT 'E1_PURE',
         symbol TEXT NOT NULL,
         side TEXT NOT NULL CHECK (side IN ('LONG', 'SHORT')),
         qty REAL NOT NULL CHECK (qty > 0),
@@ -84,6 +87,10 @@ export class SqliteStoreV7 {
         sl_price REAL NOT NULL CHECK (sl_price > 0),
         trailing_stop_dist REAL NOT NULL CHECK (trailing_stop_dist >= 0),
         activation_price REAL NOT NULL CHECK (activation_price > 0),
+        trail_r REAL NOT NULL DEFAULT 1.4,
+        activation_r REAL NOT NULL DEFAULT 0.4,
+        limit_ttl_ms INTEGER NOT NULL DEFAULT 2700000,
+        time_stop_hours INTEGER NOT NULL DEFAULT 140,
         risk_usd REAL NOT NULL CHECK (risk_usd > 0),
         sl_dist_pct REAL NOT NULL CHECK (sl_dist_pct > 0),
         mode TEXT NOT NULL CHECK (mode IN ('SHADOW', 'AUTO_LIVE')),
@@ -103,6 +110,7 @@ export class SqliteStoreV7 {
         id TEXT PRIMARY KEY,
         order_link_id TEXT NOT NULL UNIQUE,
         signal_id TEXT NOT NULL,
+        sleeve TEXT NOT NULL DEFAULT 'E1_PURE',
         symbol TEXT NOT NULL,
         side TEXT NOT NULL CHECK (side IN ('LONG', 'SHORT')),
         qty REAL NOT NULL CHECK (qty > 0),
@@ -110,6 +118,9 @@ export class SqliteStoreV7 {
         sl_price REAL NOT NULL CHECK (sl_price > 0),
         trailing_stop_dist REAL NOT NULL CHECK (trailing_stop_dist >= 0),
         activation_price REAL NOT NULL CHECK (activation_price > 0),
+        trail_r REAL NOT NULL DEFAULT 1.4,
+        activation_r REAL NOT NULL DEFAULT 0.4,
+        time_stop_hours INTEGER NOT NULL DEFAULT 140,
         risk_usd REAL NOT NULL CHECK (risk_usd > 0),
         sl_dist_pct REAL NOT NULL CHECK (sl_dist_pct > 0),
         leverage REAL NOT NULL CHECK (leverage >= 1),
@@ -149,10 +160,29 @@ export class SqliteStoreV7 {
     // Idempotent column migration for existing SQLite databases created prior to bybit_env isolation
     this.ensureColumnExists('orders', 'bybit_env', "TEXT NOT NULL DEFAULT 'ALL'");
     this.ensureColumnExists('positions', 'bybit_env', "TEXT NOT NULL DEFAULT 'ALL'");
+
+    // Idempotent column migrations for v7.1 multi-sleeve (E1_PURE + S4B_XSEC) parameters
+    this.ensureColumnExists('orders', 'sleeve', "TEXT NOT NULL DEFAULT 'E1_PURE'");
+    this.ensureColumnExists('orders', 'limit_ttl_ms', 'INTEGER NOT NULL DEFAULT 2700000');
+    this.ensureColumnExists('orders', 'time_stop_hours', 'INTEGER NOT NULL DEFAULT 140');
+    this.ensureColumnExists('orders', 'trail_r', 'REAL NOT NULL DEFAULT 1.4');
+    this.ensureColumnExists('orders', 'activation_r', 'REAL NOT NULL DEFAULT 0.4');
+
+    this.ensureColumnExists('positions', 'sleeve', "TEXT NOT NULL DEFAULT 'E1_PURE'");
+    this.ensureColumnExists('positions', 'time_stop_hours', 'INTEGER NOT NULL DEFAULT 140');
+    this.ensureColumnExists('positions', 'trail_r', 'REAL NOT NULL DEFAULT 1.4');
+    this.ensureColumnExists('positions', 'activation_r', 'REAL NOT NULL DEFAULT 0.4');
+
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_orders_mode_env_status ON orders(mode, bybit_env, status);
       CREATE INDEX IF NOT EXISTS idx_positions_mode_env_status ON positions(mode, bybit_env, status);
+      CREATE INDEX IF NOT EXISTS idx_orders_mode_env_sleeve_status ON orders(mode, bybit_env, sleeve, status);
+      CREATE INDEX IF NOT EXISTS idx_positions_mode_env_sleeve_status ON positions(mode, bybit_env, sleeve, status);
     `);
+  }
+
+  private normalizeSleeve(val: unknown): SleeveId {
+    return val === 'S4B_XSEC' ? 'S4B_XSEC' : 'E1_PURE';
   }
 
   private normalizeEnvScope(mode?: ExecutionMode, bybitEnv?: BybitEnvironment): string | undefined {
@@ -255,19 +285,43 @@ export class SqliteStoreV7 {
     }
 
     const envCol = order.mode === 'SHADOW' ? 'ALL' : (order.bybitEnv ?? 'ALL');
+    const sleeve = this.normalizeSleeve(order.sleeve);
+    const limitTtlMs =
+      typeof order.limitTtlMs === 'number' && Number.isFinite(order.limitTtlMs) && order.limitTtlMs > 0
+        ? order.limitTtlMs
+        : 2_700_000;
+    const timeStopHours =
+      typeof order.timeStopHours === 'number' &&
+      Number.isFinite(order.timeStopHours) &&
+      order.timeStopHours > 0
+        ? order.timeStopHours
+        : 140;
+    const trailR =
+      typeof order.trailR === 'number' && Number.isFinite(order.trailR) && order.trailR >= 0
+        ? order.trailR
+        : 1.4;
+    const activationR =
+      typeof order.activationR === 'number' &&
+      Number.isFinite(order.activationR) &&
+      order.activationR >= 0
+        ? order.activationR
+        : 0.4;
+
     const stmt = this.db.prepare(`
       INSERT INTO orders (
-        id, order_link_id, bybit_order_id, signal_id, symbol, side,
+        id, order_link_id, bybit_order_id, signal_id, sleeve, symbol, side,
         qty, limit_price, sl_price, trailing_stop_dist, activation_price,
+        trail_r, activation_r, limit_ttl_ms, time_stop_hours,
         risk_usd, sl_dist_pct, mode, bybit_env, status, created_at_ms, updated_at_ms,
         filled_at_ms, fill_price, cancel_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       order.id,
       order.orderLinkId,
       order.bybitOrderId,
       order.signalId,
+      sleeve,
       order.symbol,
       order.side,
       order.qty,
@@ -275,6 +329,10 @@ export class SqliteStoreV7 {
       order.slPrice,
       order.trailingStopDist,
       order.activationPrice,
+      trailR,
+      activationR,
+      limitTtlMs,
+      timeStopHours,
       order.riskUsd,
       order.slDistPct,
       order.mode,
@@ -327,6 +385,7 @@ export class SqliteStoreV7 {
     position: PositionRecord;
   }): void {
     this.runInTransaction(() => {
+      const parentOrder = this.getOrderByLinkId(params.orderLinkId);
       this.updateOrderStatus({
         orderLinkId: params.orderLinkId,
         status: 'FILLED',
@@ -335,7 +394,14 @@ export class SqliteStoreV7 {
         filledAtMs: params.filledAtMs,
         fillPrice: params.fillPrice,
       });
-      this.insertPosition(params.position);
+      const enrichedPosition: PositionRecord = {
+        ...params.position,
+        sleeve: params.position.sleeve ?? parentOrder?.sleeve ?? 'E1_PURE',
+        timeStopHours: params.position.timeStopHours ?? parentOrder?.timeStopHours ?? 140,
+        trailR: params.position.trailR ?? parentOrder?.trailR ?? 1.4,
+        activationR: params.position.activationR ?? parentOrder?.activationR ?? 0.4,
+      };
+      this.insertPosition(enrichedPosition);
     });
   }
 
@@ -343,11 +409,21 @@ export class SqliteStoreV7 {
     const rawEnv = typeof row.bybit_env === 'string' ? row.bybit_env : 'ALL';
     const bybitEnv: OrderRecord['bybitEnv'] =
       rawEnv === 'DEMO' || rawEnv === 'TESTNET' || rawEnv === 'MAINNET' ? rawEnv : 'ALL';
+    const rawTrailR = row.trail_r !== null && row.trail_r !== undefined ? Number(row.trail_r) : Number.NaN;
+    const rawActivationR =
+      row.activation_r !== null && row.activation_r !== undefined ? Number(row.activation_r) : Number.NaN;
+    const rawLimitTtlMs =
+      row.limit_ttl_ms !== null && row.limit_ttl_ms !== undefined ? Number(row.limit_ttl_ms) : Number.NaN;
+    const rawTimeStopHours =
+      row.time_stop_hours !== null && row.time_stop_hours !== undefined
+        ? Number(row.time_stop_hours)
+        : Number.NaN;
     return {
       id: String(row.id),
       orderLinkId: String(row.order_link_id),
       bybitOrderId: row.bybit_order_id === null ? null : String(row.bybit_order_id),
       signalId: String(row.signal_id),
+      sleeve: this.normalizeSleeve(row.sleeve),
       symbol: String(row.symbol),
       side: row.side as OrderRecord['side'],
       qty: Number(row.qty),
@@ -355,6 +431,11 @@ export class SqliteStoreV7 {
       slPrice: Number(row.sl_price),
       trailingStopDist: Number(row.trailing_stop_dist),
       activationPrice: Number(row.activation_price),
+      trailR: Number.isFinite(rawTrailR) && rawTrailR >= 0 ? rawTrailR : 1.4,
+      activationR: Number.isFinite(rawActivationR) && rawActivationR >= 0 ? rawActivationR : 0.4,
+      limitTtlMs: Number.isFinite(rawLimitTtlMs) && rawLimitTtlMs > 0 ? rawLimitTtlMs : 2_700_000,
+      timeStopHours:
+        Number.isFinite(rawTimeStopHours) && rawTimeStopHours > 0 ? rawTimeStopHours : 140,
       riskUsd: Number(row.risk_usd),
       slDistPct: Number(row.sl_dist_pct),
       mode: row.mode as ExecutionMode,
@@ -460,19 +541,39 @@ export class SqliteStoreV7 {
     }
 
     const envCol = position.mode === 'SHADOW' ? 'ALL' : (position.bybitEnv ?? 'ALL');
+    const sleeve = this.normalizeSleeve(position.sleeve);
+    const timeStopHours =
+      typeof position.timeStopHours === 'number' &&
+      Number.isFinite(position.timeStopHours) &&
+      position.timeStopHours > 0
+        ? position.timeStopHours
+        : 140;
+    const trailR =
+      typeof position.trailR === 'number' && Number.isFinite(position.trailR) && position.trailR >= 0
+        ? position.trailR
+        : 1.4;
+    const activationR =
+      typeof position.activationR === 'number' &&
+      Number.isFinite(position.activationR) &&
+      position.activationR >= 0
+        ? position.activationR
+        : 0.4;
+
     const stmt = this.db.prepare(`
       INSERT INTO positions (
-        id, order_link_id, signal_id, symbol, side, qty, entry_price, sl_price,
-        trailing_stop_dist, activation_price, risk_usd, sl_dist_pct, leverage,
+        id, order_link_id, signal_id, sleeve, symbol, side, qty, entry_price, sl_price,
+        trailing_stop_dist, activation_price, trail_r, activation_r, time_stop_hours,
+        risk_usd, sl_dist_pct, leverage,
         margin_mode, mode, bybit_env, status, opened_at_ms, closed_at_ms, exit_price,
         realised_pnl_usd, fees_usd, funding_usd, true_r, close_reason,
         hardware_stop_verified
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       position.id,
       position.orderLinkId,
       position.signalId,
+      sleeve,
       position.symbol,
       position.side,
       position.qty,
@@ -480,6 +581,9 @@ export class SqliteStoreV7 {
       position.slPrice,
       position.trailingStopDist,
       position.activationPrice,
+      trailR,
+      activationR,
+      timeStopHours,
       position.riskUsd,
       position.slDistPct,
       position.leverage,
@@ -553,10 +657,18 @@ export class SqliteStoreV7 {
     const rawEnv = typeof row.bybit_env === 'string' ? row.bybit_env : 'ALL';
     const bybitEnv: PositionRecord['bybitEnv'] =
       rawEnv === 'DEMO' || rawEnv === 'TESTNET' || rawEnv === 'MAINNET' ? rawEnv : 'ALL';
+    const rawTrailR = row.trail_r !== null && row.trail_r !== undefined ? Number(row.trail_r) : Number.NaN;
+    const rawActivationR =
+      row.activation_r !== null && row.activation_r !== undefined ? Number(row.activation_r) : Number.NaN;
+    const rawTimeStopHours =
+      row.time_stop_hours !== null && row.time_stop_hours !== undefined
+        ? Number(row.time_stop_hours)
+        : Number.NaN;
     return {
       id: String(row.id),
       orderLinkId: String(row.order_link_id),
       signalId: String(row.signal_id),
+      sleeve: this.normalizeSleeve(row.sleeve),
       symbol: String(row.symbol),
       side: row.side as PositionRecord['side'],
       qty: Number(row.qty),
@@ -564,6 +676,10 @@ export class SqliteStoreV7 {
       slPrice: Number(row.sl_price),
       trailingStopDist: Number(row.trailing_stop_dist),
       activationPrice: Number(row.activation_price),
+      trailR: Number.isFinite(rawTrailR) && rawTrailR >= 0 ? rawTrailR : 1.4,
+      activationR: Number.isFinite(rawActivationR) && rawActivationR >= 0 ? rawActivationR : 0.4,
+      timeStopHours:
+        Number.isFinite(rawTimeStopHours) && rawTimeStopHours > 0 ? rawTimeStopHours : 140,
       riskUsd: Number(row.risk_usd),
       slDistPct: Number(row.sl_dist_pct),
       leverage: Number(row.leverage),
@@ -853,6 +969,118 @@ export class SqliteStoreV7 {
       else if (r.status === 'CANCELLED' || r.status === 'REJECTED') cancelled += Number(r.cnt);
     }
     return { filled, expired, cancelled };
+  }
+
+  public getSleevePerfStats(
+    mode?: ExecutionMode,
+    bybitEnv?: BybitEnvironment
+  ): Record<SleeveId, SleevePerfStats> {
+    const envScope = this.normalizeEnvScope(mode, bybitEnv);
+    const whereSql =
+      mode && envScope
+        ? "WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL')"
+        : mode
+          ? 'WHERE mode = ?'
+          : '';
+    const args: string[] = mode && envScope ? [mode, envScope] : mode ? [mode] : [];
+
+    const posRows = this.db
+      .prepare(
+        `
+        SELECT
+          COALESCE(sleeve, 'E1_PURE') AS sleeve,
+          SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END) AS open_count,
+          SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END) AS closed_count,
+          SUM(
+            CASE
+              WHEN status = 'CLOSED' AND (COALESCE(realised_pnl_usd, 0) > 0 OR COALESCE(true_r, 0) > 0)
+              THEN 1 ELSE 0
+            END
+          ) AS win_count,
+          SUM(CASE WHEN status = 'CLOSED' THEN COALESCE(true_r, 0) ELSE 0 END) AS total_true_r,
+          SUM(CASE WHEN status = 'CLOSED' THEN COALESCE(realised_pnl_usd, 0) ELSE 0 END) AS realised_pnl_usd
+        FROM positions
+        ${whereSql}
+        GROUP BY COALESCE(sleeve, 'E1_PURE')
+        `
+      )
+      .all(...args) as Array<{
+      sleeve: string;
+      open_count: number;
+      closed_count: number;
+      win_count: number;
+      total_true_r: number;
+      realised_pnl_usd: number;
+    }>;
+
+    const ordRows = this.db
+      .prepare(
+        `
+        SELECT
+          COALESCE(sleeve, 'E1_PURE') AS sleeve,
+          SUM(CASE WHEN status = 'PENDING_LIMIT' THEN 1 ELSE 0 END) AS pending_count,
+          SUM(CASE WHEN status = 'FILLED' THEN 1 ELSE 0 END) AS filled_count,
+          SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired_count
+        FROM orders
+        ${whereSql}
+        GROUP BY COALESCE(sleeve, 'E1_PURE')
+        `
+      )
+      .all(...args) as Array<{
+      sleeve: string;
+      pending_count: number;
+      filled_count: number;
+      expired_count: number;
+    }>;
+
+    const makeEmpty = (sleeve: SleeveId): SleevePerfStats => ({
+      sleeve,
+      openCount: 0,
+      pendingCount: 0,
+      closedCount: 0,
+      winCount: 0,
+      winRatePct: null,
+      totalTrueR: 0,
+      realisedPnlUsd: 0,
+      filledOrdersCount: 0,
+      expiredOrdersCount: 0,
+      fillRatePct: null,
+    });
+
+    const stats: Record<SleeveId, SleevePerfStats> = {
+      E1_PURE: makeEmpty('E1_PURE'),
+      S4B_XSEC: makeEmpty('S4B_XSEC'),
+    };
+
+    for (const r of posRows) {
+      const s = stats[this.normalizeSleeve(r.sleeve)];
+      s.openCount += Number(r.open_count ?? 0);
+      s.closedCount += Number(r.closed_count ?? 0);
+      s.winCount += Number(r.win_count ?? 0);
+      s.totalTrueR += Number(r.total_true_r ?? 0);
+      s.realisedPnlUsd += Number(r.realised_pnl_usd ?? 0);
+    }
+
+    for (const r of ordRows) {
+      const s = stats[this.normalizeSleeve(r.sleeve)];
+      s.pendingCount += Number(r.pending_count ?? 0);
+      s.filledOrdersCount += Number(r.filled_count ?? 0);
+      s.expiredOrdersCount += Number(r.expired_count ?? 0);
+    }
+
+    const cleanZero = (val: number): number => (Object.is(val, -0) ? 0 : val);
+    for (const sleeve of ['E1_PURE', 'S4B_XSEC'] as const) {
+      const s = stats[sleeve];
+      s.winRatePct =
+        s.closedCount > 0 ? Number(((s.winCount / s.closedCount) * 100).toFixed(1)) : null;
+      s.totalTrueR = cleanZero(Number(s.totalTrueR.toFixed(3)));
+      s.realisedPnlUsd = cleanZero(Number(s.realisedPnlUsd.toFixed(4)));
+      const fillDenom = s.filledOrdersCount + s.expiredOrdersCount;
+      s.fillRatePct =
+        fillDenom > 0 ? Number(((s.filledOrdersCount / fillDenom) * 100).toFixed(1)) : null;
+    }
+
+    return stats;
   }
 
   public getRuntimeConfigOverrides(): Partial<RuntimeConfig> | null {

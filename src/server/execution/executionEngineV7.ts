@@ -13,6 +13,7 @@ import type {
   PureSignalV7,
   RuntimeConfig,
   SignalDirection,
+  SleeveId,
 } from '../../shared/types.ts';
 import { isLiveExecutionPermitted } from '../config/runtimeConfig.ts';
 import { APEX_V7_UNIVERSE, getInstrumentMinSpec, normalizeBybitSymbol } from '../config/universe.ts';
@@ -20,14 +21,17 @@ import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { computeCausalBreadthSnapshot, passesBreadthGate } from '../quant/breadthEngine.ts';
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
 import { FOUR_HOUR_MS, ONE_HOUR_MS, scanPureSensorV7 } from '../quant/pureSensorV7.ts';
+import { scanXsecLeaderV7 } from '../quant/xsecLeaderSensor.ts';
 import { BybitApiError, type BybitV5Client } from './bybitV5Client.ts';
 import {
   assertNeverWidenSl,
   buildV7OrderLinkId,
   checkForeignBotCollision,
+  computeDynamicRiskPct,
   computeOneShotSizing,
   computeZeroLiqLeverage,
   ensureIsolatedMarginFailClosed,
+  evaluateAdverseFundingVeto,
   evaluateSafe04,
   formatFixedDecimal,
   roundToTick,
@@ -66,6 +70,7 @@ export interface ScanCycleOptions {
   executeEntries?: boolean;
   bars1hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>;
   bars4hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>;
+  fundingRateBySymbol?: ReadonlyMap<string, number>;
   instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
   macroEvents?: readonly MacroEventEntry[];
   /**
@@ -79,6 +84,7 @@ export interface ScanCycleOptions {
 
 export interface OrderPlacementOutcome {
   signalId: string;
+  sleeve?: SleeveId;
   symbol: string;
   action: SignalDirection;
   placed: boolean;
@@ -356,8 +362,10 @@ function hasContiguousSpacing(bars: readonly OhlcvBar[], intervalMs: number): bo
 }
 
 /**
- * Deterministic Ranker:
- * (1) breadthAlignedShare desc -> (2) |wt1| depth desc -> (3) 30d dollar volume desc -> (4) symbol asc.
+ * Deterministic Dual-Sleeve Ranker:
+ * - `E1_PURE` is always prioritized ahead of `S4B_XSEC` when both fire at `00:00 UTC`.
+ * - Within `E1_PURE`: (1) breadthAlignedShare desc -> (2) |wt1| depth desc -> (3) 30d dollar volume desc -> (4) symbol asc.
+ * - Within `S4B_XSEC`: (1) |xsecScore ?? wt1| desc -> (2) 30d dollar volume desc -> (3) symbol asc.
  */
 export function rankCandidates(
   candidates: readonly PureSignalV7[],
@@ -367,16 +375,37 @@ export function rankCandidates(
   const mapped: RankedCandidate[] = candidates.map((signal) => ({
     signal,
     breadthAlignedShare: passesBreadthGate(breadth, signal.action, breadthMode).alignedShare,
-    absWt1: Math.abs(signal.wt1),
+    absWt1:
+      signal.sleeve === 'S4B_XSEC'
+        ? Math.abs(signal.xsecScore ?? signal.wt1)
+        : Math.abs(signal.wt1),
     volume30dUsd: signal.volume30dUsd,
   }));
 
+  const sleevePriority = (sig: PureSignalV7): number => (sig.sleeve === 'S4B_XSEC' ? 1 : 0);
+
   mapped.sort((a, b) => {
-    if (b.breadthAlignedShare !== a.breadthAlignedShare) {
-      return b.breadthAlignedShare - a.breadthAlignedShare;
+    const prioA = sleevePriority(a.signal);
+    const prioB = sleevePriority(b.signal);
+    if (prioA !== prioB) {
+      return prioA - prioB;
     }
-    if (b.absWt1 !== a.absWt1) {
-      return b.absWt1 - a.absWt1;
+    if (prioA === 0) {
+      if (b.breadthAlignedShare !== a.breadthAlignedShare) {
+        return b.breadthAlignedShare - a.breadthAlignedShare;
+      }
+      if (b.absWt1 !== a.absWt1) {
+        return b.absWt1 - a.absWt1;
+      }
+      if (b.volume30dUsd !== a.volume30dUsd) {
+        return b.volume30dUsd - a.volume30dUsd;
+      }
+      return a.signal.symbol.localeCompare(b.signal.symbol);
+    }
+    const absScoreA = Math.abs(a.signal.xsecScore ?? a.signal.wt1);
+    const absScoreB = Math.abs(b.signal.xsecScore ?? b.signal.wt1);
+    if (absScoreB !== absScoreA) {
+      return absScoreB - absScoreA;
     }
     if (b.volume30dUsd !== a.volume30dUsd) {
       return b.volume30dUsd - a.volume30dUsd;
@@ -437,6 +466,84 @@ export function checkPortfolioSlots(
   }
 
   return { allowed: true, reason: null, openCount, sameDirCount };
+}
+
+/**
+ * Dual-Sleeve Portfolio Slot Guard (Apex v7.1):
+ * Enforces BOTH global caps (`maxOpenSlots`/`maxSameDir`, or E1 solo caps when `s4bEnabled=false`)
+ * AND per-sleeve caps (`e1MaxSlots`/`e1MaxSameDir`, `s4bMaxSlots`/`s4bMaxSameDir`) plus 1-per-symbol uniqueness.
+ */
+export function checkDualSleevePortfolioSlots(params: {
+  openPositions: readonly Pick<PositionRecord, 'symbol' | 'side' | 'sleeve'>[];
+  pendingOrders: readonly Pick<OrderRecord, 'symbol' | 'side' | 'sleeve'>[];
+  symbol: string;
+  side: SignalDirection;
+  sleeve: SleeveId;
+  config: Pick<
+    RuntimeConfig,
+    | 's4bEnabled'
+    | 'maxOpenSlots'
+    | 'maxSameDir'
+    | 'e1MaxSlots'
+    | 'e1MaxSameDir'
+    | 's4bMaxSlots'
+    | 's4bMaxSameDir'
+  >;
+}): PortfolioSlotCheck {
+  const { openPositions, pendingOrders, symbol, side, sleeve, config } = params;
+  const effectiveGlobalMaxSlots = config.s4bEnabled
+    ? config.maxOpenSlots
+    : Math.min(config.maxOpenSlots, config.e1MaxSlots);
+  const effectiveGlobalMaxSameDir = config.s4bEnabled
+    ? config.maxSameDir
+    : Math.min(config.maxSameDir, config.e1MaxSameDir);
+
+  const globalCheck = checkPortfolioSlots(
+    openPositions,
+    pendingOrders,
+    symbol,
+    side,
+    effectiveGlobalMaxSlots,
+    effectiveGlobalMaxSameDir
+  );
+  if (!globalCheck.allowed) {
+    return globalCheck;
+  }
+
+  const sleeveMaxSlots =
+    sleeve === 'S4B_XSEC'
+      ? config.s4bEnabled
+        ? config.s4bMaxSlots
+        : 0
+      : config.e1MaxSlots;
+  const sleeveMaxSameDir =
+    sleeve === 'S4B_XSEC' ? config.s4bMaxSameDir : config.e1MaxSameDir;
+
+  const sleeveOpenCount =
+    openPositions.filter((p) => (p.sleeve ?? 'E1_PURE') === sleeve).length +
+    pendingOrders.filter((o) => (o.sleeve ?? 'E1_PURE') === sleeve).length;
+  const sleeveSameDirCount =
+    openPositions.filter((p) => (p.sleeve ?? 'E1_PURE') === sleeve && p.side === side).length +
+    pendingOrders.filter((o) => (o.sleeve ?? 'E1_PURE') === sleeve && o.side === side).length;
+
+  if (sleeveOpenCount >= sleeveMaxSlots) {
+    return {
+      allowed: false,
+      reason: `PORTFOLIO_GUARD: ${sleeve} max sleeve slots reached (${sleeveOpenCount}/${sleeveMaxSlots})`,
+      openCount: globalCheck.openCount,
+      sameDirCount: globalCheck.sameDirCount,
+    };
+  }
+  if (sleeveSameDirCount >= sleeveMaxSameDir) {
+    return {
+      allowed: false,
+      reason: `PORTFOLIO_GUARD: ${sleeve} max same-direction ${side} slots reached (${sleeveSameDirCount}/${sleeveMaxSameDir})`,
+      openCount: globalCheck.openCount,
+      sameDirCount: globalCheck.sameDirCount,
+    };
+  }
+
+  return globalCheck;
 }
 
 /**
@@ -872,6 +979,32 @@ export class ExecutionEngineV7 {
         },
       });
       for (const sig of found) {
+        allSignals.push({
+          ...sig,
+          sleeve: 'E1_PURE',
+        });
+      }
+    }
+
+    if (config.s4bEnabled) {
+      const s4bSignals = scanXsecLeaderV7({
+        bars1hBySymbol,
+        bars4hBySymbol,
+        breadth,
+        targetBarOpenTimeMs,
+        options: {
+          rebalanceUtcHour: config.s4bRebalanceUtcHour,
+          htfSuperTrendFactor: config.htfSuperTrendFactor,
+          htfSuperTrendAtrPeriod: config.htfSuperTrendAtrPeriod,
+          s4bMaxSlPct: config.s4bMaxSlPct,
+          limitTtlMs: config.s4bLimitTtlMs,
+          timeStopHours: config.s4bTimeStopHours,
+          trailR: config.s4bTrailR,
+          activationR: config.s4bActivationR,
+          includeRejected: true,
+        },
+      });
+      for (const sig of s4bSignals) {
         allSignals.push(sig);
       }
     }
@@ -896,13 +1029,57 @@ export class ExecutionEngineV7 {
         sig.entryTsMs <= nowMs
     );
 
-    const breadthEligible = freshSignals.filter(
-      (sig) => passesBreadthGate(breadth, sig.action, config.breadthMode).passes
+    const breadthEligible = freshSignals.filter((sig) =>
+      sig.sleeve === 'S4B_XSEC'
+        ? true
+        : passesBreadthGate(breadth, sig.action, config.breadthMode).passes
     );
-    const rankedCandidates = rankCandidates(breadthEligible, breadth, config.breadthMode);
 
     const ordersPlaced: OrderRecord[] = [];
     const outcomes: OrderPlacementOutcome[] = [];
+    const eligibleAfterFunding: PureSignalV7[] = [];
+
+    // GUARD-2 Rule #1: E1 Crowded-Funding Veto (NEVER applied to S4B_XSEC!)
+    for (const sig of breadthEligible) {
+      const sigSleeve: SleeveId = sig.sleeve ?? 'E1_PURE';
+      if (sigSleeve === 'E1_PURE' && config.e1AdverseFundingVetoBps > 0) {
+        let fundingRateDecimal = options.fundingRateBySymbol?.get(sig.symbol);
+        if (fundingRateDecimal === undefined) {
+          const bbo = await this.client.getTickerBbo(sig.symbol).catch(() => null);
+          fundingRateDecimal = bbo?.fundingRate;
+        }
+        const veto = evaluateAdverseFundingVeto({
+          side: sig.action,
+          fundingRateDecimal,
+          thresholdBps: config.e1AdverseFundingVetoBps,
+        });
+        if (veto.fundingRateBps !== null) {
+          sig.fundingRateBps = veto.fundingRateBps;
+        }
+        if (veto.blocked && veto.reason) {
+          sig.passesE1Pure = false;
+          if (!sig.rejectReasons.includes(veto.reason)) {
+            sig.rejectReasons.push(veto.reason);
+          }
+          this.store.upsertSignal(sig, nowMs);
+          outcomes.push({
+            signalId: sig.id,
+            sleeve: 'E1_PURE',
+            symbol: sig.symbol,
+            action: sig.action,
+            placed: false,
+            reason: veto.reason,
+          });
+          continue;
+        }
+        if (veto.fundingRateBps !== null) {
+          this.store.upsertSignal(sig, nowMs);
+        }
+      }
+      eligibleAfterFunding.push(sig);
+    }
+
+    const rankedCandidates = rankCandidates(eligibleAfterFunding, breadth, config.breadthMode);
 
     if (!executeEntries || rankedCandidates.length === 0) {
       return {
@@ -1135,6 +1312,7 @@ export class ExecutionEngineV7 {
 
     for (const candidate of rankedCandidates) {
       const sig = candidate.signal;
+      const sleeve: SleeveId = sig.sleeve ?? 'E1_PURE';
       const orderLinkId = buildV7OrderLinkId(sig.id);
       if (
         this.store.getOrderByLinkId(orderLinkId) ||
@@ -1142,6 +1320,7 @@ export class ExecutionEngineV7 {
       ) {
         outcomes.push({
           signalId: sig.id,
+          sleeve,
           symbol: sig.symbol,
           action: sig.action,
           placed: false,
@@ -1152,17 +1331,18 @@ export class ExecutionEngineV7 {
 
       const openPositions = this.store.getOpenPositions(config.executionMode, envScope);
       const pendingOrders = this.store.getPendingOrders(config.executionMode, envScope);
-      const slotCheck = checkPortfolioSlots(
+      const slotCheck = checkDualSleevePortfolioSlots({
         openPositions,
         pendingOrders,
-        sig.symbol,
-        sig.action,
-        config.maxOpenSlots,
-        config.maxSameDir
-      );
+        symbol: sig.symbol,
+        side: sig.action,
+        sleeve,
+        config,
+      });
       if (!slotCheck.allowed) {
         outcomes.push({
           signalId: sig.id,
+          sleeve,
           symbol: sig.symbol,
           action: sig.action,
           placed: false,
@@ -1181,6 +1361,8 @@ export class ExecutionEngineV7 {
           entryOrderType: config.entryOrderType,
           instrumentOverrides: options.instrumentOverrides,
           postOnlyVerifyDelayMs: options.postOnlyVerifyDelayMs,
+          marketVolRatio24v30d: breadth.marketVolRatio24v30d,
+          drawdownPct: safe04.drawdownPct,
         });
         outcomes.push(outcome);
         if (outcome.placed && outcome.order) {
@@ -1200,6 +1382,7 @@ export class ExecutionEngineV7 {
         warnings.push(`Order placement error for ${sig.symbol}: ${msg}`);
         outcomes.push({
           signalId: sig.id,
+          sleeve,
           symbol: sig.symbol,
           action: sig.action,
           placed: false,
@@ -1230,6 +1413,8 @@ export class ExecutionEngineV7 {
     config?: RuntimeConfig;
     instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
     postOnlyVerifyDelayMs?: number;
+    marketVolRatio24v30d?: number;
+    drawdownPct?: number;
   }): Promise<OrderPlacementOutcome> {
     return this.placeOneShotEntry({
       ...params,
@@ -1246,8 +1431,11 @@ export class ExecutionEngineV7 {
     entryOrderType?: EntryOrderType;
     instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
     postOnlyVerifyDelayMs?: number;
+    marketVolRatio24v30d?: number;
+    drawdownPct?: number;
   }): Promise<OrderPlacementOutcome> {
     const { signal, equityUsd } = params;
+    const sleeve: SleeveId = signal.sleeve ?? 'E1_PURE';
     const nowMs = params.nowMs ?? Date.now();
     const config = params.config ?? this.getConfig();
     const orderStyle: EntryOrderType = params.entryOrderType ?? config.entryOrderType ?? 'IOC_LIMIT';
@@ -1271,6 +1459,7 @@ export class ExecutionEngineV7 {
     ) {
       return {
         signalId: signal.id,
+        sleeve,
         symbol: signal.symbol,
         action: signal.action,
         placed: false,
@@ -1286,6 +1475,7 @@ export class ExecutionEngineV7 {
       ) {
         return {
           signalId: signal.id,
+          sleeve,
           symbol: signal.symbol,
           action: signal.action,
           placed: false,
@@ -1295,17 +1485,18 @@ export class ExecutionEngineV7 {
 
       const currentOpen = this.store.getOpenPositions(config.executionMode, envScope);
       const currentPending = this.store.getPendingOrders(config.executionMode, envScope);
-      const slotGuard = checkPortfolioSlots(
-        currentOpen,
-        currentPending,
-        signal.symbol,
-        signal.action,
-        config.maxOpenSlots,
-        config.maxSameDir
-      );
+      const slotGuard = checkDualSleevePortfolioSlots({
+        openPositions: currentOpen,
+        pendingOrders: currentPending,
+        symbol: signal.symbol,
+        side: signal.action,
+        sleeve,
+        config,
+      });
       if (!slotGuard.allowed) {
         return {
           signalId: signal.id,
+          sleeve,
           symbol: signal.symbol,
           action: signal.action,
           placed: false,
@@ -1325,10 +1516,20 @@ export class ExecutionEngineV7 {
       const slPrice = roundToTick(signal.swing16SlPrice, tickSize);
       const origSlDist = Math.abs(signalLimitPrice - slPrice);
 
+      const baseRiskPct = sleeve === 'S4B_XSEC' ? config.s4bRiskPct : config.riskPct;
+      const dynRisk = computeDynamicRiskPct({
+        baseRiskPct,
+        maxRiskPct: config.maxRiskPct,
+        volRatio24v30d: params.marketVolRatio24v30d,
+        inverseVolEnabled: config.inverseVolEnabled,
+        drawdownPct: params.drawdownPct,
+        cppiMode: config.cppiMode,
+      });
+
       // Baseline signal sizing: caps contract qty so adverse price drift NEVER inflates notional into a falling knife!
       const baseSignalSizing = computeOneShotSizing({
         equityUsd,
-        riskPct: config.riskPct,
+        riskPct: dynRisk.effectiveRiskPct,
         maxRiskPct: config.maxRiskPct,
         entryPrice: signalLimitPrice,
         slPrice,
@@ -1339,6 +1540,7 @@ export class ExecutionEngineV7 {
       if (!baseSignalSizing.ok) {
         return {
           signalId: signal.id,
+          sleeve,
           symbol: signal.symbol,
           action: signal.action,
           placed: false,
@@ -1359,7 +1561,7 @@ export class ExecutionEngineV7 {
       const recomputeCappedSizing = (candidatePrice: number) => {
         const raw = computeOneShotSizing({
           equityUsd,
-          riskPct: config.riskPct,
+          riskPct: dynRisk.effectiveRiskPct,
           maxRiskPct: config.maxRiskPct,
           entryPrice: candidatePrice,
           slPrice,
@@ -1407,6 +1609,7 @@ export class ExecutionEngineV7 {
           if (!iocRes.ok) {
             return {
               signalId: signal.id,
+              sleeve,
               symbol: signal.symbol,
               action: signal.action,
               placed: false,
@@ -1419,6 +1622,7 @@ export class ExecutionEngineV7 {
           if (!sized.ok) {
             return {
               signalId: signal.id,
+              sleeve,
               symbol: signal.symbol,
               action: signal.action,
               placed: false,
@@ -1483,6 +1687,7 @@ export class ExecutionEngineV7 {
               const reasonCode = statusItem.rejectReason || 'IOC_UNFILLED_WITHIN_SLIPPAGE_CAP';
               return {
                 signalId: signal.id,
+                sleeve,
                 symbol: signal.symbol,
                 action: signal.action,
                 placed: false,
@@ -1514,6 +1719,7 @@ export class ExecutionEngineV7 {
                 if (!clamped.ok) {
                   return {
                     signalId: signal.id,
+                    sleeve,
                     symbol: signal.symbol,
                     action: signal.action,
                     placed: false,
@@ -1530,6 +1736,7 @@ export class ExecutionEngineV7 {
             if (!sized.ok) {
               return {
                 signalId: signal.id,
+                sleeve,
                 symbol: signal.symbol,
                 action: signal.action,
                 placed: false,
@@ -1619,6 +1826,7 @@ export class ExecutionEngineV7 {
                   // Immediate exchange rejection (e.g. EC_InsufficientBalance) -> do NOT insert ghost PENDING_LIMIT!
                   return {
                     signalId: signal.id,
+                    sleeve,
                     symbol: signal.symbol,
                     action: signal.action,
                     placed: false,
@@ -1637,6 +1845,7 @@ export class ExecutionEngineV7 {
             if (attempt === maxPostOnlyAttempts - 1) {
               return {
                 signalId: signal.id,
+                sleeve,
                 symbol: signal.symbol,
                 action: signal.action,
                 placed: false,
@@ -1647,13 +1856,25 @@ export class ExecutionEngineV7 {
         }
       }
 
-      // Preserve structural Swing16 1.4R & 0.4R distances (never shrink Chandelier on adverse entry drift!)
+      const effectiveTrailR =
+        signal.trailROverride ?? (sleeve === 'S4B_XSEC' ? config.s4bTrailR : config.trailR);
+      const effectiveActivationR =
+        signal.activationROverride ??
+        (sleeve === 'S4B_XSEC' ? config.s4bActivationR : config.activationR);
+      const effectiveLimitTtlMs =
+        signal.limitTtlMsOverride ??
+        (sleeve === 'S4B_XSEC' ? config.s4bLimitTtlMs : config.limitTtlMs);
+      const effectiveTimeStopHours =
+        signal.timeStopHoursOverride ??
+        (sleeve === 'S4B_XSEC' ? config.s4bTimeStopHours : config.timeStopHours);
+
+      // Preserve structural Swing16 / ATR Chandelier distances (never shrink Chandelier on adverse entry drift!)
       const structuralSlDist = origSlDist > 0 ? origSlDist : Math.abs(limitPrice - slPrice);
-      const trailingStopDist = roundToTick(config.trailR * structuralSlDist, tickSize);
+      const trailingStopDist = roundToTick(effectiveTrailR * structuralSlDist, tickSize);
       const activationPrice = roundToTick(
         signal.action === 'LONG'
-          ? limitPrice + config.activationR * structuralSlDist
-          : limitPrice - config.activationR * structuralSlDist,
+          ? limitPrice + effectiveActivationR * structuralSlDist
+          : limitPrice - effectiveActivationR * structuralSlDist,
         tickSize
       );
 
@@ -1662,6 +1883,7 @@ export class ExecutionEngineV7 {
         orderLinkId: activeOrderLinkId,
         bybitOrderId,
         signalId: signal.id,
+        sleeve,
         symbol: signal.symbol,
         side: signal.action,
         qty: finalQty,
@@ -1669,6 +1891,10 @@ export class ExecutionEngineV7 {
         slPrice,
         trailingStopDist,
         activationPrice,
+        trailR: effectiveTrailR,
+        activationR: effectiveActivationR,
+        limitTtlMs: effectiveLimitTtlMs,
+        timeStopHours: effectiveTimeStopHours,
         riskUsd: finalRiskUsd,
         slDistPct: finalSlDistPct,
         mode: config.executionMode,
@@ -1685,10 +1911,11 @@ export class ExecutionEngineV7 {
 
       return {
         signalId: signal.id,
+        sleeve,
         symbol: signal.symbol,
         action: signal.action,
         placed: true,
-        reason: `Placed ${config.executionMode} ${orderStyle} @ ${formatFixedDecimal(limitPrice, tickSize)} (qty=${formatFixedDecimal(finalQty, instrument.qtyStep)}, risk=$${finalRiskUsd})`,
+        reason: `Placed ${config.executionMode} ${orderStyle} (${sleeve}) @ ${formatFixedDecimal(limitPrice, tickSize)} (qty=${formatFixedDecimal(finalQty, instrument.qtyStep)}, risk=$${finalRiskUsd})`,
         order,
       };
     });

@@ -11,6 +11,8 @@ import type {
   OhlcvBar,
   PositionRecord,
   RuntimeConfig,
+  SleeveId,
+  SleevePerfStats,
 } from '../../shared/types.ts';
 import { BybitV5DigitalTwin, type BybitV5DigitalTwinOptions } from './bybitV5DigitalTwin.ts';
 import { FormalInvariantOracle, type InvariantViolation } from './invariantOracle.ts';
@@ -88,6 +90,7 @@ export interface FullStackReplayResult {
   walletDbDriftUsd: number;
   violations: InvariantViolation[];
   closedPositions: PositionRecord[];
+  sleeveStats?: Record<SleeveId, SleevePerfStats>;
 }
 
 function binarySearchBarAtOrBefore(bars: readonly OhlcvBar[], openTimeMs: number): number {
@@ -231,6 +234,24 @@ export async function runFullStackReplay(
   const alignedStart = Math.ceil(opts.startMs / ONE_HOUR_MS) * ONE_HOUR_MS;
   const alignedEnd = Math.floor(opts.endMs / ONE_HOUR_MS) * ONE_HOUR_MS;
 
+  // Track latest causal funding rate per symbol (default +1.0 bp = 0.0001) across the replay timeline
+  const lastFundingBySymbol = new Map<string, number>();
+  for (const sym of symbols) {
+    let seedRate = 0.0001;
+    const symFunding = opts.fundingBySymbol?.get(sym);
+    if (symFunding) {
+      let bestTs = -Infinity;
+      for (const [ts, rate] of symFunding.entries()) {
+        if (ts <= alignedStart && ts > bestTs && Number.isFinite(rate)) {
+          bestTs = ts;
+          seedRate = rate;
+        }
+      }
+    }
+    lastFundingBySymbol.set(sym, seedRate);
+    twin.setFundingRate(sym, seedRate);
+  }
+
   try {
     for (let hourOpenMs = alignedStart; hourOpenMs <= alignedEnd; hourOpenMs += ONE_HOUR_MS) {
       twin.nowMs = hourOpenMs;
@@ -246,17 +267,23 @@ export async function runFullStackReplay(
         }
       }
 
-      // 2. Apply real 8h funding settlements on open live positions at hour boundary
-      if (config.executionMode === 'AUTO_LIVE' && twin.positions.size > 0 && opts.fundingBySymbol) {
-        for (const sym of Array.from(twin.positions.keys())) {
-          const rate = opts.fundingBySymbol.get(sym)?.get(hourOpenMs);
-          if (rate !== undefined && rate !== 0) {
-            twin.applyFundingRate(sym, rate, hourOpenMs);
+      // 2. Causally sync ticker fundingRate on Digital Twin for ALL symbols (even when flat!)
+      //    and apply real 8h funding settlements on open live positions at hour boundary
+      for (const sym of symbols) {
+        const hourRate = opts.fundingBySymbol?.get(sym)?.get(hourOpenMs);
+        if (hourRate !== undefined && Number.isFinite(hourRate)) {
+          lastFundingBySymbol.set(sym, hourRate);
+          twin.setFundingRate(sym, hourRate);
+          if (config.executionMode === 'AUTO_LIVE' && twin.positions.has(sym) && hourRate !== 0) {
+            twin.applyFundingRate(sym, hourRate, hourOpenMs);
           }
+        } else {
+          const currentRate = lastFundingBySymbol.get(sym) ?? 0.0001;
+          twin.setFundingRate(sym, currentRate);
         }
       }
 
-      // 3. At XX:00:03 UTC: Reconcile closed-1h-bar BAR_1H_MARK Chandelier ratchets & 140h Time-Stops BEFORE new scan!
+      // 3. At XX:00:03 UTC: Reconcile closed-1h-bar BAR_1H_MARK Chandelier ratchets & Time-Stops BEFORE new scan!
       twin.nowMs = hourOpenMs + 3_000;
       const activeForMorningRec = new Set<string>([
         ...store.getOpenPositions(config.executionMode, config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined).map((p) => p.symbol),
@@ -273,7 +300,14 @@ export async function runFullStackReplay(
       }
 
       // 4. At XX:00:05 UTC: Run the actual production Hourly Scan Cycle!
-      const shouldRunScan = !opts.activeSignalHours || opts.activeSignalHours.has(hourOpenMs);
+      //    Ensure S4B rebalance UTC hour always runs when s4bEnabled even if activeSignalHours is specified.
+      const isS4bRebalanceHour =
+        config.s4bEnabled &&
+        new Date(hourOpenMs).getUTCHours() === config.s4bRebalanceUtcHour;
+      const shouldRunScan =
+        !opts.activeSignalHours ||
+        opts.activeSignalHours.has(hourOpenMs) ||
+        isS4bRebalanceHour;
       if (shouldRunScan) {
         twin.nowMs = hourOpenMs + 5_000;
         let direct1h: Map<string, readonly OhlcvBar[]> | undefined;
@@ -329,7 +363,35 @@ export async function runFullStackReplay(
         }
       }
 
-      // 6. Step intrabar OHLC progression across active symbols (`XX:00:15 .. XX:35:00`)
+      // 5b. At XX:00:30 UTC: Expire any multi-hour TTL pending orders (e.g. S4B 120m placed 2h prior at 00:00:05)
+      //     BEFORE stepping the new hour's intrabar range so they cannot leak into a 3rd hour!
+      const envScopeLoop = config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+      const expiringAtBoundary = store.getPendingOrders(config.executionMode, envScopeLoop).filter((o) => {
+        const orderTtlMs =
+          o.limitTtlMs ?? (o.sleeve === 'S4B_XSEC' ? config.s4bLimitTtlMs : config.limitTtlMs);
+        return hourOpenMs + 30_000 - o.createdAtMs >= orderTtlMs;
+      });
+      if (expiringAtBoundary.length > 0) {
+        twin.nowMs = hourOpenMs + 30_000;
+        const expiringSyms = new Set<string>(expiringAtBoundary.map((o) => o.symbol));
+        await watchdog.reconcileOnce({
+          nowMs: twin.nowMs,
+          bars1hBySymbol: buildVisibleBarsMap(expiringSyms, twin.nowMs, 'OPEN'),
+          instrumentOverrides: opts.instruments,
+        });
+        if (config.executionMode === 'AUTO_LIVE') {
+          oracle.assertPostReconcileInvariants({
+            twin,
+            store,
+            watchdog,
+            config,
+            initialEquityUsd,
+            alertTimestampsByKey,
+          });
+        }
+      }
+
+      // 6. Step intrabar OHLC progression across active symbols (`XX:00:30 .. XX:35:00`)
       const activeIntrabar = new Set<string>([
         ...store
           .getOpenPositions(
@@ -516,6 +578,7 @@ export async function runFullStackReplay(
     const fillDenom = orderStats.filled + orderStats.expired;
     const fillRatePct =
       fillDenom > 0 ? Number(((orderStats.filled / fillDenom) * 100).toFixed(1)) : null;
+    const sleeveStats = store.getSleevePerfStats(config.executionMode, envScope);
 
     return {
       mode: config.executionMode,
@@ -537,6 +600,7 @@ export async function runFullStackReplay(
       walletDbDriftUsd,
       violations: [...oracle.violations],
       closedPositions,
+      sleeveStats,
     };
   } finally {
     store.close();

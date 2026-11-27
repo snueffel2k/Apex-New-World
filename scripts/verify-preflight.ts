@@ -24,20 +24,35 @@ async function runPreflight(): Promise<void> {
   const checks: CheckItem[] = [];
 
   console.log('====================================================================');
-  console.log(' APEX v7.0 ZERO-UPSIE GATE 5 — LIVE BYBIT V5 PRE-FLIGHT PROBE');
+  console.log(' APEX v7.1 ZERO-UPSIE GATE 5 — LIVE BYBIT V5 PRE-FLIGHT PROBE');
   console.log('====================================================================');
 
   const bybitEnv = resolveBybitEnvironment(process.env);
   const config = loadRuntimeConfigFromEnv(process.env);
   const livePermitted = isLiveExecutionPermitted(process.env);
 
+  const maxSleeveRiskPct = config.s4bEnabled
+    ? Math.max(config.riskPct, config.s4bRiskPct)
+    : config.riskPct;
+  const dualSleeveRiskElevated =
+    config.s4bEnabled &&
+    config.maxEquityDdPct <= 25.0 &&
+    ((config.cppiMode === 'OFF' && maxSleeveRiskPct >= 1.0) ||
+      (config.cppiMode === 'STD' && maxSleeveRiskPct > 1.5));
+  const soloRiskElevated =
+    !config.s4bEnabled && config.maxEquityDdPct <= 25.0 && config.riskPct >= 1.8;
+  const riskBoundsOk = !dualSleeveRiskElevated && !soloRiskElevated;
+
+  const configSummary = `BYBIT_ENV=${bybitEnv}, mode=${config.executionMode}, entry=${config.entryOrderType}, chandelier=${config.chandelierMode}, riskPct=${config.riskPct}%, s4b=${config.s4bEnabled}, s4bRisk=${config.s4bRiskPct}%, invVol=${config.inverseVolEnabled}, cppi=${config.cppiMode}, guard2=(fund>=${config.e1AdverseFundingVetoBps}bp, s4bSL<=${config.s4bMaxSlPct}%)`;
+
   checks.push({
     gate: 'ENV & Risk Bounds',
-    ok: config.riskPct <= 1.8 || config.maxEquityDdPct > 25,
-    detail:
-      config.riskPct <= 1.8
-        ? `BYBIT_ENV=${bybitEnv}, mode=${config.executionMode}, entry=${config.entryOrderType}, chandelier=${config.chandelierMode}, riskPct=${config.riskPct}%`
-        : `riskPct=${config.riskPct}% risks tripping 25% SAFE-04 Kill-Switch (recommended: 0.75%..1.5%)`,
+    ok: riskBoundsOk,
+    detail: riskBoundsOk
+      ? configSummary
+      : dualSleeveRiskElevated
+        ? `${configSummary} | WARN: Dual-Sleeve maxRisk=${maxSleeveRiskPct}% with cppi=${config.cppiMode} elevates 25% SAFE-04 kill-switch risk (recommended: 0.75% Balanced or CPPI=STD <= 1.5%)`
+        : `${configSummary} | WARN: Solo E1 riskPct=${config.riskPct}% risks tripping 25% SAFE-04 Kill-Switch (recommended: 0.75%..1.5%)`,
     fatal: false,
   });
 

@@ -2,6 +2,7 @@ import type {
   BreadthMode,
   BybitEnvironment,
   ChandelierMode,
+  CppiMode,
   EntryOrderType,
   ExecutionMode,
   RuntimeConfig,
@@ -14,15 +15,30 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   entryOrderType: 'POST_ONLY',
   maxEntrySlippageBps: 15,
   chandelierMode: 'BYBIT_LASTPRICE_TICK',
-  riskPct: 1.0,
+  riskPct: 0.75,
+  s4bRiskPct: 0.75,
   maxRiskPct: 2.5,
   breadthMode: 'ALL40_40PCT',
-  maxOpenSlots: 3,
-  maxSameDir: 2,
+  s4bEnabled: true,
+  s4bRebalanceUtcHour: 0,
+  maxOpenSlots: 5,
+  maxSameDir: 3,
+  e1MaxSlots: 3,
+  e1MaxSameDir: 2,
+  s4bMaxSlots: 2,
+  s4bMaxSameDir: 2,
   limitTtlMs: 45 * 60_000,
+  s4bLimitTtlMs: 120 * 60_000,
   timeStopHours: 140,
+  s4bTimeStopHours: 120,
   trailR: 1.4,
   activationR: 0.4,
+  s4bTrailR: 1.6,
+  s4bActivationR: 0.6,
+  inverseVolEnabled: true,
+  cppiMode: 'OFF',
+  e1AdverseFundingVetoBps: 2.0,
+  s4bMaxSlPct: 4.5,
   rolling24hLossCapR: -4.0,
   maxEquityDdPct: 25.0,
   htfSuperTrendFactor: 2.5,
@@ -47,6 +63,30 @@ export function clampHtfSuperTrendFactor(val: number): number {
 export function clampHtfAdxThreshold(val: number): number {
   if (!Number.isFinite(val) || val < 0) return DEFAULT_RUNTIME_CONFIG.htfAdxThreshold;
   return Math.max(0, Math.min(60, val));
+}
+
+export function clampAdverseFundingVetoBps(val: number): number {
+  if (!Number.isFinite(val) || val < 0) return DEFAULT_RUNTIME_CONFIG.e1AdverseFundingVetoBps;
+  if (val === 0) return 0; // Explicitly disabled
+  return Math.max(0.5, Math.min(25.0, Number(val.toFixed(2))));
+}
+
+export function clampS4bMaxSlPct(val: number): number {
+  if (!Number.isFinite(val) || val < 0) return DEFAULT_RUNTIME_CONFIG.s4bMaxSlPct;
+  if (val === 0) return 0; // Explicitly disabled
+  return Math.max(2.0, Math.min(8.0, Number(val.toFixed(2))));
+}
+
+export function clampS4bRebalanceUtcHour(val: number): number {
+  if (!Number.isFinite(val)) return DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour;
+  return Math.max(0, Math.min(23, Math.floor(val)));
+}
+
+export function normalizeCppiMode(val: unknown): CppiMode {
+  if (typeof val === 'string' && val.trim().toUpperCase() === 'STD') {
+    return 'STD';
+  }
+  return 'OFF';
 }
 
 function parseBooleanEnv(val: string | undefined, fallback: boolean): boolean {
@@ -127,6 +167,25 @@ export function loadRuntimeConfigFromEnv(
 
   const maxRiskPct = DEFAULT_RUNTIME_CONFIG.maxRiskPct;
   const riskPct = clampRiskPct(parseNumberEnv(env.RISK_PCT, DEFAULT_RUNTIME_CONFIG.riskPct), maxRiskPct);
+  const s4bRiskPct = clampRiskPct(
+    parseNumberEnv(env.S4B_RISK_PCT, DEFAULT_RUNTIME_CONFIG.s4bRiskPct),
+    maxRiskPct
+  );
+  const s4bEnabled = parseBooleanEnv(env.S4B_ENABLED, DEFAULT_RUNTIME_CONFIG.s4bEnabled);
+  const s4bRebalanceUtcHour = clampS4bRebalanceUtcHour(
+    parseNumberEnv(env.S4B_REBALANCE_UTC_HOUR, DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour)
+  );
+  const inverseVolEnabled = parseBooleanEnv(
+    env.INVERSE_VOL_ENABLED,
+    DEFAULT_RUNTIME_CONFIG.inverseVolEnabled
+  );
+  const cppiMode = normalizeCppiMode(env.CPPI_MODE ?? DEFAULT_RUNTIME_CONFIG.cppiMode);
+  const e1AdverseFundingVetoBps = clampAdverseFundingVetoBps(
+    parseNumberEnv(env.E1_ADVERSE_FUNDING_VETO_BPS, DEFAULT_RUNTIME_CONFIG.e1AdverseFundingVetoBps)
+  );
+  const s4bMaxSlPct = clampS4bMaxSlPct(
+    parseNumberEnv(env.S4B_MAX_SL_PCT, DEFAULT_RUNTIME_CONFIG.s4bMaxSlPct)
+  );
 
   const shadowEquityUsd = Math.max(
     100,
@@ -152,6 +211,13 @@ export function loadRuntimeConfigFromEnv(
     maxEntrySlippageBps,
     chandelierMode,
     riskPct,
+    s4bRiskPct,
+    s4bEnabled,
+    s4bRebalanceUtcHour,
+    inverseVolEnabled,
+    cppiMode,
+    e1AdverseFundingVetoBps,
+    s4bMaxSlPct,
     breadthMode,
     shadowEquityUsd,
     htfSuperTrendFactor,

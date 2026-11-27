@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { createApexV7Server } from '../server.ts';
@@ -148,15 +151,17 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Health & State (exposes bybitEnvironment, real isolatedMarginVerified=false for REGULAR_MARGIN)
+    // 1. Health & State (exposes version 7.1.0, bybitEnvironment, v7.1 Dual-Sleeve defaults, real isolatedMarginVerified=false for REGULAR_MARGIN)
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as {
       ok: boolean;
+      version: string;
       executionMode: string;
       bybitEnvironment: string;
     };
     assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.version, '7.1.0');
     assert.equal(healthJson.executionMode, 'SHADOW');
     assert.equal(healthJson.bybitEnvironment, 'DEMO');
 
@@ -164,11 +169,39 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
     assert.equal(stateRes.status, 200);
     const stateJson = (await stateRes.json()) as {
       ok: boolean;
-      config: { riskPct: number; bybitEnvironment: string; liveExecutionPermitted: boolean };
+      config: {
+        riskPct: number;
+        s4bEnabled: boolean;
+        s4bRiskPct: number;
+        maxOpenSlots: number;
+        maxSameDir: number;
+        e1MaxSlots: number;
+        e1MaxSameDir: number;
+        s4bMaxSlots: number;
+        s4bMaxSameDir: number;
+        inverseVolEnabled: boolean;
+        cppiMode: string;
+        e1AdverseFundingVetoBps: number;
+        s4bMaxSlPct: number;
+        bybitEnvironment: string;
+        liveExecutionPermitted: boolean;
+      };
       safety: { isolatedMarginVerified: boolean; foreignBotDetected: boolean };
     };
     assert.equal(stateJson.ok, true);
-    assert.equal(stateJson.config.riskPct, 1.0);
+    assert.equal(stateJson.config.riskPct, 0.75);
+    assert.equal(stateJson.config.s4bEnabled, true);
+    assert.equal(stateJson.config.s4bRiskPct, 0.75);
+    assert.equal(stateJson.config.maxOpenSlots, 5);
+    assert.equal(stateJson.config.maxSameDir, 3);
+    assert.equal(stateJson.config.e1MaxSlots, 3);
+    assert.equal(stateJson.config.e1MaxSameDir, 2);
+    assert.equal(stateJson.config.s4bMaxSlots, 2);
+    assert.equal(stateJson.config.s4bMaxSameDir, 2);
+    assert.equal(stateJson.config.inverseVolEnabled, true);
+    assert.equal(stateJson.config.cppiMode, 'OFF');
+    assert.equal(stateJson.config.e1AdverseFundingVetoBps, 2.0);
+    assert.equal(stateJson.config.s4bMaxSlPct, 4.5);
     assert.equal(stateJson.config.bybitEnvironment, 'DEMO');
     assert.equal(stateJson.config.liveExecutionPermitted, true);
     assert.equal(stateJson.safety.foreignBotDetected, true);
@@ -218,7 +251,94 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
     assert.ok(setCookie && setCookie.includes('apex_v7_owner='));
     const cookiePair = setCookie.split(';')[0];
 
-    // 4. Config clamps riskPct > 2.5% down to 2.5% and updates breadthMode
+    // 4. Config clamps v7.1 controls (upper/lower bounds + explicit 0 disable) and persists across /api/state
+    const cfgUpperClamp = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({
+        riskPct: 9.0,
+        s4bEnabled: false,
+        s4bRiskPct: 8.5,
+        inverseVolEnabled: false,
+        cppiMode: 'STD',
+        e1AdverseFundingVetoBps: 99.0,
+        s4bMaxSlPct: 12.0,
+        breadthMode: 'MAJ10_50PCT',
+      }),
+    });
+    assert.equal(cfgUpperClamp.status, 200);
+    const cfgUpperJson = (await cfgUpperClamp.json()) as {
+      ok: boolean;
+      config: {
+        riskPct: number;
+        s4bEnabled: boolean;
+        s4bRiskPct: number;
+        inverseVolEnabled: boolean;
+        cppiMode: string;
+        e1AdverseFundingVetoBps: number;
+        s4bMaxSlPct: number;
+        breadthMode: string;
+      };
+    };
+    assert.equal(cfgUpperJson.config.riskPct, 2.5);
+    assert.equal(cfgUpperJson.config.s4bEnabled, false);
+    assert.equal(cfgUpperJson.config.s4bRiskPct, 2.5);
+    assert.equal(cfgUpperJson.config.inverseVolEnabled, false);
+    assert.equal(cfgUpperJson.config.cppiMode, 'STD');
+    assert.equal(cfgUpperJson.config.e1AdverseFundingVetoBps, 25.0);
+    assert.equal(cfgUpperJson.config.s4bMaxSlPct, 8.0);
+    assert.equal(cfgUpperJson.config.breadthMode, 'MAJ10_50PCT');
+
+    // Verify lower clamping & explicit 0 disable
+    const cfgLowerClamp = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({
+        s4bRiskPct: 0.01,
+        e1AdverseFundingVetoBps: 0.1,
+        s4bMaxSlPct: 1.0,
+      }),
+    });
+    assert.equal(cfgLowerClamp.status, 200);
+    const cfgLowerJson = (await cfgLowerClamp.json()) as {
+      config: { s4bRiskPct: number; e1AdverseFundingVetoBps: number; s4bMaxSlPct: number };
+    };
+    assert.equal(cfgLowerJson.config.s4bRiskPct, 0.1);
+    assert.equal(cfgLowerJson.config.e1AdverseFundingVetoBps, 0.5);
+    assert.equal(cfgLowerJson.config.s4bMaxSlPct, 2.0);
+
+    const cfgDisableGuards = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({
+        s4bEnabled: true,
+        s4bRiskPct: 1.1,
+        inverseVolEnabled: false,
+        cppiMode: 'STD',
+        e1AdverseFundingVetoBps: 0,
+        s4bMaxSlPct: 0,
+      }),
+    });
+    assert.equal(cfgDisableGuards.status, 200);
+    const cfgDisableJson = (await cfgDisableGuards.json()) as {
+      config: { e1AdverseFundingVetoBps: number; s4bMaxSlPct: number };
+    };
+    assert.equal(cfgDisableJson.config.e1AdverseFundingVetoBps, 0);
+    assert.equal(cfgDisableJson.config.s4bMaxSlPct, 0);
+
+    // Apply custom v7.1 values and verify persistence in GET /api/state + SQLite kv overrides
     const cfgUpdate = await fetch(`${baseUrl}/api/config`, {
       method: 'POST',
       headers: {
@@ -226,15 +346,49 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
         Cookie: cookiePair,
         Origin: baseUrl,
       },
-      body: JSON.stringify({ riskPct: 9.0, breadthMode: 'MAJ10_50PCT' }),
+      body: JSON.stringify({
+        riskPct: 1.25,
+        s4bEnabled: false,
+        s4bRiskPct: 0.9,
+        inverseVolEnabled: false,
+        cppiMode: 'STD',
+        e1AdverseFundingVetoBps: 3.25,
+        s4bMaxSlPct: 5.5,
+        breadthMode: 'MAJ10_50PCT',
+      }),
     });
     assert.equal(cfgUpdate.status, 200);
-    const cfgJson = (await cfgUpdate.json()) as {
-      ok: boolean;
-      config: { riskPct: number; breadthMode: string };
+
+    const stateAfterCfgRes = await fetch(`${baseUrl}/api/state`);
+    assert.equal(stateAfterCfgRes.status, 200);
+    const stateAfterCfg = (await stateAfterCfgRes.json()) as {
+      config: {
+        riskPct: number;
+        s4bEnabled: boolean;
+        s4bRiskPct: number;
+        inverseVolEnabled: boolean;
+        cppiMode: string;
+        e1AdverseFundingVetoBps: number;
+        s4bMaxSlPct: number;
+        breadthMode: string;
+      };
     };
-    assert.equal(cfgJson.config.riskPct, 2.5);
-    assert.equal(cfgJson.config.breadthMode, 'MAJ10_50PCT');
+    assert.equal(stateAfterCfg.config.riskPct, 1.25);
+    assert.equal(stateAfterCfg.config.s4bEnabled, false);
+    assert.equal(stateAfterCfg.config.s4bRiskPct, 0.9);
+    assert.equal(stateAfterCfg.config.inverseVolEnabled, false);
+    assert.equal(stateAfterCfg.config.cppiMode, 'STD');
+    assert.equal(stateAfterCfg.config.e1AdverseFundingVetoBps, 3.25);
+    assert.equal(stateAfterCfg.config.s4bMaxSlPct, 5.5);
+    assert.equal(stateAfterCfg.config.breadthMode, 'MAJ10_50PCT');
+
+    const savedOverrides = srv.store.getRuntimeConfigOverrides();
+    assert.equal(savedOverrides?.s4bEnabled, false);
+    assert.equal(savedOverrides?.s4bRiskPct, 0.9);
+    assert.equal(savedOverrides?.inverseVolEnabled, false);
+    assert.equal(savedOverrides?.cppiMode, 'STD');
+    assert.equal(savedOverrides?.e1AdverseFundingVetoBps, 3.25);
+    assert.equal(savedOverrides?.s4bMaxSlPct, 5.5);
 
     // 5. Foreign-bot collision blocks AUTO_LIVE with 409
     const blockedLive = await fetch(`${baseUrl}/api/config`, {
@@ -396,5 +550,79 @@ test('API auth enforces Google Authenticator TOTP 2FA when OWNER_TOTP_SECRET is 
     assert.equal(replayLogin.status, 401);
   } finally {
     await srv.shutdown();
+  }
+});
+
+test('POST /api/config v7.1 controls persist across full SQLite server restart', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-v71-api-cfg-'));
+  const dbPath = path.join(tmpDir, 'apex_v71.sqlite');
+  const commonOpts = {
+    dbPath,
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+    getOwnerPin: () => '99887766',
+    getVaultSecret: () => 'super-strong-test-vault-secret-123456',
+    env: { NODE_ENV: 'production', BYBIT_ENV: 'DEMO' },
+  };
+
+  try {
+    const srv1 = await createApexV7Server({ ...commonOpts, client: makeMockBybitClient() });
+    const http1 = await srv1.start(0);
+    const url1 = `http://127.0.0.1:${(http1.address() as AddressInfo).port}`;
+    try {
+      const loginRes = await fetch(`${url1}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '99887766' }),
+      });
+      const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+      const postRes = await fetch(`${url1}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: url1 },
+        body: JSON.stringify({
+          riskPct: 1.0,
+          s4bEnabled: false,
+          s4bRiskPct: 0.6,
+          inverseVolEnabled: false,
+          cppiMode: 'STD',
+          e1AdverseFundingVetoBps: 4.25,
+          s4bMaxSlPct: 5.25,
+        }),
+      });
+      assert.equal(postRes.status, 200);
+    } finally {
+      await srv1.shutdown();
+    }
+
+    const srv2 = await createApexV7Server({ ...commonOpts, client: makeMockBybitClient() });
+    const http2 = await srv2.start(0);
+    const url2 = `http://127.0.0.1:${(http2.address() as AddressInfo).port}`;
+    try {
+      const stateRes = await fetch(`${url2}/api/state`);
+      assert.equal(stateRes.status, 200);
+      const stateJson = (await stateRes.json()) as {
+        config: {
+          riskPct: number;
+          s4bEnabled: boolean;
+          s4bRiskPct: number;
+          inverseVolEnabled: boolean;
+          cppiMode: string;
+          e1AdverseFundingVetoBps: number;
+          s4bMaxSlPct: number;
+        };
+      };
+      assert.equal(stateJson.config.riskPct, 1.0);
+      assert.equal(stateJson.config.s4bEnabled, false);
+      assert.equal(stateJson.config.s4bRiskPct, 0.6);
+      assert.equal(stateJson.config.inverseVolEnabled, false);
+      assert.equal(stateJson.config.cppiMode, 'STD');
+      assert.equal(stateJson.config.e1AdverseFundingVetoBps, 4.25);
+      assert.equal(stateJson.config.s4bMaxSlPct, 5.25);
+    } finally {
+      await srv2.shutdown();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

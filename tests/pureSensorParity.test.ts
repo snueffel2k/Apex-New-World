@@ -4,11 +4,16 @@ import assert from 'node:assert/strict';
 import type { OhlcvBar } from '../src/shared/types.ts';
 import { APEX_V7_UNIVERSE, MAJ10_SYMBOLS } from '../src/server/config/universe.ts';
 import {
+  clampAdverseFundingVetoBps,
   clampHtfAdxThreshold,
   clampHtfSuperTrendFactor,
   clampRiskPct,
+  clampS4bMaxSlPct,
+  clampS4bRebalanceUtcHour,
+  DEFAULT_RUNTIME_CONFIG,
   isLiveExecutionPermitted,
   loadRuntimeConfigFromEnv,
+  normalizeCppiMode,
   resolveBybitEnvironment,
 } from '../src/server/config/runtimeConfig.ts';
 import {
@@ -83,19 +88,58 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
     assert.ok(APEX_V7_UNIVERSE.includes(sym), `MAJ10 symbol ${sym} missing from APEX_V7_UNIVERSE`);
   }
 
+  // Verify DEFAULT_RUNTIME_CONFIG directly matches v7.1 Dual-Sleeve + GUARD-2 specification
+  assert.equal(DEFAULT_RUNTIME_CONFIG.riskPct, 0.75);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bRiskPct, 0.75);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.maxRiskPct, 2.5);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.maxOpenSlots, 5);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.maxSameDir, 3);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.e1MaxSlots, 3);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.e1MaxSameDir, 2);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bMaxSlots, 2);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bMaxSameDir, 2);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bEnabled, true);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour, 0);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.limitTtlMs, 45 * 60_000);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bLimitTtlMs, 120 * 60_000);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.timeStopHours, 140);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bTimeStopHours, 120);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.trailR, 1.4);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.activationR, 0.4);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bTrailR, 1.6);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bActivationR, 0.6);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.inverseVolEnabled, true);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.cppiMode, 'OFF');
+  assert.equal(DEFAULT_RUNTIME_CONFIG.e1AdverseFundingVetoBps, 2.0);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bMaxSlPct, 4.5);
+
   const cfg = loadRuntimeConfigFromEnv({});
   assert.equal(cfg.executionMode, 'SHADOW');
   assert.equal(cfg.liveExecutionPermitted, false);
   assert.equal(cfg.bybitEnvironment, 'TESTNET');
-  assert.equal(cfg.riskPct, 1.0);
+  assert.equal(cfg.riskPct, 0.75);
+  assert.equal(cfg.s4bRiskPct, 0.75);
   assert.equal(cfg.maxRiskPct, 2.5);
   assert.equal(cfg.breadthMode, 'ALL40_40PCT');
-  assert.equal(cfg.maxOpenSlots, 3);
-  assert.equal(cfg.maxSameDir, 2);
+  assert.equal(cfg.s4bEnabled, true);
+  assert.equal(cfg.maxOpenSlots, 5);
+  assert.equal(cfg.maxSameDir, 3);
+  assert.equal(cfg.e1MaxSlots, 3);
+  assert.equal(cfg.e1MaxSameDir, 2);
+  assert.equal(cfg.s4bMaxSlots, 2);
+  assert.equal(cfg.s4bMaxSameDir, 2);
   assert.equal(cfg.limitTtlMs, 45 * 60_000);
+  assert.equal(cfg.s4bLimitTtlMs, 120 * 60_000);
   assert.equal(cfg.timeStopHours, 140);
+  assert.equal(cfg.s4bTimeStopHours, 120);
   assert.equal(cfg.trailR, 1.4);
   assert.equal(cfg.activationR, 0.4);
+  assert.equal(cfg.s4bTrailR, 1.6);
+  assert.equal(cfg.s4bActivationR, 0.6);
+  assert.equal(cfg.inverseVolEnabled, true);
+  assert.equal(cfg.cppiMode, 'OFF');
+  assert.equal(cfg.e1AdverseFundingVetoBps, 2.0);
+  assert.equal(cfg.s4bMaxSlPct, 4.5);
   assert.equal(cfg.rolling24hLossCapR, -4.0);
   assert.equal(cfg.maxEquityDdPct, 25.0);
   assert.equal(cfg.htfSuperTrendFactor, 2.5);
@@ -126,10 +170,22 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
     EXECUTION_MODE: 'AUTO_LIVE',
     ALLOW_DEV_LIVE_TRADING: 'false',
     BYBIT_ENV: 'DEMO',
+    S4B_ENABLED: 'false',
+    S4B_RISK_PCT: '1.1',
+    INVERSE_VOL_ENABLED: 'false',
+    CPPI_MODE: 'STD',
+    E1_ADVERSE_FUNDING_VETO_BPS: '3.5',
+    S4B_MAX_SL_PCT: '5.0',
   });
   assert.equal(prodAllowed.executionMode, 'AUTO_LIVE');
   assert.equal(prodAllowed.liveExecutionPermitted, true);
   assert.equal(prodAllowed.bybitEnvironment, 'DEMO');
+  assert.equal(prodAllowed.s4bEnabled, false);
+  assert.equal(prodAllowed.s4bRiskPct, 1.1);
+  assert.equal(prodAllowed.inverseVolEnabled, false);
+  assert.equal(prodAllowed.cppiMode, 'STD');
+  assert.equal(prodAllowed.e1AdverseFundingVetoBps, 3.5);
+  assert.equal(prodAllowed.s4bMaxSlPct, 5.0);
 
   assert.equal(clampRiskPct(5.0), 2.5);
   assert.equal(clampRiskPct(0.01), 0.1);
@@ -137,6 +193,16 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(clampHtfSuperTrendFactor(99), 10);
   assert.equal(clampHtfSuperTrendFactor(-1), 2.5);
   assert.equal(clampHtfAdxThreshold(100), 60);
+  assert.equal(clampAdverseFundingVetoBps(0), 0);
+  assert.equal(clampAdverseFundingVetoBps(0.1), 0.5);
+  assert.equal(clampAdverseFundingVetoBps(50), 25.0);
+  assert.equal(clampS4bMaxSlPct(0), 0);
+  assert.equal(clampS4bMaxSlPct(1.0), 2.0);
+  assert.equal(clampS4bMaxSlPct(12.0), 8.0);
+  assert.equal(clampS4bRebalanceUtcHour(25), 23);
+  assert.equal(clampS4bRebalanceUtcHour(-3), 0);
+  assert.equal(normalizeCppiMode('std'), 'STD');
+  assert.equal(normalizeCppiMode('invalid'), 'OFF');
 });
 
 test('isLondonSweepWindowUtc matches exact Mon-Fri 07:00-12:59 UTC boundaries', () => {

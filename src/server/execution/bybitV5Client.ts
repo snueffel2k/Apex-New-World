@@ -70,6 +70,7 @@ export interface BybitTickerBbo {
   ask1Price: number;
   lastPrice: number;
   markPrice: number;
+  fundingRate?: number;
 }
 
 export interface BybitClosedPnlItem {
@@ -762,6 +763,7 @@ export class BybitV5Client {
     const ask1Price = parseBybitPositiveNumber(item.ask1Price) ?? 0;
     const lastPrice = parseBybitPositiveNumber(item.lastPrice) ?? 0;
     const markPrice = parseBybitPositiveNumber(item.markPrice) ?? 0;
+    const fundingRate = parseBybitNumber(item.fundingRate);
     if (bid1Price <= 0 || ask1Price <= 0) return null;
     return {
       symbol: String(item.symbol ?? symbol),
@@ -769,6 +771,7 @@ export class BybitV5Client {
       ask1Price,
       lastPrice,
       markPrice,
+      ...(fundingRate !== null ? { fundingRate } : {}),
     };
   }
 

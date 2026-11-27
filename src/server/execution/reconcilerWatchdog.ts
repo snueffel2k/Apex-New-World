@@ -26,6 +26,8 @@ import {
 import {
   buildV7OrderLinkId,
   checkForeignBotCollision,
+  computeCppiMultiplier,
+  computeInverseVolMultiplier,
   computeTrueR,
   computeZeroLiqLeverage,
   formatFixedDecimal,
@@ -162,6 +164,47 @@ export interface ReconcileCycleResult {
 const SELF_HEAL_ALERT_COOLDOWN_MS = 15 * 60_000;
 const DEFAULT_CLOSED_PNL_GRACE_MS = 65_000;
 
+function resolveOrderLimitTtlMs(
+  order: Pick<OrderRecord, 'sleeve' | 'limitTtlMs'>,
+  config: Pick<RuntimeConfig, 'limitTtlMs' | 's4bLimitTtlMs'>
+): number {
+  return (
+    order.limitTtlMs ??
+    (order.sleeve === 'S4B_XSEC' ? config.s4bLimitTtlMs : config.limitTtlMs)
+  );
+}
+
+function resolvePosTrailR(
+  pos: Pick<PositionRecord, 'sleeve' | 'trailR'>,
+  config: Pick<RuntimeConfig, 'trailR' | 's4bTrailR'>
+): number {
+  return pos.trailR ?? (pos.sleeve === 'S4B_XSEC' ? config.s4bTrailR : config.trailR);
+}
+
+function resolvePosActivationR(
+  pos: Pick<PositionRecord, 'sleeve' | 'activationR'>,
+  config: Pick<RuntimeConfig, 'activationR' | 's4bActivationR'>
+): number {
+  return (
+    pos.activationR ??
+    (pos.sleeve === 'S4B_XSEC' ? config.s4bActivationR : config.activationR)
+  );
+}
+
+function resolvePosTimeStopHours(
+  pos: Pick<PositionRecord, 'sleeve' | 'timeStopHours'>,
+  config: Pick<RuntimeConfig, 'timeStopHours' | 's4bTimeStopHours'>
+): number {
+  return (
+    pos.timeStopHours ??
+    (pos.sleeve === 'S4B_XSEC' ? config.s4bTimeStopHours : config.timeStopHours)
+  );
+}
+
+function formatChandelierCloseReason(trailR: number): string {
+  return `TRAILING_CHANDELIER_${String(trailR).replace('.', '_')}R`;
+}
+
 export class ReconcilerWatchdog {
   private readonly store: SqliteStoreV7;
   private readonly client: BybitV5Client;
@@ -234,8 +277,41 @@ export class ReconcilerWatchdog {
     const denom = stats.filled + stats.expired;
     const fillRatePct = denom > 0 ? Number(((stats.filled / denom) * 100).toFixed(1)) : null;
 
+    const sleeveStats = this.store.getSleevePerfStats(config.executionMode, envScope);
+    const latestBreadth = this.store.getLatestBreadthSnapshot();
+    const marketVolRatio24v30d = latestBreadth?.marketVolRatio24v30d ?? 1.0;
+    const inverseVolMultiplier = computeInverseVolMultiplier(
+      marketVolRatio24v30d,
+      config.inverseVolEnabled
+    );
+
+    const currentEquityUsd =
+      config.executionMode === 'SHADOW'
+        ? (this.store.getKv<number>('shadow_equity_usd') ?? config.shadowEquityUsd)
+        : (this.cachedLiveSnapshot?.totalEquityUsd ?? 0);
+    const peakEquityUsd =
+      this.store.getPeakEquityUsd(config.executionMode, envScope) ??
+      (currentEquityUsd > 0 ? currentEquityUsd : 0);
+    const ddPct =
+      Number.isFinite(currentEquityUsd) &&
+      currentEquityUsd > 0 &&
+      Number.isFinite(peakEquityUsd) &&
+      peakEquityUsd > 0 &&
+      currentEquityUsd < peakEquityUsd
+        ? Number((((peakEquityUsd - currentEquityUsd) / peakEquityUsd) * 100).toFixed(4))
+        : 0;
+    const cppiMultiplier = computeCppiMultiplier(ddPct, config.cppiMode);
+    const effectiveRiskMultiplier = Number((inverseVolMultiplier * cppiMultiplier).toFixed(4));
+
     let riskVsKillSwitchWarning: string | null = null;
-    if (config.riskPct >= 1.8 && config.maxEquityDdPct <= 25.0) {
+    if (
+      config.s4bEnabled &&
+      config.cppiMode === 'OFF' &&
+      Math.max(config.riskPct, config.s4bRiskPct) >= 1.0 &&
+      config.maxEquityDdPct <= 25.0
+    ) {
+      riskVsKillSwitchWarning = `Dual-Sleeve Risiko (E1 ${config.riskPct.toFixed(2)}% / S4B ${config.s4bRiskPct.toFixed(2)}%) ohne CPPI hat erhöhtes 12M Monte-Carlo Kill-Switch-Risiko beim ${config.maxEquityDdPct.toFixed(0)}% SAFE-04 Limit (empfohlen: 0.75% Balanced oder CPPI=STD).`;
+    } else if (!config.s4bEnabled && config.riskPct >= 1.8 && config.maxEquityDdPct <= 25.0) {
       riskVsKillSwitchWarning = `Risiko ${config.riskPct.toFixed(1)}%/Trade erzeugt historisch ~${(config.riskPct * 13.5).toFixed(0)}%–${(config.riskPct * 15).toFixed(0)}% MaxDD und kann den ${config.maxEquityDdPct.toFixed(0)}% SAFE-04 Kill-Switch auslösen (empfohlen: 0.75%–1.5%).`;
     }
 
@@ -257,6 +333,11 @@ export class ReconcilerWatchdog {
       invariantViolationsCount: this.invariantViolationsCount,
       lastInvariantWarning: this.lastInvariantWarning,
       riskVsKillSwitchWarning,
+      sleeveStats,
+      marketVolRatio24v30d,
+      inverseVolMultiplier,
+      cppiMultiplier,
+      effectiveRiskMultiplier,
     };
   }
 
@@ -604,20 +685,21 @@ export class ReconcilerWatchdog {
     const envScope = config.bybitEnvironment;
     const staleShadow = this.store
       .getPendingOrders('SHADOW')
-      .filter((o) => nowMs - o.createdAtMs >= config.limitTtlMs);
+      .filter((o) => nowMs - o.createdAtMs >= resolveOrderLimitTtlMs(o, config));
     for (const order of staleShadow) {
+      const ttlMin = Math.round(resolveOrderLimitTtlMs(order, config) / 60_000);
       this.store.updateOrderStatus({
         orderLinkId: order.orderLinkId,
         status: 'EXPIRED',
         updatedAtMs: nowMs,
-        cancelReason: 'LIMIT_TTL_45M_EXPIRED',
+        cancelReason: `LIMIT_TTL_${ttlMin}M_EXPIRED`,
       });
       result.expiredOrderIds.push(order.orderLinkId);
     }
 
     const staleLive = this.store
       .getPendingOrders('AUTO_LIVE', envScope)
-      .filter((o) => nowMs - o.createdAtMs >= config.limitTtlMs);
+      .filter((o) => nowMs - o.createdAtMs >= resolveOrderLimitTtlMs(o, config));
     if (staleLive.length === 0) return;
 
     let liveOrders: BybitOpenOrderItem[] = [];
@@ -732,11 +814,12 @@ export class ReconcilerWatchdog {
             // Proceed safely; cancel succeeded and no prior position existed
           }
 
+          const ttlMin = Math.round(resolveOrderLimitTtlMs(order, config) / 60_000);
           this.store.updateOrderStatus({
             orderLinkId: order.orderLinkId,
             status: 'EXPIRED',
             updatedAtMs: nowMs,
-            cancelReason: 'LIMIT_TTL_45M_EXPIRED',
+            cancelReason: `LIMIT_TTL_${ttlMin}M_EXPIRED`,
           });
           result.expiredOrderIds.push(order.orderLinkId);
         });
@@ -771,10 +854,12 @@ export class ReconcilerWatchdog {
       actualQty > 0 && actualSlDist > 0
         ? Number((actualQty * actualSlDist).toFixed(4))
         : order.riskUsd;
+    const sleeve = order.sleeve ?? 'E1_PURE';
     const pos: PositionRecord = {
       id: posId,
       orderLinkId: order.orderLinkId,
       signalId: order.signalId,
+      sleeve,
       symbol: order.symbol,
       side: order.side,
       qty: actualQty,
@@ -782,6 +867,9 @@ export class ReconcilerWatchdog {
       slPrice: order.slPrice,
       trailingStopDist: order.trailingStopDist,
       activationPrice: order.activationPrice,
+      trailR: resolvePosTrailR(order, config),
+      activationR: resolvePosActivationR(order, config),
+      timeStopHours: resolvePosTimeStopHours(order, config),
       riskUsd: actualRiskUsd > 0 ? actualRiskUsd : order.riskUsd,
       slDistPct: order.slDistPct,
       leverage: livePos.leverage > 0 ? livePos.leverage : computeZeroLiqLeverage(order.slDistPct),
@@ -830,8 +918,8 @@ export class ReconcilerWatchdog {
       markPrice: livePos.markPrice > 0 ? livePos.markPrice : fillPrice,
       lastPrice: tickerLastPrice,
       tickSize,
-      trailR: config.trailR,
-      activationR: config.activationR,
+      trailR: resolvePosTrailR(pos, config),
+      activationR: resolvePosActivationR(pos, config),
       trailingStopDistOverride: pos.trailingStopDist,
       activationPriceOverride: pos.activationPrice,
       chandelierMode: config.chandelierMode,
@@ -873,11 +961,12 @@ export class ReconcilerWatchdog {
 
     for (const order of pendingShadow) {
       const bars = await this.getBars1h(order.symbol, options.bars1hBySymbol);
+      const orderLimitTtlMs = resolveOrderLimitTtlMs(order, config);
       const eligibleBars = bars.filter(
         (b) =>
           b.open_time + ONE_HOUR_MS > order.createdAtMs &&
           b.open_time <= nowMs &&
-          b.open_time < order.createdAtMs + config.limitTtlMs
+          b.open_time < order.createdAtMs + orderLimitTtlMs
       );
 
       let fillBar: OhlcvBar | null = null;
@@ -910,10 +999,12 @@ export class ReconcilerWatchdog {
           ? Math.max(order.createdAtMs, fillBarCloseMs)
           : Math.max(order.createdAtMs, nowMs === fillBar.open_time ? fillBar.open_time + 1 : nowMs);
 
+      const sleeve = order.sleeve ?? 'E1_PURE';
       const pos: PositionRecord = {
         id: `pos_${order.orderLinkId}`,
         orderLinkId: order.orderLinkId,
         signalId: order.signalId,
+        sleeve,
         symbol: order.symbol,
         side: order.side,
         qty: order.qty,
@@ -921,6 +1012,9 @@ export class ReconcilerWatchdog {
         slPrice: order.slPrice,
         trailingStopDist: order.trailingStopDist,
         activationPrice: order.activationPrice,
+        trailR: resolvePosTrailR(order, config),
+        activationR: resolvePosActivationR(order, config),
+        timeStopHours: resolvePosTimeStopHours(order, config),
         riskUsd: order.riskUsd,
         slDistPct: order.slDistPct,
         leverage: computeZeroLiqLeverage(order.slDistPct),
@@ -998,12 +1092,13 @@ export class ReconcilerWatchdog {
       let trailingActive = false;
       let currentStop = pos.slPrice;
 
+      const posTrailReason = formatChandelierCloseReason(resolvePosTrailR(pos, config));
       const isBarCloseTrail = config.chandelierMode === 'BAR_1H_MARK';
       for (const bar of postEntryBars) {
         if (pos.side === 'LONG') {
           if (bar.low <= currentStop) {
             exitPrice = isBarCloseTrail ? Math.min(bar.open, currentStop) : currentStop;
-            closeReason = trailingActive ? 'TRAILING_CHANDELIER_1_4R' : 'STOP_LOSS';
+            closeReason = trailingActive ? posTrailReason : 'STOP_LOSS';
             closedAtMs = Math.min(nowMs, bar.open_time + ONE_HOUR_MS);
             break;
           }
@@ -1016,7 +1111,7 @@ export class ReconcilerWatchdog {
         } else {
           if (bar.high >= currentStop) {
             exitPrice = isBarCloseTrail ? Math.max(bar.open, currentStop) : currentStop;
-            closeReason = trailingActive ? 'TRAILING_CHANDELIER_1_4R' : 'STOP_LOSS';
+            closeReason = trailingActive ? posTrailReason : 'STOP_LOSS';
             closedAtMs = Math.min(nowMs, bar.open_time + ONE_HOUR_MS);
             break;
           }
@@ -1029,13 +1124,14 @@ export class ReconcilerWatchdog {
         }
       }
 
-      const timeStopMs = config.timeStopHours * ONE_HOUR_MS;
+      const posTimeStopHours = resolvePosTimeStopHours(pos, config);
+      const timeStopMs = posTimeStopHours * ONE_HOUR_MS;
       if (exitPrice === null && nowMs - pos.openedAtMs >= timeStopMs) {
         const lastBar =
           postEntryBars[postEntryBars.length - 1] ??
           bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs).pop();
         exitPrice = lastBar ? lastBar.close : pos.entryPrice;
-        closeReason = 'TIME_STOP_140H';
+        closeReason = `TIME_STOP_${posTimeStopHours}H`;
         closedAtMs = nowMs;
       }
 
@@ -1175,8 +1271,8 @@ export class ReconcilerWatchdog {
                 slPrice: order.slPrice,
                 markPrice: livePos.markPrice > 0 ? livePos.markPrice : fillPrice,
                 tickSize,
-                trailR: config.trailR,
-                activationR: config.activationR,
+                trailR: resolvePosTrailR(order, config),
+                activationR: resolvePosActivationR(order, config),
                 trailingStopDistOverride: order.trailingStopDist,
                 activationPriceOverride: order.activationPrice,
                 chandelierMode: config.chandelierMode,
@@ -1323,10 +1419,12 @@ export class ReconcilerWatchdog {
                 : order.riskUsd;
             const posId = `pos_${order.orderLinkId}`;
             const firstMatch = matchingClosedList[0];
+            const sleeve = order.sleeve ?? 'E1_PURE';
             const pos: PositionRecord = {
               id: posId,
               orderLinkId: order.orderLinkId,
               signalId: order.signalId,
+              sleeve,
               symbol: order.symbol,
               side: order.side,
               qty: actualQty,
@@ -1334,6 +1432,9 @@ export class ReconcilerWatchdog {
               slPrice: order.slPrice,
               trailingStopDist: order.trailingStopDist,
               activationPrice: order.activationPrice,
+              trailR: resolvePosTrailR(order, config),
+              activationR: resolvePosActivationR(order, config),
+              timeStopHours: resolvePosTimeStopHours(order, config),
               riskUsd: scaledRiskUsd > 0 ? scaledRiskUsd : order.riskUsd,
               slDistPct: order.slDistPct,
               leverage: firstMatch.leverage > 0 ? firstMatch.leverage : computeZeroLiqLeverage(order.slDistPct),
@@ -1466,6 +1567,7 @@ export class ReconcilerWatchdog {
               this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
             }
             const wasForcedExitReason = this.forcedExitReasonByPos.get(pos.id);
+            const hadTimeStopSent = this.timeStopSentAtByPos.has(pos.id);
             this.pendingExitSinceByPos.delete(pos.id);
             this.timeStopSentAtByPos.delete(pos.id);
             this.forcedExitReasonByPos.delete(pos.id);
@@ -1482,7 +1584,9 @@ export class ReconcilerWatchdog {
               trueR: acct.trueR,
               closeReason:
                 wasForcedExitReason ??
-                (this.timeStopSentAtByPos.has(pos.id) ? 'TIME_STOP_140H' : 'BYBIT_HARDWARE_EXIT'),
+                (hadTimeStopSent
+                  ? `TIME_STOP_${resolvePosTimeStopHours(pos, config)}H`
+                  : 'BYBIT_HARDWARE_EXIT'),
             });
             result.closedPositionIds.push(pos.id);
             return;
@@ -1548,6 +1652,7 @@ export class ReconcilerWatchdog {
 
               if (chandelierAlreadyBreached) {
                 const closeSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
+                const posTrailReason = formatChandelierCloseReason(resolvePosTrailR(pos, config));
                 if (!this.forcedExitReasonByPos.has(pos.id)) {
                   try {
                     await this.client.placeMarketReduceOnlyOrder({
@@ -1557,10 +1662,10 @@ export class ReconcilerWatchdog {
                       orderLinkId: buildV7OrderLinkId(`ch_${pos.orderLinkId.slice(3)}`),
                       positionIdx: livePos.positionIdx,
                     });
-                    this.forcedExitReasonByPos.set(pos.id, 'TRAILING_CHANDELIER_1_4R');
+                    this.forcedExitReasonByPos.set(pos.id, posTrailReason);
                   } catch (err) {
                     if (err instanceof BybitApiError && err.retCode === 110017) {
-                      this.forcedExitReasonByPos.set(pos.id, 'TRAILING_CHANDELIER_1_4R');
+                      this.forcedExitReasonByPos.set(pos.id, posTrailReason);
                     } else {
                       throw err;
                     }
@@ -1593,7 +1698,7 @@ export class ReconcilerWatchdog {
                   feesUsd: acct.feesUsd,
                   fundingUsd: acct.fundingUsd,
                   trueR: acct.trueR,
-                  closeReason: 'TRAILING_CHANDELIER_1_4R',
+                  closeReason: posTrailReason,
                 });
                 result.closedPositionIds.push(pos.id);
                 return;
@@ -1614,8 +1719,8 @@ export class ReconcilerWatchdog {
                 markPrice: livePos.markPrice > 0 ? livePos.markPrice : pos.entryPrice,
                 lastPrice: tickerLastPrice,
                 tickSize,
-                trailR: config.trailR,
-                activationR: config.activationR,
+                trailR: resolvePosTrailR(pos, config),
+                activationR: resolvePosActivationR(pos, config),
                 trailingStopDistOverride: pos.trailingStopDist,
                 activationPriceOverride: pos.activationPrice,
                 chandelierMode: config.chandelierMode,
@@ -1649,8 +1754,10 @@ export class ReconcilerWatchdog {
             }
           }
 
-          // 2. 140h Time-Stop with 110017 SL-race safety & eventual-consistency closed-pnl grace
-          const timeStopMs = config.timeStopHours * ONE_HOUR_MS;
+          // 2. Per-sleeve Time-Stop (140h E1 / 120h S4B) with 110017 SL-race safety & eventual-consistency closed-pnl grace
+          const posTimeStopHours = resolvePosTimeStopHours(pos, config);
+          const timeStopReason = `TIME_STOP_${posTimeStopHours}H`;
+          const timeStopMs = posTimeStopHours * ONE_HOUR_MS;
           if (nowMs - pos.openedAtMs >= timeStopMs) {
             const closeSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
             const spec = await this.engine.resolveInstrumentSpec(
@@ -1668,12 +1775,12 @@ export class ReconcilerWatchdog {
                   positionIdx: livePos.positionIdx,
                 });
                 this.timeStopSentAtByPos.set(pos.id, nowMs);
-                this.forcedExitReasonByPos.set(pos.id, 'TIME_STOP_140H');
+                this.forcedExitReasonByPos.set(pos.id, timeStopReason);
               } catch (err) {
                 // 110017: Hardware SL/Chandelier closed the position milliseconds before our reduceOnly order arrived!
                 if (err instanceof BybitApiError && err.retCode === 110017) {
                   this.timeStopSentAtByPos.set(pos.id, nowMs);
-                  this.forcedExitReasonByPos.set(pos.id, 'TIME_STOP_140H');
+                  this.forcedExitReasonByPos.set(pos.id, timeStopReason);
                 } else {
                   throw err;
                 }
@@ -1710,7 +1817,7 @@ export class ReconcilerWatchdog {
               feesUsd: acct.feesUsd,
               fundingUsd: acct.fundingUsd,
               trueR: acct.trueR,
-              closeReason: 'TIME_STOP_140H',
+              closeReason: timeStopReason,
             });
             result.closedPositionIds.push(pos.id);
           }

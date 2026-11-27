@@ -1,4 +1,4 @@
-import type { RuntimeConfig } from '../../shared/types.ts';
+import type { RuntimeConfig, SleeveId } from '../../shared/types.ts';
 import type { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import type { ReconcilerWatchdog } from '../execution/reconcilerWatchdog.ts';
 import type { BybitV5DigitalTwin } from './bybitV5DigitalTwin.ts';
@@ -134,20 +134,91 @@ export class FormalInvariantOracle {
       }
     }
 
-    // INV-03: Portfolio slot & directional bounds on live exchange
+    // INV-03: Portfolio slot & directional bounds (global exchange + per-sleeve DB caps)
+    const liveExPositions = Array.from(twin.positions.values()).filter((p) => p.size > 0);
+    const livePosSymbols = new Set(liveExPositions.map((p) => p.symbol));
     const activeExEntryOrders = Array.from(twin.orders.values()).filter(
       (o) =>
         o.stopOrderType === '' &&
         !o.reduceOnly &&
         (o.orderStatus === 'New' || o.orderStatus === 'PartiallyFilled') &&
-        !twin.positions.has(o.symbol)
+        !livePosSymbols.has(o.symbol)
     );
-    const totalLiveSlots = twin.positions.size + activeExEntryOrders.length;
-    if (totalLiveSlots > config.maxOpenSlots) {
+    const effectiveMaxOpenSlots = config.s4bEnabled
+      ? config.maxOpenSlots
+      : Math.min(config.maxOpenSlots, config.e1MaxSlots);
+    const effectiveMaxSameDir = config.s4bEnabled
+      ? config.maxSameDir
+      : Math.min(config.maxSameDir, config.e1MaxSameDir);
+
+    const totalLiveSlots = liveExPositions.length + activeExEntryOrders.length;
+    if (totalLiveSlots > effectiveMaxOpenSlots) {
       push(
         'INV_03_SLOT_OR_DIRECTION_OVERFLOW',
-        `Exchange active slots (${totalLiveSlots}) exceeded maxOpenSlots (${config.maxOpenSlots})!`
+        `Exchange active slots (${totalLiveSlots}) exceeded effectiveMaxOpenSlots (${effectiveMaxOpenSlots})!`
       );
+    }
+
+    const liveLongSlots =
+      liveExPositions.filter((p) => p.side === 'Buy').length +
+      activeExEntryOrders.filter((o) => o.side === 'Buy').length;
+    if (liveLongSlots > effectiveMaxSameDir) {
+      push(
+        'INV_03_SLOT_OR_DIRECTION_OVERFLOW',
+        `Exchange active LONG slots (${liveLongSlots}) exceeded effectiveMaxSameDir (${effectiveMaxSameDir})!`
+      );
+    }
+
+    const liveShortSlots =
+      liveExPositions.filter((p) => p.side === 'Sell').length +
+      activeExEntryOrders.filter((o) => o.side === 'Sell').length;
+    if (liveShortSlots > effectiveMaxSameDir) {
+      push(
+        'INV_03_SLOT_OR_DIRECTION_OVERFLOW',
+        `Exchange active SHORT slots (${liveShortSlots}) exceeded effectiveMaxSameDir (${effectiveMaxSameDir})!`
+      );
+    }
+
+    const normalizeSleeve = (sleeve?: SleeveId): SleeveId =>
+      sleeve === 'S4B_XSEC' ? 'S4B_XSEC' : 'E1_PURE';
+    const dbActiveSlots: Array<{ sleeve: SleeveId; side: 'LONG' | 'SHORT' }> = [
+      ...openDbPositions.map((p) => ({ sleeve: normalizeSleeve(p.sleeve), side: p.side })),
+      ...pendingDbOrders.map((o) => ({ sleeve: normalizeSleeve(o.sleeve), side: o.side })),
+    ];
+    const sleeveCaps: Array<{ sleeve: SleeveId; maxSlots: number; maxSameDir: number }> = [
+      {
+        sleeve: 'E1_PURE',
+        maxSlots: config.e1MaxSlots,
+        maxSameDir: config.e1MaxSameDir,
+      },
+      {
+        sleeve: 'S4B_XSEC',
+        maxSlots: config.s4bEnabled ? config.s4bMaxSlots : 0,
+        maxSameDir: config.s4bMaxSameDir,
+      },
+    ];
+    for (const cap of sleeveCaps) {
+      const sleeveSlots = dbActiveSlots.filter((s) => s.sleeve === cap.sleeve);
+      const sleeveLongs = sleeveSlots.filter((s) => s.side === 'LONG').length;
+      const sleeveShorts = sleeveSlots.filter((s) => s.side === 'SHORT').length;
+      if (sleeveSlots.length > cap.maxSlots) {
+        push(
+          'INV_03_SLOT_OR_DIRECTION_OVERFLOW',
+          `Sleeve ${cap.sleeve} DB active slots (${sleeveSlots.length}) exceeded cap (${cap.maxSlots})!`
+        );
+      }
+      if (sleeveLongs > cap.maxSameDir) {
+        push(
+          'INV_03_SLOT_OR_DIRECTION_OVERFLOW',
+          `Sleeve ${cap.sleeve} DB active LONG slots (${sleeveLongs}) exceeded same-direction cap (${cap.maxSameDir})!`
+        );
+      }
+      if (sleeveShorts > cap.maxSameDir) {
+        push(
+          'INV_03_SLOT_OR_DIRECTION_OVERFLOW',
+          `Sleeve ${cap.sleeve} DB active SHORT slots (${sleeveShorts}) exceeded same-direction cap (${cap.maxSameDir})!`
+        );
+      }
     }
 
     // INV-05: No resting PartiallyFilled entry order left open on exchange if its partial position already stopped out!

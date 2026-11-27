@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { BybitInstrumentSpec, SignalDirection } from '../../shared/types.ts';
+import type { BybitInstrumentSpec, CppiMode, SignalDirection } from '../../shared/types.ts';
 import { clampRiskPct, DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
 import {
   BybitApiError,
@@ -466,5 +466,115 @@ export function checkForeignBotCollision(
     unknownPositions,
     hedgeModePositions,
     warning,
+  };
+}
+
+export interface DynamicRiskPctResult {
+  effectiveRiskPct: number;
+  inverseVolMultiplier: number;
+  cppiMultiplier: number;
+  combinedMultiplier: number;
+}
+
+export function computeInverseVolMultiplier(
+  volRatio24v30d: number | undefined,
+  enabled = true
+): number {
+  if (!enabled || volRatio24v30d === undefined || !Number.isFinite(volRatio24v30d) || volRatio24v30d <= 0) {
+    return 1.0;
+  }
+  return Number(Math.max(0.6, Math.min(1.3, 1.0 / volRatio24v30d)).toFixed(4));
+}
+
+export function computeCppiMultiplier(drawdownPct: number, mode: CppiMode): number {
+  if (mode !== 'STD' || !Number.isFinite(drawdownPct) || drawdownPct < 10) {
+    return 1.0;
+  }
+  if (drawdownPct >= 15) {
+    return 0.35;
+  }
+  return 0.6;
+}
+
+export function computeDynamicRiskPct(params: {
+  baseRiskPct: number;
+  maxRiskPct?: number;
+  volRatio24v30d?: number;
+  inverseVolEnabled?: boolean;
+  drawdownPct?: number;
+  cppiMode?: CppiMode;
+}): DynamicRiskPctResult {
+  const inverseVolMultiplier = computeInverseVolMultiplier(
+    params.volRatio24v30d,
+    params.inverseVolEnabled ?? true
+  );
+  const cppiMultiplier = computeCppiMultiplier(
+    params.drawdownPct ?? 0,
+    params.cppiMode ?? 'OFF'
+  );
+  const combinedMultiplier = Number((inverseVolMultiplier * cppiMultiplier).toFixed(4));
+  const scaled = params.baseRiskPct * inverseVolMultiplier * cppiMultiplier;
+  const effectiveRiskPct = Number(clampRiskPct(scaled, params.maxRiskPct).toFixed(4));
+
+  return {
+    effectiveRiskPct,
+    inverseVolMultiplier,
+    cppiMultiplier,
+    combinedMultiplier,
+  };
+}
+
+export interface AdverseFundingVetoResult {
+  blocked: boolean;
+  fundingRateBps: number | null;
+  adverseFundingBps: number | null;
+  reason: string | null;
+}
+
+export function evaluateAdverseFundingVeto(params: {
+  side: SignalDirection;
+  fundingRateDecimal: number | null | undefined;
+  thresholdBps: number;
+  baselineBps?: number;
+}): AdverseFundingVetoResult {
+  const { side, fundingRateDecimal, thresholdBps } = params;
+  if (
+    !Number.isFinite(thresholdBps) ||
+    thresholdBps <= 0 ||
+    fundingRateDecimal === null ||
+    fundingRateDecimal === undefined ||
+    !Number.isFinite(fundingRateDecimal)
+  ) {
+    return {
+      blocked: false,
+      fundingRateBps: null,
+      adverseFundingBps: null,
+      reason: null,
+    };
+  }
+
+  const baselineBps =
+    params.baselineBps !== undefined && Number.isFinite(params.baselineBps)
+      ? params.baselineBps
+      : 1.0;
+  const fundingRateBps = Number((fundingRateDecimal * 10_000).toFixed(3));
+  const adverseFundingBps = Number(
+    (side === 'LONG' ? fundingRateBps - baselineBps : -(fundingRateBps - baselineBps)).toFixed(3)
+  );
+
+  if (adverseFundingBps >= thresholdBps) {
+    return {
+      blocked: true,
+      fundingRateBps,
+      adverseFundingBps,
+      reason: `GUARD2_ADVERSE_FUNDING_VETO_${adverseFundingBps.toFixed(2)}BP`,
+    };
+  }
+
+  return {
+    blocked: false,
+    fundingRateBps,
+    adverseFundingBps,
+    reason: null,
   };
 }

@@ -9,14 +9,17 @@ export interface OhlcvBar {
 
 export type SignalDirection = 'LONG' | 'SHORT';
 export type HtfTrendState = 'BULL' | 'BEAR' | 'NEUTRAL';
-export type SetupNameV7 = 'H-BULL' | 'H-BEAR';
+export type SleeveId = 'E1_PURE' | 'S4B_XSEC';
+export type SetupNameV7 = 'H-BULL' | 'H-BEAR' | 'S4B-LONG' | 'S4B-SHORT';
 export type BreadthMode = 'ALL40_40PCT' | 'MAJ10_50PCT';
 export type ExecutionMode = 'SHADOW' | 'AUTO_LIVE';
 export type EntryOrderType = 'IOC_LIMIT' | 'POST_ONLY';
 export type ChandelierMode = 'BAR_1H_MARK' | 'BYBIT_LASTPRICE_TICK';
+export type CppiMode = 'OFF' | 'STD';
 
 export interface PureSignalV7 {
   id: string;
+  sleeve?: SleeveId;
   symbol: string;
   action: SignalDirection;
   setupName: SetupNameV7;
@@ -38,6 +41,12 @@ export interface PureSignalV7 {
   volume30dUsd: number;
   passesE1Pure: boolean;
   rejectReasons: string[];
+  xsecScore?: number;
+  fundingRateBps?: number;
+  limitTtlMsOverride?: number;
+  timeStopHoursOverride?: number;
+  trailROverride?: number;
+  activationROverride?: number;
 }
 
 export interface SymbolBreadthStatus {
@@ -66,6 +75,8 @@ export interface BreadthSnapshot {
   passesShortAll40: boolean;
   passesLongMaj10: boolean;
   passesShortMaj10: boolean;
+  marketVolRatio24v30d?: number;
+  inverseVolMultiplier?: number;
   symbols: SymbolBreadthStatus[];
 }
 
@@ -112,6 +123,7 @@ export interface OrderRecord {
   orderLinkId: string;
   bybitOrderId: string | null;
   signalId: string;
+  sleeve?: SleeveId;
   symbol: string;
   side: SignalDirection;
   qty: number;
@@ -119,6 +131,10 @@ export interface OrderRecord {
   slPrice: number;
   trailingStopDist: number;
   activationPrice: number;
+  trailR?: number;
+  activationR?: number;
+  limitTtlMs?: number;
+  timeStopHours?: number;
   riskUsd: number;
   slDistPct: number;
   mode: ExecutionMode;
@@ -137,6 +153,7 @@ export interface PositionRecord {
   id: string;
   orderLinkId: string;
   signalId: string;
+  sleeve?: SleeveId;
   symbol: string;
   side: SignalDirection;
   qty: number;
@@ -144,6 +161,9 @@ export interface PositionRecord {
   slPrice: number;
   trailingStopDist: number;
   activationPrice: number;
+  trailR?: number;
+  activationR?: number;
+  timeStopHours?: number;
   riskUsd: number;
   slDistPct: number;
   leverage: number;
@@ -177,6 +197,20 @@ export interface SafetyStatus {
   circuitBreakerResetAtMs?: number | null;
 }
 
+export interface SleevePerfStats {
+  sleeve: SleeveId;
+  openCount: number;
+  pendingCount: number;
+  closedCount: number;
+  winCount: number;
+  winRatePct: number | null;
+  totalTrueR: number;
+  realisedPnlUsd: number;
+  filledOrdersCount: number;
+  expiredOrdersCount: number;
+  fillRatePct: number | null;
+}
+
 export interface RuntimeDiagnostics {
   walletMarginSchemaVerified: boolean;
   oneWayModeVerified: boolean;
@@ -189,6 +223,11 @@ export interface RuntimeDiagnostics {
   invariantViolationsCount: number;
   lastInvariantWarning: string | null;
   riskVsKillSwitchWarning: string | null;
+  sleeveStats?: Record<SleeveId, SleevePerfStats>;
+  marketVolRatio24v30d?: number;
+  inverseVolMultiplier?: number;
+  cppiMultiplier?: number;
+  effectiveRiskMultiplier?: number;
 }
 
 export interface RuntimeConfig {
@@ -199,14 +238,29 @@ export interface RuntimeConfig {
   maxEntrySlippageBps: number;
   chandelierMode: ChandelierMode;
   riskPct: number;
+  s4bRiskPct: number;
   maxRiskPct: number;
   breadthMode: BreadthMode;
+  s4bEnabled: boolean;
+  s4bRebalanceUtcHour: number;
   maxOpenSlots: number;
   maxSameDir: number;
+  e1MaxSlots: number;
+  e1MaxSameDir: number;
+  s4bMaxSlots: number;
+  s4bMaxSameDir: number;
   limitTtlMs: number;
+  s4bLimitTtlMs: number;
   timeStopHours: number;
+  s4bTimeStopHours: number;
   trailR: number;
   activationR: number;
+  s4bTrailR: number;
+  s4bActivationR: number;
+  inverseVolEnabled: boolean;
+  cppiMode: CppiMode;
+  e1AdverseFundingVetoBps: number;
+  s4bMaxSlPct: number;
   rolling24hLossCapR: number;
   maxEquityDdPct: number;
   htfSuperTrendFactor: number;
@@ -233,6 +287,7 @@ export interface ApiStateResponse {
 
 export interface ApiScanOutcomeSummary {
   signalId: string;
+  sleeve?: SleeveId;
   symbol: string;
   action: SignalDirection;
   placed: boolean;
@@ -265,6 +320,12 @@ export interface ApiConfigUpdateRequest {
   entryOrderType?: EntryOrderType;
   chandelierMode?: ChandelierMode;
   riskPct?: number;
+  s4bRiskPct?: number;
+  s4bEnabled?: boolean;
+  inverseVolEnabled?: boolean;
+  cppiMode?: CppiMode;
+  e1AdverseFundingVetoBps?: number;
+  s4bMaxSlPct?: number;
   breadthMode?: BreadthMode;
   htfSuperTrendFactor?: number;
   htfAdxThreshold?: number;
