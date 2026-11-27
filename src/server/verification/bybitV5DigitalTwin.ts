@@ -176,6 +176,7 @@ export class BybitV5DigitalTwin {
 
   public readonly instruments = new Map<string, BybitInstrumentSpec>();
   public readonly quotes = new Map<string, TwinQuote>();
+  public readonly fundingRates = new Map<string, number>();
   public readonly klines1h = new Map<string, OhlcvBar[]>();
   public readonly klines4h = new Map<string, OhlcvBar[]>();
   public readonly leverageBySymbol = new Map<string, number>();
@@ -342,8 +343,17 @@ export class BybitV5DigitalTwin {
     };
   }
 
-  public applyFundingRate(symbol: string, fundingRateDecimal: number, tsMs = this.nowMs): void {
+  public setFundingRate(symbol: string, fundingRateDecimal: number): void {
+    if (!Number.isFinite(fundingRateDecimal)) return;
     const norm = normalizeBybitSymbol(symbol);
+    if (!norm) return;
+    this.fundingRates.set(norm, fundingRateDecimal);
+  }
+
+  public applyFundingRate(symbol: string, fundingRateDecimal: number, tsMs = this.nowMs): void {
+    if (!Number.isFinite(fundingRateDecimal)) return;
+    const norm = normalizeBybitSymbol(symbol);
+    this.setFundingRate(norm, fundingRateDecimal);
     const pos = this.positions.get(norm);
     if (!pos || pos.size <= 0) return;
     const notional = pos.markPrice * pos.size;
@@ -989,22 +999,47 @@ export class BybitV5DigitalTwin {
   }
 
   private handleGetTickers(method: string, url: URL): BybitHttpResponse {
-    const sym = normalizeBybitSymbol(url.searchParams.get('symbol') ?? '');
-    const q = this.quotes.get(sym);
-    if (!q) {
-      return this.reply(method, '/v5/market/tickers', 0, 'OK', { category: 'linear', list: [] });
+    const symParam = url.searchParams.get('symbol')?.trim();
+    const serializeQuote = (q: TwinQuote) => ({
+      symbol: q.symbol,
+      bid1Price: String(q.bid1Price),
+      ask1Price: String(q.ask1Price),
+      lastPrice: String(q.lastPrice),
+      markPrice: String(q.markPrice),
+      fundingRate: String(this.fundingRates.get(q.symbol) ?? 0.0001),
+    });
+
+    if (symParam) {
+      const sym = normalizeBybitSymbol(symParam);
+      const q = this.quotes.get(sym);
+      if (!q) {
+        return this.reply(method, '/v5/market/tickers', 0, 'OK', { category: 'linear', list: [] });
+      }
+      return this.reply(method, '/v5/market/tickers', 0, 'OK', {
+        category: 'linear',
+        list: [serializeQuote(q)],
+      });
+    }
+
+    const list: Array<Record<string, string>> = [];
+    for (const q of this.quotes.values()) {
+      list.push(serializeQuote(q));
+    }
+    for (const [sym, rate] of this.fundingRates.entries()) {
+      if (!this.quotes.has(sym)) {
+        list.push({
+          symbol: sym,
+          bid1Price: '0',
+          ask1Price: '0',
+          lastPrice: '0',
+          markPrice: '0',
+          fundingRate: String(rate),
+        });
+      }
     }
     return this.reply(method, '/v5/market/tickers', 0, 'OK', {
       category: 'linear',
-      list: [
-        {
-          symbol: q.symbol,
-          bid1Price: String(q.bid1Price),
-          ask1Price: String(q.ask1Price),
-          lastPrice: String(q.lastPrice),
-          markPrice: String(q.markPrice),
-        },
-      ],
+      list,
     });
   }
 

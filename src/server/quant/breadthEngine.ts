@@ -14,6 +14,170 @@ export const BREADTH_THRESHOLD_MAJ10 = 0.5;
 export const BREADTH_MIN_QUORUM_ALL40 = 32;
 export const BREADTH_MIN_QUORUM_MAJ10 = 8;
 
+export const VOL_WINDOW_HOURS = 24;
+export const VOL_BASELINE_MAX_HOURS = 720; // 30 days on 1h candles
+export const VOL_MIN_SYMBOLS_PER_HOUR = 10;
+export const VOL_MIN_SAMPLE_HOURS = 48;
+
+export interface CausalMarketVolRatioResult {
+  marketVolRatio24v30d: number;
+  inverseVolMultiplier: number;
+  sampleHours: number;
+}
+
+function findLastIndexAtOrBefore(
+  bars: readonly OhlcvBar[],
+  targetBarOpenTimeMs: number
+): number {
+  let lo = 0;
+  let hi = bars.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (bars[mid].open_time <= targetBarOpenTimeMs) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
+function computeMedianFloat64InPlace(values: Float64Array, count: number): number {
+  if (count === 0) return Number.NaN;
+  const view = values.subarray(0, count);
+  view.sort();
+  const mid = count >>> 1;
+  return count % 2 === 1 ? view[mid] : (view[mid - 1] + view[mid]) / 2;
+}
+
+/**
+ * Computes strictly causal 24h vs 30d cross-sectional realized volatility ratio
+ * across `APEX_V7_UNIVERSE` from closed 1h bars (`open_time <= targetBarOpenTimeMs` if provided),
+ * together with the clamped inverse-volatility risk multiplier `[0.60, 1.30]`.
+ */
+export function computeCausalMarketVolRatio(
+  barsBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>,
+  targetBarOpenTimeMs?: number
+): CausalMarketVolRatioResult {
+  interface PreparedSqPrefix {
+    sqPrefix: Float64Array;
+    badPrefix: Int32Array;
+    lastLocalIdx: number;
+  }
+
+  const prepared: PreparedSqPrefix[] = [];
+  let maxAvailable = 0;
+
+  for (const rawSym of APEX_V7_UNIVERSE) {
+    const symbol = normalizeBybitSymbol(rawSym);
+    const rawBars = barsBySymbol.get(symbol);
+    if (!rawBars || rawBars.length < VOL_WINDOW_HOURS + 1) continue;
+
+    const endIdx =
+      targetBarOpenTimeMs !== undefined
+        ? findLastIndexAtOrBefore(rawBars, targetBarOpenTimeMs)
+        : rawBars.length - 1;
+
+    if (endIdx < VOL_WINDOW_HOURS) continue;
+
+    const available = endIdx + 1;
+    if (available > maxAvailable) {
+      maxAvailable = available;
+    }
+
+    // Only need up to 720 trailing hours + 24 lookback returns = 744 bars
+    const startIdx = Math.max(0, endIdx - (VOL_BASELINE_MAX_HOURS - 1) - VOL_WINDOW_HOURS);
+    const winLen = endIdx - startIdx + 1;
+    const sqPrefix = new Float64Array(winLen);
+    const badPrefix = new Int32Array(winLen);
+
+    let runSq = 0;
+    let runBad = 0;
+    for (let j = 1; j < winLen; j++) {
+      const prevClose = rawBars[startIdx + j - 1].close;
+      const currClose = rawBars[startIdx + j].close;
+      if (
+        Number.isFinite(prevClose) &&
+        prevClose > 0 &&
+        Number.isFinite(currClose) &&
+        currClose > 0
+      ) {
+        const lr = Math.log(currClose / prevClose);
+        runSq += lr * lr;
+      } else {
+        runBad++;
+      }
+      sqPrefix[j] = runSq;
+      badPrefix[j] = runBad;
+    }
+
+    prepared.push({
+      sqPrefix,
+      badPrefix,
+      lastLocalIdx: winLen - 1,
+    });
+  }
+
+  if (prepared.length < VOL_MIN_SYMBOLS_PER_HOUR || maxAvailable < VOL_WINDOW_HOURS + 1) {
+    return { marketVolRatio24v30d: 1.0, inverseVolMultiplier: 1.0, sampleHours: 0 };
+  }
+
+  const maxBack = Math.min(VOL_BASELINE_MAX_HOURS - 1, maxAvailable - (VOL_WINDOW_HOURS + 1));
+  const hourlyMedians = new Float64Array(maxBack + 1);
+  const crossSecVols = new Float64Array(prepared.length);
+  let sampleHours = 0;
+  let latestVol: number | null = null;
+
+  for (let back = 0; back <= maxBack; back++) {
+    let validCount = 0;
+
+    for (let s = 0; s < prepared.length; s++) {
+      const p = prepared[s];
+      const localIdx = p.lastLocalIdx - back;
+      if (localIdx < VOL_WINDOW_HOURS) continue;
+
+      const prevWindowIdx = localIdx - VOL_WINDOW_HOURS;
+      if (p.badPrefix[localIdx] !== p.badPrefix[prevWindowIdx]) continue;
+
+      const sumSq = p.sqPrefix[localIdx] - p.sqPrefix[prevWindowIdx];
+      crossSecVols[validCount++] = sumSq > 0 ? Math.sqrt(sumSq) : 0;
+    }
+
+    if (validCount >= VOL_MIN_SYMBOLS_PER_HOUR) {
+      const med = computeMedianFloat64InPlace(crossSecVols, validCount);
+      if (Number.isFinite(med)) {
+        hourlyMedians[sampleHours++] = med;
+        if (back === 0) {
+          latestVol = med;
+        }
+      }
+    }
+  }
+
+  if (sampleHours < VOL_MIN_SAMPLE_HOURS || latestVol === null || !Number.isFinite(latestVol)) {
+    return { marketVolRatio24v30d: 1.0, inverseVolMultiplier: 1.0, sampleHours };
+  }
+
+  const baseVol30d = computeMedianFloat64InPlace(hourlyMedians, sampleHours);
+  const marketVolRatio24v30d =
+    Number.isFinite(baseVol30d) && baseVol30d > 0
+      ? Number((latestVol / baseVol30d).toFixed(4))
+      : 1.0;
+
+  const inverseVolMultiplier =
+    marketVolRatio24v30d > 0
+      ? Number(Math.max(0.6, Math.min(1.3, 1.0 / marketVolRatio24v30d)).toFixed(4))
+      : 1.0;
+
+  return {
+    marketVolRatio24v30d,
+    inverseVolMultiplier,
+    sampleHours,
+  };
+}
+
 /**
  * Computes causal 20d (EMA 480 on 1h closed bars) Market Breadth across ALL40 and MAJ10.
  * If `targetBarOpenTimeMs` is provided, only bars with `open_time <= targetBarOpenTimeMs` are used.
@@ -35,22 +199,10 @@ export function computeCausalBreadthSnapshot(
     const rawBars = barsBySymbol.get(symbol);
     if (!rawBars || rawBars.length < BREADTH_EMA_LENGTH) continue;
 
-    let endIdx = rawBars.length - 1;
-    if (targetBarOpenTimeMs !== undefined) {
-      let lo = 0;
-      let hi = rawBars.length - 1;
-      let found = -1;
-      while (lo <= hi) {
-        const mid = (lo + hi) >>> 1;
-        if (rawBars[mid].open_time <= targetBarOpenTimeMs) {
-          found = mid;
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
-        }
-      }
-      endIdx = found;
-    }
+    const endIdx =
+      targetBarOpenTimeMs !== undefined
+        ? findLastIndexAtOrBefore(rawBars, targetBarOpenTimeMs)
+        : rawBars.length - 1;
 
     if (endIdx < BREADTH_EMA_LENGTH - 1) continue;
 
@@ -99,6 +251,11 @@ export function computeCausalBreadthSnapshot(
   const all40QuorumMet = all40TotalCount >= BREADTH_MIN_QUORUM_ALL40;
   const maj10QuorumMet = maj10TotalCount >= BREADTH_MIN_QUORUM_MAJ10;
 
+  const { marketVolRatio24v30d, inverseVolMultiplier } = computeCausalMarketVolRatio(
+    barsBySymbol,
+    targetBarOpenTimeMs
+  );
+
   return {
     timestampMs: latestBarOpenTimeMs > 0 ? latestBarOpenTimeMs + 3_600_000 : Date.now(),
     mode,
@@ -116,6 +273,8 @@ export function computeCausalBreadthSnapshot(
     passesShortAll40: all40QuorumMet && shortAlignedAll40 >= BREADTH_THRESHOLD_ALL40,
     passesLongMaj10: maj10QuorumMet && longAlignedMaj10 >= BREADTH_THRESHOLD_MAJ10,
     passesShortMaj10: maj10QuorumMet && shortAlignedMaj10 >= BREADTH_THRESHOLD_MAJ10,
+    marketVolRatio24v30d,
+    inverseVolMultiplier,
     symbols,
   };
 }

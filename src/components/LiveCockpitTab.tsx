@@ -1,5 +1,12 @@
-import { Activity, AlertOctagon, ShieldAlert, TrendingUp, Zap } from 'lucide-react';
-import type { ApiStateResponse, BreadthSnapshot, OrderRecord, PositionRecord } from '../shared/types.ts';
+import { Activity, AlertOctagon, Layers, ShieldAlert, TrendingUp, Zap } from 'lucide-react';
+import type {
+  ApiStateResponse,
+  BreadthSnapshot,
+  OrderRecord,
+  PositionRecord,
+  SleeveId,
+  SleevePerfStats,
+} from '../shared/types.ts';
 
 interface LiveCockpitTabProps {
   state: ApiStateResponse | null;
@@ -29,6 +36,108 @@ function formatRemainingTtl(createdAtMs: number, limitTtlMs: number, nowMs: numb
   const mins = Math.ceil(remainingMs / 60_000);
   if (mins <= 0) return 'Abgelaufen';
   return `${mins}m Rest-TTL`;
+}
+
+function SleeveBadge({ sleeve }: { sleeve?: SleeveId }) {
+  const isS4b = sleeve === 'S4B_XSEC';
+  return (
+    <span
+      title={isS4b ? 'Sleeve 2: S4B_XSEC (00:00 UTC)' : 'Sleeve 1: E1_PURE (1h H-Div)'}
+      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+        isS4b
+          ? 'border-violet-500/40 bg-violet-500/20 text-violet-300'
+          : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+      }`}
+    >
+      {isS4b ? 'S4B' : 'E1'}
+    </span>
+  );
+}
+
+function SleeveTelemetryCard({
+  title,
+  subtitle,
+  stats,
+  accent,
+  disabledBadge,
+}: {
+  title: string;
+  subtitle: string;
+  stats: SleevePerfStats;
+  accent: 'emerald' | 'violet';
+  disabledBadge?: boolean;
+}) {
+  const borderClass =
+    disabledBadge
+      ? 'border-slate-800 bg-slate-900/40 opacity-80'
+      : accent === 'violet'
+        ? 'border-violet-500/30 bg-slate-900/80'
+        : 'border-emerald-500/30 bg-slate-900/80';
+  const titleAccent = accent === 'violet' ? 'text-violet-300' : 'text-emerald-300';
+  const pnlColor = stats.realisedPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400';
+  const trueRColor = stats.totalTrueR >= 0 ? 'text-emerald-400' : 'text-rose-400';
+
+  return (
+    <div className={`rounded-lg border p-3.5 ${borderClass}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className={`text-xs font-semibold ${titleAccent}`}>{title}</div>
+          <div className="font-mono text-[10px] text-slate-400">{subtitle}</div>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {disabledBadge && (
+            <span className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+              AUS
+            </span>
+          )}
+          <span className="rounded border border-slate-700 bg-slate-950/70 px-2 py-0.5 font-mono text-[11px] text-slate-200">
+            Slots {stats.openCount}/{stats.pendingCount}
+            <span className="ml-1 text-[10px] text-slate-500">(Offen/Pend)</span>
+          </span>
+        </div>
+      </div>
+      <div className="mt-3 grid grid-cols-2 gap-2 font-mono text-xs sm:grid-cols-5">
+        <div className="rounded bg-slate-950/60 px-2 py-1.5">
+          <div className="text-[10px] text-slate-500">Closed</div>
+          <div className="mt-0.5 font-semibold text-slate-200">
+            {stats.closedCount}
+            {stats.closedCount > 0 && (
+              <span className="ml-1 text-[10px] font-normal text-slate-400">({stats.winCount}W)</span>
+            )}
+          </div>
+        </div>
+        <div className="rounded bg-slate-950/60 px-2 py-1.5">
+          <div className="text-[10px] text-slate-500">Winrate</div>
+          <div className="mt-0.5 font-semibold text-slate-200">
+            {stats.winRatePct !== null ? `${stats.winRatePct.toFixed(1)}%` : '—'}
+          </div>
+        </div>
+        <div className="rounded bg-slate-950/60 px-2 py-1.5">
+          <div className="text-[10px] text-slate-500">Total True-R</div>
+          <div className={`mt-0.5 font-semibold ${trueRColor}`}>
+            {stats.totalTrueR >= 0 ? `+${stats.totalTrueR.toFixed(2)}R` : `${stats.totalTrueR.toFixed(2)}R`}
+          </div>
+        </div>
+        <div className="rounded bg-slate-950/60 px-2 py-1.5">
+          <div className="text-[10px] text-slate-500">Realised PnL</div>
+          <div className={`mt-0.5 font-semibold ${pnlColor}`}>
+            {stats.realisedPnlUsd >= 0
+              ? `+$${stats.realisedPnlUsd.toFixed(2)}`
+              : `-$${Math.abs(stats.realisedPnlUsd).toFixed(2)}`}
+          </div>
+        </div>
+        <div className="col-span-2 rounded bg-slate-950/60 px-2 py-1.5 sm:col-span-1">
+          <div className="text-[10px] text-slate-500">Fill-Rate</div>
+          <div className="mt-0.5 font-semibold text-slate-200">
+            {stats.fillRatePct !== null ? `${stats.fillRatePct.toFixed(0)}%` : '—'}
+            <span className="ml-1 text-[10px] font-normal text-slate-500">
+              ({stats.filledOrdersCount}/{stats.expiredOrdersCount})
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function BreadthBar({
@@ -102,30 +211,39 @@ function SlotCard({
   index,
   position,
   order,
-  limitTtlMs,
+  defaultLimitTtlMs,
+  defaultTrailR,
+  s4bEnabled,
   nowMs,
 }: {
   index: number;
   position?: PositionRecord;
   order?: OrderRecord;
-  limitTtlMs: number;
+  defaultLimitTtlMs: number;
+  defaultTrailR: number;
+  s4bEnabled: boolean;
   nowMs: number;
 }) {
   if (!position && !order) {
     return (
       <div className="flex h-36 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/30 text-xs text-slate-500">
         <span>Slot #{index + 1} Frei</span>
-        <span className="mt-1 text-[11px] text-slate-600">Wartet auf E1_PURE + Breadth</span>
+        <span className="mt-1 text-[11px] text-slate-600">
+          {s4bEnabled ? 'Wartet auf E1_PURE / S4B_XSEC' : 'Wartet auf E1_PURE + Breadth'}
+        </span>
       </div>
     );
   }
 
   if (position) {
     const isLong = position.side === 'LONG';
+    const effectiveTrailR = position.trailR ?? defaultTrailR;
+    const isS4b = position.sleeve === 'S4B_XSEC';
     return (
       <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <SleeveBadge sleeve={position.sleeve} />
             <span className="font-mono text-sm font-bold text-slate-100">{position.symbol}</span>
             <span
               className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
@@ -142,9 +260,9 @@ function SlotCard({
         <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
           <span className="text-slate-400">Entry</span>
           <span className="text-right text-slate-200">{formatPrice(position.entryPrice)}</span>
-          <span className="text-slate-400">Swing16 SL</span>
+          <span className="text-slate-400">{isS4b ? 'S4B SL' : 'Swing16 SL'}</span>
           <span className="text-right text-rose-300">{formatPrice(position.slPrice)}</span>
-          <span className="text-slate-400">1.4R Trail</span>
+          <span className="text-slate-400">{effectiveTrailR.toFixed(1)}R Trail</span>
           <span className="text-right text-emerald-300">±{formatPrice(position.trailingStopDist)}</span>
           <span className="text-slate-400">Risk (1R)</span>
           <span className="text-right text-slate-200">${position.riskUsd.toFixed(2)}</span>
@@ -160,10 +278,13 @@ function SlotCard({
   }
 
   const isLong = order!.side === 'LONG';
+  const isS4b = order!.sleeve === 'S4B_XSEC';
+  const orderTtlMs = order!.limitTtlMs ?? defaultLimitTtlMs;
   return (
     <div className="rounded-xl border border-amber-500/30 bg-slate-900/70 p-3.5">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <SleeveBadge sleeve={order!.sleeve} />
           <span className="font-mono text-sm font-bold text-slate-100">{order!.symbol}</span>
           <span
             className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
@@ -174,13 +295,13 @@ function SlotCard({
           </span>
         </div>
         <span className="font-mono text-[11px] text-amber-300">
-          {formatRemainingTtl(order!.createdAtMs, limitTtlMs, nowMs)}
+          {formatRemainingTtl(order!.createdAtMs, orderTtlMs, nowMs)}
         </span>
       </div>
       <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
         <span className="text-slate-400">PostOnly</span>
         <span className="text-right text-slate-200">{formatPrice(order!.limitPrice)}</span>
-        <span className="text-slate-400">Swing16 SL</span>
+        <span className="text-slate-400">{isS4b ? 'S4B SL' : 'Swing16 SL'}</span>
         <span className="text-right text-rose-300">{formatPrice(order!.slPrice)}</span>
         <span className="text-slate-400">Qty</span>
         <span className="text-right text-slate-200">{order!.qty}</span>
@@ -201,17 +322,42 @@ export function LiveCockpitTab({
   if (!state) {
     return (
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-8 text-center text-sm text-slate-400">
-        Lade Apex v7.0 Echtzeit-Status...
+        Lade Apex v7.1 Echtzeit-Status...
       </div>
     );
   }
 
-  const { config, safety, breadth, macroStandDown, openPositions, pendingOrders, lastScanAtMs, timestampMs } = state;
+  const {
+    config,
+    safety,
+    diagnostics,
+    breadth,
+    macroStandDown,
+    openPositions,
+    pendingOrders,
+    lastScanAtMs,
+    timestampMs,
+  } = state;
   const activeSlots: Array<{ position?: PositionRecord; order?: OrderRecord }> = [
     ...openPositions.map((position) => ({ position })),
     ...pendingOrders.map((order) => ({ order })),
   ];
-  const slotCount = Math.max(config.maxOpenSlots, activeSlots.length);
+  const effectiveMaxSlots = config.s4bEnabled ? config.maxOpenSlots : config.e1MaxSlots;
+  const effectiveMaxSameDir = config.s4bEnabled ? config.maxSameDir : config.e1MaxSameDir;
+  const slotCount = Math.max(effectiveMaxSlots, activeSlots.length);
+
+  const sleeveStats = diagnostics?.sleeveStats;
+  const volRatio = diagnostics?.marketVolRatio24v30d ?? breadth?.marketVolRatio24v30d;
+  const invVolMult = diagnostics?.inverseVolMultiplier ?? breadth?.inverseVolMultiplier;
+  const cppiMult = diagnostics?.cppiMultiplier;
+  const effectiveRiskMult =
+    diagnostics?.effectiveRiskMultiplier ??
+    (invVolMult !== undefined || cppiMult !== undefined
+      ? (invVolMult ?? 1) * (cppiMult ?? 1)
+      : undefined);
+  const showDualSleeveTelemetry = Boolean(
+    sleeveStats || volRatio !== undefined || invVolMult !== undefined || effectiveRiskMult !== undefined
+  );
 
   const renderBreadth = (b: BreadthSnapshot | null) => {
     if (!b) {
@@ -262,7 +408,8 @@ export function LiveCockpitTab({
             ${safety.currentEquityUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div className="mt-1 font-mono text-[11px] text-slate-400">
-            Peak: ${safety.peakEquityUsd.toFixed(2)} · Risk/Trade: {config.riskPct.toFixed(1)}%
+            Peak: ${safety.peakEquityUsd.toFixed(2)} · Risk: E1 {config.riskPct.toFixed(2)}%
+            {config.s4bEnabled ? ` / S4B ${config.s4bRiskPct.toFixed(2)}%` : ''}
           </div>
         </div>
 
@@ -349,11 +496,115 @@ export function LiveCockpitTab({
         {renderBreadth(breadth)}
       </section>
 
+      {/* Dual-Sleeve Telemetrie & Risk-Scaling */}
+      {showDualSleeveTelemetry && (
+        <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="h-4 w-4 text-violet-400" />
+              <h2 className="text-sm font-semibold text-slate-100">
+                Dual-Sleeve Telemetrie & Risk-Scaling
+              </h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              <span
+                className={`rounded border px-2 py-0.5 ${
+                  config.s4bEnabled
+                    ? 'border-violet-500/40 bg-violet-500/15 text-violet-300'
+                    : 'border-slate-700 bg-slate-800 text-slate-400'
+                }`}
+              >
+                S4B_XSEC: {config.s4bEnabled ? 'AKTIV' : 'AUS'}
+              </span>
+              <span
+                className={`rounded border px-2 py-0.5 ${
+                  config.inverseVolEnabled
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                    : 'border-slate-700 bg-slate-800 text-slate-400'
+                }`}
+              >
+                InvVol: {config.inverseVolEnabled ? 'AN' : 'AUS'}
+              </span>
+              <span
+                className={`rounded border px-2 py-0.5 ${
+                  config.cppiMode === 'STD'
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                    : 'border-slate-700 bg-slate-800 text-slate-400'
+                }`}
+              >
+                CPPI: {config.cppiMode}
+              </span>
+            </div>
+          </div>
+
+          <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+              <div className="text-[10px] text-slate-400">24h/30d VolRatio</div>
+              <div className="mt-0.5 text-sm font-bold text-slate-100">
+                {volRatio !== undefined ? `${volRatio.toFixed(2)}×` : '—'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+              <div className="text-[10px] text-slate-400">InvVol ×</div>
+              <div className="mt-0.5 text-sm font-bold text-sky-300">
+                {invVolMult !== undefined
+                  ? `${invVolMult.toFixed(2)}×`
+                  : config.inverseVolEnabled
+                    ? '1.00×'
+                    : '1.00× (Aus)'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+              <div className="text-[10px] text-slate-400">CPPI ×</div>
+              <div className="mt-0.5 text-sm font-bold text-amber-300">
+                {cppiMult !== undefined
+                  ? `${cppiMult.toFixed(2)}×`
+                  : config.cppiMode === 'OFF'
+                    ? '1.00× (OFF)'
+                    : '1.00×'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+              <div className="text-[10px] text-slate-400">Effektiver Risiko-Multiplikator</div>
+              <div
+                className={`mt-0.5 text-sm font-bold ${
+                  effectiveRiskMult === undefined
+                    ? 'text-slate-300'
+                    : effectiveRiskMult < 0.85
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                }`}
+              >
+                {effectiveRiskMult !== undefined ? `${effectiveRiskMult.toFixed(2)}×` : '—'}
+              </div>
+            </div>
+          </div>
+
+          {sleeveStats && (
+            <div className="grid gap-3 md:grid-cols-2">
+              <SleeveTelemetryCard
+                title="Sleeve 1: E1_PURE (1h H-Div)"
+                subtitle={`Risk ${config.riskPct.toFixed(2)}% · Trail ${config.trailR.toFixed(1)}R · Max ${config.e1MaxSlots} Slots`}
+                stats={sleeveStats.E1_PURE}
+                accent="emerald"
+              />
+              <SleeveTelemetryCard
+                title="Sleeve 2: S4B_XSEC (00:00 UTC)"
+                subtitle={`Risk ${config.s4bRiskPct.toFixed(2)}% · Trail ${config.s4bTrailR.toFixed(1)}R · Max ${config.s4bMaxSlots} Slots`}
+                stats={sleeveStats.S4B_XSEC}
+                accent="violet"
+                disabledBadge={!config.s4bEnabled}
+              />
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Portfolio Slots */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-100">
-            {config.maxOpenSlots}-Slot Portfolio ({activeSlots.length} / {config.maxOpenSlots} belegt · max {config.maxSameDir} je Richtung)
+            Portfolio-Slots ({activeSlots.length}/{effectiveMaxSlots} · max {effectiveMaxSameDir} je Richtung)
           </h2>
           <span className="font-mono text-xs text-slate-400">
             Order-Präfix: <span className="text-slate-200">v7-*</span>
@@ -366,7 +617,9 @@ export function LiveCockpitTab({
               index={idx}
               position={activeSlots[idx]?.position}
               order={activeSlots[idx]?.order}
-              limitTtlMs={config.limitTtlMs}
+              defaultLimitTtlMs={config.limitTtlMs}
+              defaultTrailR={config.trailR}
+              s4bEnabled={config.s4bEnabled}
               nowMs={timestampMs}
             />
           ))}

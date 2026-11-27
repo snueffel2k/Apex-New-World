@@ -5,6 +5,7 @@ import type {
   ApiStateResponse,
   BreadthMode,
   ChandelierMode,
+  CppiMode,
   EntryOrderType,
   ExecutionMode,
 } from '../shared/types.ts';
@@ -32,7 +33,13 @@ export function SafetySettingsTab({
   const [entryOrderType, setEntryOrderType] = useState<EntryOrderType>('POST_ONLY');
   const [chandelierMode, setChandelierMode] = useState<ChandelierMode>('BYBIT_LASTPRICE_TICK');
   const [breadthMode, setBreadthMode] = useState<BreadthMode>('ALL40_40PCT');
-  const [riskPct, setRiskPct] = useState<string>('1.0');
+  const [riskPct, setRiskPct] = useState<string>('0.75');
+  const [s4bEnabled, setS4bEnabled] = useState<boolean>(true);
+  const [s4bRiskPct, setS4bRiskPct] = useState<string>('0.75');
+  const [inverseVolEnabled, setInverseVolEnabled] = useState<boolean>(true);
+  const [cppiMode, setCppiMode] = useState<CppiMode>('OFF');
+  const [e1AdverseFundingVetoBps, setE1AdverseFundingVetoBps] = useState<string>('2.0');
+  const [s4bMaxSlPct, setS4bMaxSlPct] = useState<string>('4.5');
   const [resetPeakEquity, setResetPeakEquity] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [initialized, setInitialized] = useState(false);
@@ -46,6 +53,12 @@ export function SafetySettingsTab({
       setChandelierMode(state.config.chandelierMode);
       setBreadthMode(state.config.breadthMode);
       setRiskPct(String(state.config.riskPct));
+      setS4bEnabled(state.config.s4bEnabled);
+      setS4bRiskPct(String(state.config.s4bRiskPct));
+      setInverseVolEnabled(state.config.inverseVolEnabled);
+      setCppiMode(state.config.cppiMode);
+      setE1AdverseFundingVetoBps(String(state.config.e1AdverseFundingVetoBps));
+      setS4bMaxSlPct(String(state.config.s4bMaxSlPct));
       setResetPeakEquity(false);
       setInitialized(true);
     }
@@ -56,6 +69,12 @@ export function SafetySettingsTab({
     state?.config.chandelierMode,
     state?.config.breadthMode,
     state?.config.riskPct,
+    state?.config.s4bEnabled,
+    state?.config.s4bRiskPct,
+    state?.config.inverseVolEnabled,
+    state?.config.cppiMode,
+    state?.config.e1AdverseFundingVetoBps,
+    state?.config.s4bMaxSlPct,
     initialized,
     isDirty,
   ]);
@@ -81,12 +100,37 @@ export function SafetySettingsTab({
       ? Math.max(0.1, Math.min(config.maxRiskPct, parsedRisk))
       : config.riskPct;
 
+    const parsedS4bRisk = Number(s4bRiskPct);
+    const clampedS4bRisk = Number.isFinite(parsedS4bRisk)
+      ? Math.max(0.1, Math.min(config.maxRiskPct, parsedS4bRisk))
+      : config.s4bRiskPct;
+
+    const parsedFundingVeto = Number(e1AdverseFundingVetoBps);
+    const clampedFundingVeto = Number.isFinite(parsedFundingVeto)
+      ? parsedFundingVeto <= 0
+        ? 0
+        : Math.max(0.5, Math.min(25.0, Number(parsedFundingVeto.toFixed(2))))
+      : config.e1AdverseFundingVetoBps;
+
+    const parsedS4bMaxSl = Number(s4bMaxSlPct);
+    const clampedS4bMaxSl = Number.isFinite(parsedS4bMaxSl)
+      ? parsedS4bMaxSl <= 0
+        ? 0
+        : Math.max(2.0, Math.min(8.0, Number(parsedS4bMaxSl.toFixed(2))))
+      : config.s4bMaxSlPct;
+
     const err = await onSaveConfig({
       executionMode,
       entryOrderType,
       chandelierMode,
       breadthMode,
       riskPct: clampedRisk,
+      s4bEnabled,
+      s4bRiskPct: clampedS4bRisk,
+      inverseVolEnabled,
+      cppiMode,
+      e1AdverseFundingVetoBps: clampedFundingVeto,
+      s4bMaxSlPct: clampedS4bMaxSl,
       ...(resetPeakEquity ? { resetPeakEquity: true } : {}),
     });
     if (err) {
@@ -98,6 +142,7 @@ export function SafetySettingsTab({
     }
   };
 
+  const effectiveMaxDir = config.s4bEnabled ? config.maxSameDir : config.e1MaxSameDir;
   const checklist = [
     {
       label: `Bybit-Zielumgebung: ${config.bybitEnvironment}`,
@@ -127,13 +172,19 @@ export function SafetySettingsTab({
       label: 'GATE-01 US-Makro-Stand-Down (-60m/+30m CPI/FOMC/NFP) frei',
       ok: !state.macroStandDown.active && !state.macroStandDown.scheduleExpired,
     },
+    {
+      label: `GUARD-2 + Global Dir Cap (max ${effectiveMaxDir} dir · Fund ${config.e1AdverseFundingVetoBps > 0 ? `${config.e1AdverseFundingVetoBps}bp` : 'Aus'} / S4B-SL ${config.s4bMaxSlPct > 0 ? `${config.s4bMaxSlPct}%` : 'Aus'})`,
+      ok: config.e1AdverseFundingVetoBps > 0 && (!config.s4bEnabled || config.s4bMaxSlPct > 0),
+    },
   ];
 
   const parsedRiskPreview = Number(riskPct);
-  const highRiskPreview =
-    Number.isFinite(parsedRiskPreview) &&
-    parsedRiskPreview >= 1.8 &&
-    config.maxEquityDdPct <= 25.0;
+  const parsedS4bRiskPreview = Number(s4bRiskPct);
+  const maxRiskPreview = Math.max(
+    Number.isFinite(parsedRiskPreview) ? parsedRiskPreview : 0,
+    s4bEnabled && Number.isFinite(parsedS4bRiskPreview) ? parsedS4bRiskPreview : 0
+  );
+  const highRiskPreview = maxRiskPreview >= 1.8 && config.maxEquityDdPct <= 25.0;
 
   return (
     <div className="grid gap-5 lg:grid-cols-3">
@@ -259,7 +310,7 @@ export function SafetySettingsTab({
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              1.4R Chandelier-Physik (empfohlen: Tick Hardware-Stop)
+              Chandelier-Physik (E1 1.4R / S4B 1.6R · Tick Hardware-Stop)
             </label>
             <div className="grid grid-cols-2 gap-2">
               {(['BYBIT_LASTPRICE_TICK', 'BAR_1H_MARK'] as const).map((cm) => (
@@ -283,43 +334,190 @@ export function SafetySettingsTab({
           </div>
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-2 sm:items-end">
+        {/* v7.1 Dual-Sleeve & Risk-Scaling Controls */}
+        <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              Risiko pro Trade (% Equity, hart gedeckelt auf max {config.maxRiskPct.toFixed(1)}%)
+              Dual-Sleeve (S4B_XSEC 00:00 UTC)
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {([true, false] as const).map((enabled) => (
+                <button
+                  key={String(enabled)}
+                  type="button"
+                  onClick={() => {
+                    setS4bEnabled(enabled);
+                    setIsDirty(true);
+                  }}
+                  className={`rounded-lg border px-2.5 py-2 font-mono text-[11px] font-semibold transition ${
+                    s4bEnabled === enabled
+                      ? enabled
+                        ? 'border-violet-500 bg-violet-500/20 text-violet-200'
+                        : 'border-slate-500 bg-slate-800 text-slate-200'
+                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
+                  }`}
+                >
+                  {enabled ? 'Aktiv: 5 Slots / max 3 dir' : 'Aus: nur E1 (3 Slots / 2 dir)'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-300">
+              Inverse-Vol Risk Scaling (0.60x–1.30x)
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {([true, false] as const).map((enabled) => (
+                <button
+                  key={String(enabled)}
+                  type="button"
+                  onClick={() => {
+                    setInverseVolEnabled(enabled);
+                    setIsDirty(true);
+                  }}
+                  className={`rounded-lg border px-2.5 py-2 font-mono text-[11px] font-semibold transition ${
+                    inverseVolEnabled === enabled
+                      ? enabled
+                        ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200'
+                        : 'border-slate-500 bg-slate-800 text-slate-200'
+                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
+                  }`}
+                >
+                  {enabled ? 'Aktiv (0.60x–1.30x)' : 'Aus (1.00x fix)'}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1.5 block text-xs font-medium text-slate-300">
+            CPPI Drawdown-Bremse
+          </label>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {(['OFF', 'STD'] as const).map((cm) => (
+              <button
+                key={cm}
+                type="button"
+                onClick={() => {
+                  setCppiMode(cm);
+                  setIsDirty(true);
+                }}
+                className={`rounded-lg border px-3 py-2 font-mono text-xs font-semibold transition ${
+                  cppiMode === cm
+                    ? cm === 'STD'
+                      ? 'border-amber-500 bg-amber-500/20 text-amber-200'
+                      : 'border-sky-500 bg-sky-500/20 text-sky-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
+                }`}
+              >
+                {cm === 'OFF' ? 'OFF — Balanced $300' : 'STD — Fortress 10%→0.6x / 15%→0.35x'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Per-Sleeve Risk % */}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-300">
+              E1 Risiko % (Default 0.75% · max {config.maxRiskPct.toFixed(1)}%)
             </label>
             <input
               type="number"
               min="0.1"
               max={config.maxRiskPct}
-              step="0.1"
+              step="0.05"
               value={riskPct}
               onChange={(e) => {
                 setRiskPct(e.target.value);
                 setIsDirty(true);
               }}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none sm:w-48"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
             />
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+          <div className={!s4bEnabled ? 'opacity-60' : ''}>
+            <label className="mb-1.5 block text-xs font-medium text-slate-300">
+              S4B Risiko % (Default 0.75% · max {config.maxRiskPct.toFixed(1)}%)
+            </label>
             <input
-              type="checkbox"
-              checked={resetPeakEquity}
+              type="number"
+              min="0.1"
+              max={config.maxRiskPct}
+              step="0.05"
+              value={s4bRiskPct}
               onChange={(e) => {
-                setResetPeakEquity(e.target.checked);
+                setS4bRiskPct(e.target.value);
                 setIsDirty(true);
               }}
-              className="rounded border-slate-700 bg-slate-900 text-emerald-500"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-violet-500 focus:outline-none"
             />
-            <span>Peak-Equity neu kalibrieren (nach Ein-/Auszahlung)</span>
-          </label>
+          </div>
         </div>
+
+        {/* GUARD-2 Physik-Vetos */}
+        <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3.5">
+          <div className="mb-2.5 text-xs font-semibold text-slate-200">
+            GUARD-2 Physik-Vetos (0 = Deaktiviert)
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                E1 Crowded Funding (bp) · Default 2.0 (0=Aus)
+              </label>
+              <input
+                type="number"
+                min="0"
+                max="25"
+                step="0.5"
+                value={e1AdverseFundingVetoBps}
+                onChange={(e) => {
+                  setE1AdverseFundingVetoBps(e.target.value);
+                  setIsDirty(true);
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                S4B Max SL (%) · Default 4.5 (0=Aus)
+              </label>
+              <input
+                type="number"
+                min="0"
+                max="8"
+                step="0.1"
+                value={s4bMaxSlPct}
+                onChange={(e) => {
+                  setS4bMaxSlPct(e.target.value);
+                  setIsDirty(true);
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+          </div>
+        </div>
+
+        <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+          <input
+            type="checkbox"
+            checked={resetPeakEquity}
+            onChange={(e) => {
+              setResetPeakEquity(e.target.checked);
+              setIsDirty(true);
+            }}
+            className="rounded border-slate-700 bg-slate-900 text-emerald-500"
+          />
+          <span>Peak-Equity neu kalibrieren (nach Ein-/Auszahlung)</span>
+        </label>
 
         {(highRiskPreview || diagnostics?.riskVsKillSwitchWarning) && (
           <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
             {diagnostics?.riskVsKillSwitchWarning ??
-              `Hinweis: ${Number(riskPct).toFixed(1)}%/Trade erzeugt historisch ~27%–35% MaxDD und kann den 25% SAFE-04 Kill-Switch auslösen (empfohlen: 0.75%–1.5%).`}
+              `Hinweis: ${maxRiskPreview.toFixed(2)}%/Trade erzeugt historisch ~27%–35% MaxDD und kann den 25% SAFE-04 Kill-Switch auslösen (empfohlen: 0.75%–1.5%).`}
           </div>
         )}
 
@@ -358,6 +556,12 @@ export function SafetySettingsTab({
                 setChandelierMode(config.chandelierMode);
                 setBreadthMode(config.breadthMode);
                 setRiskPct(String(config.riskPct));
+                setS4bEnabled(config.s4bEnabled);
+                setS4bRiskPct(String(config.s4bRiskPct));
+                setInverseVolEnabled(config.inverseVolEnabled);
+                setCppiMode(config.cppiMode);
+                setE1AdverseFundingVetoBps(String(config.e1AdverseFundingVetoBps));
+                setS4bMaxSlPct(String(config.s4bMaxSlPct));
                 setResetPeakEquity(false);
                 setIsDirty(false);
                 setFeedback(null);

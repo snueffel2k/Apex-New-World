@@ -5,6 +5,7 @@ import type {
   BreadthSnapshot,
   OrderRecord,
   PureSignalV7,
+  SleeveId,
 } from '../shared/types.ts';
 
 interface ScannerForensicsTabProps {
@@ -57,10 +58,40 @@ function getHeatmapStyle(distPct: number): { backgroundColor: string; borderColo
   };
 }
 
+function SleeveBadge({ sleeve }: { sleeve?: SleeveId }) {
+  const isS4b = sleeve === 'S4B_XSEC';
+  return (
+    <span
+      title={isS4b ? 'Sleeve 2: S4B_XSEC (00:00 UTC)' : 'Sleeve 1: E1_PURE (1h H-Div)'}
+      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+        isS4b
+          ? 'border-violet-500/40 bg-violet-500/15 text-violet-300'
+          : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+      }`}
+    >
+      {isS4b ? 'S4B' : 'E1'}
+    </span>
+  );
+}
+
 function formatRejectBadge(reason: string): { label: string; className: string } {
   if (reason === 'LONDON_SWEEP_WINDOW') {
     return {
       label: 'London Sweep (07–13 UTC)',
+      className: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+    };
+  }
+  if (reason.startsWith('GUARD2_ADVERSE_FUNDING_VETO')) {
+    const detail = reason.replace(/^GUARD2_ADVERSE_FUNDING_VETO_?/, '').replaceAll('_', ' ');
+    return {
+      label: detail ? `GUARD-2: Crowded Funding (${detail})` : 'GUARD-2: Crowded Funding',
+      className: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+    };
+  }
+  if (reason.startsWith('GUARD2_S4B_WIDE_SL')) {
+    const detail = reason.replace(/^GUARD2_S4B_WIDE_SL_?/, '').replaceAll('_', ' ');
+    return {
+      label: detail ? `GUARD-2: S4B SL > 4.5% (${detail})` : 'GUARD-2: S4B SL > 4.5%',
       className: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
     };
   }
@@ -138,7 +169,7 @@ export function ScannerForensicsTab({
             40-Coin Pure Sensor Scanner & Forensik
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Stündlicher Close-Scan (XX:00:05 UTC) · E1_PURE + 4h SuperTrend + Same-Side WT1 ≥ 24 ·{' '}
+            Dual-Sleeve Scan (E1_PURE 1h + S4B_XSEC 00:00 UTC · GUARD-2) · 4h SuperTrend + Same-Side WT1 ≥ 24 ·{' '}
             <span className="font-mono text-slate-300">Letzter Scan: {formatUtcFull(lastScanAtMs)}</span>
           </p>
         </div>
@@ -243,7 +274,7 @@ export function ScannerForensicsTab({
                   : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
               }`}
             >
-              E1_PURE Freigegeben ({e1Signals.length})
+              Dual-Sleeve Freigegeben ({e1Signals.length})
             </button>
             <button
               type="button"
@@ -262,7 +293,7 @@ export function ScannerForensicsTab({
         {signalView === 'passed' ? (
           e1Signals.length === 0 ? (
             <div className="py-4 text-center text-xs text-slate-500">
-              Noch keine freigegebenen E1_PURE Signale gespeichert.
+              Noch keine freigegebenen Dual-Sleeve Signale gespeichert.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -270,18 +301,22 @@ export function ScannerForensicsTab({
                 <thead className="border-b border-slate-800 text-[11px] text-slate-400">
                   <tr>
                     <th className="py-2 pr-3">Zeit (UTC)</th>
+                    <th className="py-2 pr-3">Sleeve</th>
                     <th className="py-2 pr-3">Symbol</th>
                     <th className="py-2 pr-3">Setup</th>
                     <th className="py-2 pr-3">4h ST</th>
                     <th className="py-2 pr-3">WT1</th>
                     <th className="py-2 pr-3">Entry</th>
-                    <th className="py-2 pr-3">Swing16 SL</th>
+                    <th className="py-2 pr-3">Stop-Loss</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
                   {e1Signals.map((sig) => (
                     <tr key={sig.id} className="text-slate-200">
                       <td className="py-2 pr-3 text-slate-400">{formatUtcShort(sig.entryTsMs)}</td>
+                      <td className="py-2 pr-3">
+                        <SleeveBadge sleeve={sig.sleeve} />
+                      </td>
                       <td className="py-2 pr-3 font-bold">{sig.symbol}</td>
                       <td className="py-2 pr-3">
                         <span
@@ -314,6 +349,7 @@ export function ScannerForensicsTab({
               <thead className="border-b border-slate-800 text-[11px] text-slate-400">
                 <tr>
                   <th className="py-2 pr-3">Zeit (UTC)</th>
+                  <th className="py-2 pr-3">Sleeve</th>
                   <th className="py-2 pr-3">Symbol</th>
                   <th className="py-2 pr-3">Roh-Setup</th>
                   <th className="py-2 pr-3">4h ST</th>
@@ -325,6 +361,9 @@ export function ScannerForensicsTab({
                 {blockedSignals.map((sig) => (
                   <tr key={sig.id} className="text-slate-300">
                     <td className="py-2 pr-3 text-slate-400">{formatUtcShort(sig.entryTsMs)}</td>
+                    <td className="py-2 pr-3">
+                      <SleeveBadge sleeve={sig.sleeve} />
+                    </td>
                     <td className="py-2 pr-3 font-bold text-slate-200">{sig.symbol}</td>
                     <td className="py-2 pr-3">
                       <span
@@ -374,6 +413,7 @@ export function ScannerForensicsTab({
               <thead className="border-b border-slate-800 text-[11px] text-slate-400">
                 <tr>
                   <th className="py-2 pr-3">Zeit (UTC)</th>
+                  <th className="py-2 pr-3">Sleeve</th>
                   <th className="py-2 pr-3">Symbol</th>
                   <th className="py-2 pr-3">Side</th>
                   <th className="py-2 pr-3">Limit / Fill</th>
@@ -387,6 +427,9 @@ export function ScannerForensicsTab({
                 {recentOrders.map((ord) => (
                   <tr key={ord.id} className="text-slate-200">
                     <td className="py-2 pr-3 text-slate-400">{formatUtcShort(ord.createdAtMs)}</td>
+                    <td className="py-2 pr-3">
+                      <SleeveBadge sleeve={ord.sleeve} />
+                    </td>
                     <td className="py-2 pr-3 font-bold">{ord.symbol}</td>
                     <td className="py-2 pr-3">
                       <span className={ord.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}>
@@ -430,6 +473,7 @@ export function ScannerForensicsTab({
             <table className="w-full text-left font-mono text-xs">
               <thead className="border-b border-slate-800 text-[11px] text-slate-400">
                 <tr>
+                  <th className="py-2 pr-3">Sleeve</th>
                   <th className="py-2 pr-3">Symbol</th>
                   <th className="py-2 pr-3">Side</th>
                   <th className="py-2 pr-3">Entry → Exit</th>
@@ -443,6 +487,9 @@ export function ScannerForensicsTab({
               <tbody className="divide-y divide-slate-800/60">
                 {closed.map((p) => (
                   <tr key={p.id} className="text-slate-200">
+                    <td className="py-2 pr-3">
+                      <SleeveBadge sleeve={p.sleeve} />
+                    </td>
                     <td className="py-2 pr-3 font-bold">{p.symbol}</td>
                     <td className="py-2 pr-3">{p.side}</td>
                     <td className="py-2 pr-3">

@@ -8,16 +8,21 @@ import type {
   BreadthMode,
   BybitEnvironment,
   ChandelierMode,
+  CppiMode,
   EntryOrderType,
   ExecutionMode,
   RuntimeConfig,
   SafetyStatus,
+  SleeveId,
 } from '../../shared/types.ts';
 import {
+  clampAdverseFundingVetoBps,
   clampHtfAdxThreshold,
   clampHtfSuperTrendFactor,
   clampRiskPct,
+  clampS4bMaxSlPct,
   isLiveExecutionPermitted,
+  normalizeCppiMode,
 } from '../config/runtimeConfig.ts';
 import { normalizeBybitSymbol } from '../config/universe.ts';
 import type { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
@@ -98,7 +103,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     res.json({
       ok: true,
       service: 'apex-v7-pure-quant',
-      version: '7.0.0',
+      version: '7.1.0',
       executionMode: config.executionMode,
       bybitEnvironment: config.bybitEnvironment,
       timestampMs: Date.now(),
@@ -356,13 +361,17 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         breadth: result.breadth,
         macroStandDown: result.macroStandDown,
         ordersPlaced: result.ordersPlaced,
-        outcomes: result.outcomes.map((o) => ({
-          signalId: o.signalId,
-          symbol: o.symbol,
-          action: o.action,
-          placed: o.placed,
-          reason: o.reason,
-        })),
+        outcomes: result.outcomes.map((o) => {
+          const sleeve = (o as { sleeve?: SleeveId }).sleeve;
+          return {
+            signalId: o.signalId,
+            ...(sleeve ? { sleeve } : {}),
+            symbol: o.symbol,
+            action: o.action,
+            placed: o.placed,
+            reason: o.reason,
+          };
+        }),
         warnings: result.warnings,
       };
       res.json(payload);
@@ -413,6 +422,32 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       typeof body.riskPct === 'number'
         ? clampRiskPct(body.riskPct, current.maxRiskPct)
         : current.riskPct;
+
+    const nextS4bEnabled =
+      typeof body.s4bEnabled === 'boolean' ? body.s4bEnabled : current.s4bEnabled;
+
+    const nextS4bRiskPct =
+      typeof body.s4bRiskPct === 'number'
+        ? clampRiskPct(body.s4bRiskPct, current.maxRiskPct)
+        : current.s4bRiskPct;
+
+    const nextInverseVolEnabled =
+      typeof body.inverseVolEnabled === 'boolean'
+        ? body.inverseVolEnabled
+        : current.inverseVolEnabled;
+
+    const nextCppiMode: CppiMode =
+      body.cppiMode !== undefined ? normalizeCppiMode(body.cppiMode) : current.cppiMode;
+
+    const nextE1AdverseFundingVetoBps =
+      typeof body.e1AdverseFundingVetoBps === 'number'
+        ? clampAdverseFundingVetoBps(body.e1AdverseFundingVetoBps)
+        : current.e1AdverseFundingVetoBps;
+
+    const nextS4bMaxSlPct =
+      typeof body.s4bMaxSlPct === 'number'
+        ? clampS4bMaxSlPct(body.s4bMaxSlPct)
+        : current.s4bMaxSlPct;
 
     if (nextMode === 'AUTO_LIVE' && current.executionMode !== 'AUTO_LIVE') {
       try {
@@ -466,6 +501,12 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       chandelierMode: nextChandelierMode,
       breadthMode: nextBreadth,
       riskPct: nextRiskPct,
+      s4bEnabled: nextS4bEnabled,
+      s4bRiskPct: nextS4bRiskPct,
+      inverseVolEnabled: nextInverseVolEnabled,
+      cppiMode: nextCppiMode,
+      e1AdverseFundingVetoBps: nextE1AdverseFundingVetoBps,
+      s4bMaxSlPct: nextS4bMaxSlPct,
       htfSuperTrendFactor:
         typeof body.htfSuperTrendFactor === 'number'
           ? clampHtfSuperTrendFactor(body.htfSuperTrendFactor)
@@ -483,6 +524,12 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       chandelierMode: nextConfig.chandelierMode,
       breadthMode: nextConfig.breadthMode,
       riskPct: nextConfig.riskPct,
+      s4bEnabled: nextConfig.s4bEnabled,
+      s4bRiskPct: nextConfig.s4bRiskPct,
+      inverseVolEnabled: nextConfig.inverseVolEnabled,
+      cppiMode: nextConfig.cppiMode,
+      e1AdverseFundingVetoBps: nextConfig.e1AdverseFundingVetoBps,
+      s4bMaxSlPct: nextConfig.s4bMaxSlPct,
       htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
       htfAdxThreshold: nextConfig.htfAdxThreshold,
     });
