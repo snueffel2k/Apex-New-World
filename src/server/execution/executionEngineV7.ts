@@ -1,7 +1,10 @@
 import type {
   BreadthMode,
   BreadthSnapshot,
+  BybitEnvironment,
   BybitInstrumentSpec,
+  ChandelierMode,
+  EntryOrderType,
   MacroEventEntry,
   MacroStandDownStatus,
   OhlcvBar,
@@ -50,6 +53,7 @@ export interface ChandelierAttachmentResult {
   stopLoss: number;
   activePrice: number | null;
   trailingStop: number;
+  skippedUnchanged?: boolean;
   retCode?: number;
   retMsg?: string;
   error?: string;
@@ -64,8 +68,13 @@ export interface ScanCycleOptions {
   bars4hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>;
   instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
   macroEvents?: readonly MacroEventEntry[];
-  /** Signals with entryTsMs within this window of nowMs are eligible for execution (default 75m). */
+  /**
+   * Signals with `entryTsMs` within `[nowMs - entryFreshnessMs, nowMs]` are eligible for execution.
+   * Default: `20m` (strictly `< 60m` so prior-hour blocked signals can NEVER zombie-fire an hour late or post-GATE-01!).
+   */
   entryFreshnessMs?: number;
+  postOnlyVerifyDelayMs?: number;
+  klineRollRetryDelayMs?: number;
 }
 
 export interface OrderPlacementOutcome {
@@ -89,6 +98,9 @@ export interface ScanCycleResult {
   outcomes: OrderPlacementOutcome[];
   warnings: string[];
 }
+
+const MAX_KLINE_CACHE_1H = 2_400; // 100 days -> 99.98% EMA(480) convergence
+const MAX_KLINE_CACHE_4H = 360;
 
 function decimalsForStep(step: number): number {
   if (!Number.isFinite(step) || step <= 0) return 8;
@@ -137,9 +149,9 @@ export type BboClampResult =
 
 /**
  * Clamps a PostOnly limit price to the passive Maker side of live BBO WITHOUT ever chasing:
- * - SHORT: `max(signalLimitPrice, ask1Price + extraMakerTicks * tickSize)` (only improves entry upwards)
- * - LONG:  `min(signalLimitPrice, bid1Price - extraMakerTicks * tickSize)` (only improves entry downwards)
- * Rejects if price drifted too far toward SL (> 50% of original SL distance consumed, or < 1.0% SL remaining).
+ * - SHORT: `max(signalLimitPrice, ask1Price + extraMakerTicks * tickSize)`
+ * - LONG:  `min(signalLimitPrice, bid1Price - extraMakerTicks * tickSize)`
+ * Rejects if price drifted too far toward SL (`> 50%` of original SL distance consumed, or below effective SL floor).
  */
 export function clampPostOnlyLimitToBbo(params: {
   signalLimitPrice: number;
@@ -167,6 +179,10 @@ export function clampPostOnlyLimitToBbo(params: {
   }
 
   const origSlDist = Math.abs(signalLimitPrice - slPrice);
+  const origSlPct = signalLimitPrice > 0 ? (origSlDist / signalLimitPrice) * 100 : minSlPct;
+  // Prevent false rejection of 1.0%-floored Swing16 signals when bid1/ask1 is 1-5 ticks inside spread
+  const effectiveMinSlPct = Math.max(0.5, Math.min(minSlPct, origSlPct * 0.85));
+
   let target = signalLimitPrice;
   let clampedToBbo = false;
 
@@ -204,7 +220,7 @@ export function clampPostOnlyLimitToBbo(params: {
     const remainingSlDist = Math.abs(target - slPrice);
     const consumedFrac = 1 - remainingSlDist / origSlDist;
     const remainingSlPct = (remainingSlDist / target) * 100;
-    if (consumedFrac > maxDriftFrac || remainingSlPct < minSlPct) {
+    if (consumedFrac > maxDriftFrac || remainingSlPct < effectiveMinSlPct) {
       return {
         ok: false,
         reason: `ENTRY_DRIFT_TOWARD_SL: price drifted ${(consumedFrac * 100).toFixed(1)}% toward SL (remaining SL ${remainingSlPct.toFixed(2)}%)`,
@@ -215,12 +231,128 @@ export function clampPostOnlyLimitToBbo(params: {
   return { ok: true, limitPrice: target, clampedToBbo };
 }
 
+/**
+ * Computes a bounded marketable IOC Limit price:
+ * - Captures immediate market fills without PostOnly queue adverse selection
+ * - Rejects if live BBO already moved `> maxEntrySlippageBps` favorably (anti-chase slippage cap)
+ * - Rejects if live BBO moved `> 50%` adversely toward SL (Drift Guard)
+ */
+export function computeBoundedIocLimitPrice(params: {
+  signalEntryPrice: number;
+  slPrice: number;
+  side: SignalDirection;
+  tickSize: number;
+  bid1Price?: number;
+  ask1Price?: number;
+  maxEntrySlippageBps?: number;
+}): { ok: true; limitPrice: number } | { ok: false; reason: string } {
+  const { signalEntryPrice, slPrice, side, tickSize } = params;
+  const maxSlipBps = Math.max(1, params.maxEntrySlippageBps ?? 15);
+  const maxSlipFrac = maxSlipBps / 10_000;
+  const origSlDist = Math.abs(signalEntryPrice - slPrice);
+  const origSlPct = signalEntryPrice > 0 ? (origSlDist / signalEntryPrice) * 100 : 1.0;
+  const effectiveMinSlPct = Math.max(0.5, Math.min(1.0, origSlPct * 0.85));
+
+  const hasBbo =
+    typeof params.bid1Price === 'number' &&
+    params.bid1Price > 0 &&
+    typeof params.ask1Price === 'number' &&
+    params.ask1Price > 0;
+
+  if (side === 'LONG') {
+    const maxAllowedPrice = roundToTick(signalEntryPrice * (1 + maxSlipFrac), tickSize);
+    if (!hasBbo) {
+      return { ok: true, limitPrice: Math.max(tickSize, maxAllowedPrice) };
+    }
+    const ask1 = params.ask1Price!;
+    if (ask1 > maxAllowedPrice + 1e-12) {
+      return {
+        ok: false,
+        reason: `IOC_SLIPPAGE_CAP_EXCEEDED: LONG ask1 ${ask1} exceeds ${maxSlipBps}bps cap ${maxAllowedPrice}`,
+      };
+    }
+    if (ask1 <= slPrice + 3 * tickSize) {
+      return {
+        ok: false,
+        reason: `ENTRY_DRIFT_TOWARD_SL: LONG ask1 ${ask1} breached/too close to SL ${slPrice}`,
+      };
+    }
+    if (ask1 < signalEntryPrice && origSlDist > 0) {
+      const remDist = ask1 - slPrice;
+      const consumed = 1 - remDist / origSlDist;
+      const remPct = (remDist / ask1) * 100;
+      if (consumed > 0.5 || remPct < effectiveMinSlPct) {
+        return {
+          ok: false,
+          reason: `ENTRY_DRIFT_TOWARD_SL: LONG price drifted ${(consumed * 100).toFixed(1)}% toward SL`,
+        };
+      }
+    }
+    const iocCeiling = roundToTick(Math.min(maxAllowedPrice, ask1 * (1 + maxSlipFrac * 0.5) + tickSize), tickSize);
+    return { ok: true, limitPrice: Math.max(ask1, iocCeiling) };
+  } else {
+    const minAllowedPrice = roundToTick(Math.max(tickSize, signalEntryPrice * (1 - maxSlipFrac)), tickSize);
+    if (!hasBbo) {
+      return { ok: true, limitPrice: minAllowedPrice };
+    }
+    const bid1 = params.bid1Price!;
+    if (bid1 < minAllowedPrice - 1e-12) {
+      return {
+        ok: false,
+        reason: `IOC_SLIPPAGE_CAP_EXCEEDED: SHORT bid1 ${bid1} below ${maxSlipBps}bps cap ${minAllowedPrice}`,
+      };
+    }
+    if (bid1 >= slPrice - 3 * tickSize) {
+      return {
+        ok: false,
+        reason: `ENTRY_DRIFT_TOWARD_SL: SHORT bid1 ${bid1} breached/too close to SL ${slPrice}`,
+      };
+    }
+    if (bid1 > signalEntryPrice && origSlDist > 0) {
+      const remDist = slPrice - bid1;
+      const consumed = 1 - remDist / origSlDist;
+      const remPct = (remDist / bid1) * 100;
+      if (consumed > 0.5 || remPct < effectiveMinSlPct) {
+        return {
+          ok: false,
+          reason: `ENTRY_DRIFT_TOWARD_SL: SHORT price drifted ${(consumed * 100).toFixed(1)}% toward SL`,
+        };
+      }
+    }
+    const iocFloor = roundToTick(Math.max(minAllowedPrice, bid1 * (1 - maxSlipFrac * 0.5) - tickSize), tickSize);
+    return { ok: true, limitPrice: Math.min(bid1, Math.max(tickSize, iocFloor)) };
+  }
+}
+
 export function filterClosedBars(
   bars: readonly OhlcvBar[],
   intervalMs: number,
   nowMs: number
 ): OhlcvBar[] {
   return bars.filter((b) => b.open_time + intervalMs <= nowMs);
+}
+
+function mergeAndDeduplicateBars(
+  existing: readonly OhlcvBar[],
+  incoming: readonly OhlcvBar[],
+  maxBars: number
+): OhlcvBar[] {
+  const byTs = new Map<number, OhlcvBar>();
+  for (const b of existing) byTs.set(b.open_time, b);
+  for (const b of incoming) byTs.set(b.open_time, b);
+  const merged = Array.from(byTs.values()).sort((a, b) => a.open_time - b.open_time);
+  return merged.length > maxBars ? merged.slice(merged.length - maxBars) : merged;
+}
+
+function hasContiguousSpacing(bars: readonly OhlcvBar[], intervalMs: number): boolean {
+  if (bars.length <= 1) return true;
+  const checkStart = Math.max(1, bars.length - 500);
+  for (let i = checkStart; i < bars.length; i++) {
+    if (bars[i].open_time - bars[i - 1].open_time !== intervalMs) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -308,11 +440,14 @@ export function checkPortfolioSlots(
 }
 
 /**
- * Atomic Bybit Hardware Chandelier (1.4R):
- * Single `/v5/position/trading-stop` call setting:
- * - stopLoss = entry ∓ 1.0 * slAbsDist (MarkPrice), never widening existing tighter SL
- * - activePrice = entry ± 0.4 * slAbsDist (omitted if markPrice has already crossed activePrice so Bybit activates immediately instead of rejecting 10001)
- * - trailingStop = 1.4 * slAbsDist
+ * Bybit Server-Side Hardware Chandelier (1.4R):
+ * Supports two server-side execution modes via `/v5/position/trading-stop` (`tpslMode: 'Full'`):
+ * - `'BAR_1H_MARK'` (Recommended 1:1 Backtest Parity):
+ *     Keeps a permanent server-side `MarkPrice` `stopLoss` on Bybit (`1.0R` initially) and ratchets
+ *     `stopLoss` server-side on closed 1h bars (`closed1hExtremePrice ∓ 1.4R` once `±0.4R` reached),
+ *     eliminating `LastPrice` tick-wick stop-outs and `10001`/`110059` trailingStop conflicts.
+ * - `'BYBIT_LASTPRICE_TICK'`:
+ *     Uses Bybit's native tick-by-tick `trailingStop` + `activePrice` (validated against `lastPrice` AND `markPrice`).
  */
 export async function attachHardwareChandelier(params: {
   client: Pick<BybitV5Client, 'setTradingStop'>;
@@ -321,44 +456,58 @@ export async function attachHardwareChandelier(params: {
   entryPrice: number;
   slPrice: number;
   markPrice?: number;
+  lastPrice?: number;
   tickSize: number;
   trailR?: number;
   activationR?: number;
+  trailingStopDistOverride?: number;
+  activationPriceOverride?: number;
+  chandelierMode?: ChandelierMode;
+  closed1hExtremePrice?: number | null;
   currentSl?: number | null;
+  currentTrailingStop?: number | null;
   positionIdx?: number;
 }): Promise<ChandelierAttachmentResult> {
+  const mode: ChandelierMode = params.chandelierMode ?? 'BYBIT_LASTPRICE_TICK';
   const trailR = params.trailR ?? 1.4;
   const activationR = params.activationR ?? 0.4;
   const slAbsDist = Math.abs(params.entryPrice - params.slPrice);
   const markPrice = params.markPrice ?? params.entryPrice;
+  const lastPrice = params.lastPrice ?? markPrice;
 
   const rawSl =
     params.side === 'LONG' ? params.entryPrice - slAbsDist : params.entryPrice + slAbsDist;
   const candidateActivePrice = roundToTick(
-    params.side === 'LONG'
-      ? params.entryPrice + activationR * slAbsDist
-      : params.entryPrice - activationR * slAbsDist,
+    params.activationPriceOverride ??
+      (params.side === 'LONG'
+        ? params.entryPrice + activationR * slAbsDist
+        : params.entryPrice - activationR * slAbsDist),
     params.tickSize
   );
-  const trailingStop = roundToTick(trailR * slAbsDist, params.tickSize);
+  const trailingDist = roundToTick(
+    params.trailingStopDistOverride ?? trailR * slAbsDist,
+    params.tickSize
+  );
 
-  // Check if markPrice has already passed activation price; if so, omit activePrice so Bybit activates trailing immediately
-  const activePricePassed =
-    params.side === 'LONG'
-      ? markPrice >= candidateActivePrice - 1e-12
-      : markPrice <= candidateActivePrice + 1e-12;
-  const effectiveActivePrice: number | null = activePricePassed ? null : candidateActivePrice;
+  let desiredSl = rawSl;
+  if (mode === 'BAR_1H_MARK' && typeof params.closed1hExtremePrice === 'number' && params.closed1hExtremePrice > 0) {
+    if (params.side === 'LONG' && params.closed1hExtremePrice >= candidateActivePrice - 1e-12) {
+      desiredSl = Math.max(desiredSl, params.closed1hExtremePrice - trailingDist);
+    } else if (params.side === 'SHORT' && params.closed1hExtremePrice <= candidateActivePrice + 1e-12) {
+      desiredSl = Math.min(desiredSl, params.closed1hExtremePrice + trailingDist);
+    }
+  }
 
-  let stopLoss = roundToTick(rawSl, params.tickSize);
+  let stopLoss = roundToTick(desiredSl, params.tickSize);
   try {
-    // If an existing SL on exchange is already tighter than rawSl, preserve the tighter SL rather than widening
+    // Preserve tighter existing SL on exchange (never widen!)
     const targetSl =
       params.currentSl !== null &&
       params.currentSl !== undefined &&
       params.currentSl > 0 &&
-      (params.side === 'LONG' ? params.currentSl > rawSl : params.currentSl < rawSl)
+      (params.side === 'LONG' ? params.currentSl > desiredSl : params.currentSl < desiredSl)
         ? params.currentSl
-        : rawSl;
+        : desiredSl;
 
     stopLoss = assertNeverWidenSl({
       side: params.side,
@@ -368,13 +517,61 @@ export async function attachHardwareChandelier(params: {
       tickSize: params.tickSize,
     });
 
+    if (mode === 'BAR_1H_MARK') {
+      const existingSl = params.currentSl ?? 0;
+      const existingTrail = params.currentTrailingStop ?? 0;
+      // If exchange already holds the exact same (or tighter) MarkPrice stopLoss and no legacy trailingStop, skip redundant API call
+      if (
+        existingSl > 0 &&
+        existingTrail <= 0 &&
+        Math.abs(existingSl - stopLoss) < params.tickSize * 0.5
+      ) {
+        return {
+          ok: true,
+          stopLoss: existingSl,
+          activePrice: candidateActivePrice,
+          trailingStop: 0,
+          skippedUnchanged: true,
+          retCode: 0,
+          retMsg: 'UNCHANGED',
+        };
+      }
+
+      const res = await params.client.setTradingStop({
+        symbol: params.symbol,
+        tpslMode: 'Full',
+        stopLoss: formatFixedDecimal(stopLoss, params.tickSize),
+        ...(existingTrail > 0 ? { trailingStop: '0' } : {}),
+        slTriggerBy: 'MarkPrice',
+        positionIdx: params.positionIdx ?? 0,
+      });
+      return {
+        ok: res.retCode === 0 || res.retCode === 34040,
+        stopLoss,
+        activePrice: candidateActivePrice,
+        trailingStop: 0,
+        retCode: res.retCode,
+        retMsg: res.retMsg,
+      };
+    }
+
+    // Native BYBIT_LASTPRICE_TICK mode: Bybit validates activePrice against LastPrice (NOT MarkPrice)!
+    const refTriggerPrice =
+      params.side === 'LONG' ? Math.max(markPrice, lastPrice) : Math.min(markPrice, lastPrice);
+    const activePricePassed =
+      params.side === 'LONG'
+        ? refTriggerPrice >= candidateActivePrice - 1e-12
+        : refTriggerPrice <= candidateActivePrice + 1e-12;
+    const effectiveActivePrice: number | null = activePricePassed ? null : candidateActivePrice;
+
     const res = await params.client.setTradingStop({
       symbol: params.symbol,
+      tpslMode: 'Full',
       stopLoss: formatFixedDecimal(stopLoss, params.tickSize),
       ...(effectiveActivePrice !== null
         ? { activePrice: formatFixedDecimal(effectiveActivePrice, params.tickSize) }
         : {}),
-      trailingStop: formatFixedDecimal(trailingStop, params.tickSize),
+      trailingStop: formatFixedDecimal(trailingDist, params.tickSize),
       slTriggerBy: 'MarkPrice',
       positionIdx: params.positionIdx ?? 0,
     });
@@ -382,7 +579,7 @@ export async function attachHardwareChandelier(params: {
       ok: res.retCode === 0 || res.retCode === 34040,
       stopLoss,
       activePrice: effectiveActivePrice,
-      trailingStop,
+      trailingStop: trailingDist,
       retCode: res.retCode,
       retMsg: res.retMsg,
     };
@@ -390,8 +587,8 @@ export async function attachHardwareChandelier(params: {
     return {
       ok: false,
       stopLoss,
-      activePrice: effectiveActivePrice,
-      trailingStop,
+      activePrice: mode === 'BAR_1H_MARK' ? candidateActivePrice : null,
+      trailingStop: mode === 'BAR_1H_MARK' ? 0 : trailingDist,
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -420,6 +617,8 @@ export class ExecutionEngineV7 {
   private readonly getConfig: () => RuntimeConfig;
   private readonly symbolMutex: SymbolOrderMutex;
   private readonly instrumentCache = new Map<string, BybitInstrumentSpec>();
+  private readonly klineCache1h = new Map<string, OhlcvBar[]>();
+  private readonly klineCache4h = new Map<string, OhlcvBar[]>();
   private readonly onAlert?: (params: {
     title: string;
     message: string;
@@ -427,6 +626,8 @@ export class ExecutionEngineV7 {
     tags?: string[];
   }) => void;
   private scanInFlightPromise: Promise<ScanCycleResult> | null = null;
+
+  private readonly persistedSignalIds = new Set<string>();
 
   constructor(deps: {
     store: SqliteStoreV7;
@@ -453,6 +654,15 @@ export class ExecutionEngineV7 {
 
   public isScanInFlight(): boolean {
     return this.scanInFlightPromise !== null;
+  }
+
+  public getCachedClosedBars1h(symbol: string): readonly OhlcvBar[] | undefined {
+    return this.klineCache1h.get(normalizeBybitSymbol(symbol));
+  }
+
+  public clearKlineCaches(): void {
+    this.klineCache1h.clear();
+    this.klineCache4h.clear();
   }
 
   public async resolveInstrumentSpec(
@@ -488,6 +698,64 @@ export class ExecutionEngineV7 {
     return config.shadowEquityUsd;
   }
 
+  /**
+   * Fetches and maintains a verified contiguous 2,000+ closed-bar ring buffer per symbol:
+   * - Cold boot: fetches up to 2 pages (`2,000` 1h bars -> 99.84% EMA(480) convergence, eliminating the 999-bar seed drift!)
+   * - Warm hourly scans: fetches only the newly closed delta bars (`limit = 5..15`), cutting bandwidth & Tokyo RTT latency by >95%
+   * - Automatic gap detection: falls back to full 2-page resync if any timestamp discontinuity is detected.
+   */
+  public async fetchConvergedClosedKlines(
+    symbol: string,
+    interval: '60' | '240',
+    nowMs: number
+  ): Promise<OhlcvBar[]> {
+    const norm = normalizeBybitSymbol(symbol);
+    const intervalMs = interval === '60' ? ONE_HOUR_MS : FOUR_HOUR_MS;
+    const cacheMap = interval === '60' ? this.klineCache1h : this.klineCache4h;
+    const maxCache = interval === '60' ? MAX_KLINE_CACHE_1H : MAX_KLINE_CACHE_4H;
+    const existing = cacheMap.get(norm) ?? [];
+
+    if (existing.length >= (interval === '60' ? 480 : 120)) {
+      const lastOpen = existing[existing.length - 1].open_time;
+      const missingBars = Math.floor((nowMs - lastOpen) / intervalMs);
+      if (missingBars <= 0) {
+        return filterClosedBars(existing, intervalMs, nowMs);
+      }
+      if (missingBars <= 20) {
+        const deltaRaw = await this.client.getKlines(norm, interval, Math.min(50, missingBars + 4));
+        const deltaClosed = filterClosedBars(deltaRaw, intervalMs, nowMs);
+        const merged = mergeAndDeduplicateBars(existing, deltaClosed, maxCache);
+        if (hasContiguousSpacing(merged, intervalMs)) {
+          cacheMap.set(norm, merged);
+          return merged;
+        }
+      }
+    }
+
+    // Full initial or recovery fetch (2 pages = 2,000 bars for 1h; 1 page = 300 bars for 4h)
+    const firstLimit = interval === '60' ? 1000 : 300;
+    const page1 = await this.client.getKlines(norm, interval, firstLimit);
+    let combined = page1;
+
+    if (interval === '60' && page1.length >= 900) {
+      const earliestOpen = page1[0].open_time;
+      if (earliestOpen > intervalMs) {
+        try {
+          const page2 = await this.client.getKlines(norm, '60', 1000, undefined, earliestOpen - 1);
+          combined = mergeAndDeduplicateBars(page2, page1, maxCache);
+        } catch {
+          // Keep page1 if historical backfill page transiently fails
+        }
+      }
+    }
+
+    const closed = filterClosedBars(combined, intervalMs, nowMs);
+    if (closed.length > 0) {
+      cacheMap.set(norm, closed);
+    }
+    return closed;
+  }
+
   public async runHourlyScanCycle(options: ScanCycleOptions = {}): Promise<ScanCycleResult> {
     if (this.scanInFlightPromise) {
       return this.scanInFlightPromise;
@@ -505,10 +773,13 @@ export class ExecutionEngineV7 {
   private async runHourlyScanCycleInner(options: ScanCycleOptions = {}): Promise<ScanCycleResult> {
     const nowMs = options.nowMs ?? Date.now();
     const config = this.getConfig();
+    const envScope: BybitEnvironment | undefined =
+      config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
     const symbols = (options.symbols ?? APEX_V7_UNIVERSE).map(normalizeBybitSymbol);
     const concurrency = Math.max(1, options.concurrency ?? 8);
     const executeEntries = options.executeEntries ?? true;
-    const entryFreshnessMs = options.entryFreshnessMs ?? 75 * 60_000;
+    // Strictly 20m (< 60m) by default so prior-hour blocked signals NEVER zombie-fire an hour late!
+    const entryFreshnessMs = options.entryFreshnessMs ?? 20 * 60_000;
     const warnings: string[] = [];
 
     const bars1hBySymbol = new Map<string, OhlcvBar[]>();
@@ -516,12 +787,12 @@ export class ExecutionEngineV7 {
 
     await mapWithConcurrency(symbols, concurrency, async (symbol) => {
       try {
-        const raw1h =
-          options.bars1hBySymbol?.get(symbol) ?? (await this.client.getKlines(symbol, '60', 1000));
-        const raw4h =
-          options.bars4hBySymbol?.get(symbol) ?? (await this.client.getKlines(symbol, '240', 250));
-        const closed1h = filterClosedBars(raw1h, ONE_HOUR_MS, nowMs);
-        const closed4h = filterClosedBars(raw4h, FOUR_HOUR_MS, nowMs);
+        const closed1h = options.bars1hBySymbol?.get(symbol)
+          ? filterClosedBars(options.bars1hBySymbol.get(symbol)!, ONE_HOUR_MS, nowMs)
+          : await this.fetchConvergedClosedKlines(symbol, '60', nowMs);
+        const closed4h = options.bars4hBySymbol?.get(symbol)
+          ? filterClosedBars(options.bars4hBySymbol.get(symbol)!, FOUR_HOUR_MS, nowMs)
+          : await this.fetchConvergedClosedKlines(symbol, '240', nowMs);
         if (closed1h.length > 0) bars1hBySymbol.set(symbol, closed1h);
         if (closed4h.length > 0) bars4hBySymbol.set(symbol, closed4h);
       } catch (err) {
@@ -531,7 +802,46 @@ export class ExecutionEngineV7 {
       }
     });
 
-    const breadth = computeCausalBreadthSnapshot(bars1hBySymbol, undefined, config.breadthMode);
+    // At XX:00:05 UTC, ensure lagging symbols have rolled the just-closed (XX-1):00 1h bar so Breadth is 100% timestamp-aligned
+    const expectedClosed1hOpenMs = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS - ONE_HOUR_MS;
+    const retryDelayMs = options.klineRollRetryDelayMs ?? 1_000;
+    if (
+      !options.bars1hBySymbol &&
+      bars1hBySymbol.size > 0 &&
+      nowMs - (expectedClosed1hOpenMs + ONE_HOUR_MS) <= 45_000
+    ) {
+      const lagging = symbols.filter((sym) => {
+        const b = bars1hBySymbol.get(sym);
+        return b && b.length > 0 && b[b.length - 1].open_time < expectedClosed1hOpenMs;
+      });
+      if (lagging.length > 0 && lagging.length < symbols.length) {
+        if (retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        }
+        await mapWithConcurrency(lagging, concurrency, async (symbol) => {
+          try {
+            const refreshed = await this.fetchConvergedClosedKlines(symbol, '60', nowMs);
+            if (refreshed.length > 0) bars1hBySymbol.set(symbol, refreshed);
+          } catch {
+            // Keep existing bars if retry fails
+          }
+        });
+      }
+    }
+
+    const alignedCount = Array.from(bars1hBySymbol.values()).filter(
+      (b) => b.length > 0 && b[b.length - 1].open_time === expectedClosed1hOpenMs
+    ).length;
+    const targetBarOpenTimeMs =
+      !options.bars1hBySymbol && alignedCount >= Math.min(32, bars1hBySymbol.size)
+        ? expectedClosed1hOpenMs
+        : undefined;
+
+    const breadth = computeCausalBreadthSnapshot(
+      bars1hBySymbol,
+      targetBarOpenTimeMs,
+      config.breadthMode
+    );
     this.store.saveBreadthSnapshot(breadth);
 
     const macroStandDown = evaluateMacroStandDown(nowMs, options.macroEvents);
@@ -546,10 +856,13 @@ export class ExecutionEngineV7 {
       const htfBars = bars4hBySymbol.get(symbol);
       if (!ltfBars || !htfBars || ltfBars.length === 0) continue;
 
+      const sensorLtf = ltfBars.length > 1_000 ? ltfBars.slice(-1_000) : ltfBars;
+      const sensorHtf = htfBars.length > 260 ? htfBars.slice(-260) : htfBars;
+
       const found = scanPureSensorV7({
         symbol,
-        ltfBars,
-        htfBars,
+        ltfBars: sensorLtf,
+        htfBars: sensorHtf,
         options: {
           htfSuperTrendFactor: config.htfSuperTrendFactor,
           htfSuperTrendAtrPeriod: config.htfSuperTrendAtrPeriod,
@@ -563,7 +876,15 @@ export class ExecutionEngineV7 {
       }
     }
 
-    this.store.upsertSignalsBatch(allSignals, nowMs);
+    const unseenSignals = allSignals.filter((s) => !this.persistedSignalIds.has(s.id));
+    if (unseenSignals.length > 0) {
+      this.store.upsertSignalsBatch(unseenSignals, nowMs);
+      for (const s of unseenSignals) this.persistedSignalIds.add(s.id);
+      if (this.persistedSignalIds.size > 20_000) {
+        this.persistedSignalIds.clear();
+        for (const s of allSignals) this.persistedSignalIds.add(s.id);
+      }
+    }
     this.store.setKv('last_scan_at_ms', nowMs, nowMs);
 
     allSignals.sort((a, b) => b.entryTsMs - a.entryTsMs || a.symbol.localeCompare(b.symbol));
@@ -614,7 +935,7 @@ export class ExecutionEngineV7 {
       };
     }
 
-    const killState = this.store.getKillSwitchState();
+    const killState = this.store.getKillSwitchState(config.executionMode, envScope);
     if (killState.halted) {
       warnings.push(`Kill-switch active: ${killState.reason ?? 'halted'}`);
       return {
@@ -693,12 +1014,12 @@ export class ExecutionEngineV7 {
       }
     }
 
-    this.store.setPeakEquityUsd(equityUsd, config.executionMode);
-    const peakEquityUsd = this.store.getPeakEquityUsd(config.executionMode) ?? equityUsd;
-    const cbResetAtMs = this.store.getCircuitBreakerResetAtMs(config.executionMode);
+    this.store.setPeakEquityUsd(equityUsd, config.executionMode, envScope);
+    const peakEquityUsd = this.store.getPeakEquityUsd(config.executionMode, envScope) ?? equityUsd;
+    const cbResetAtMs = this.store.getCircuitBreakerResetAtMs(config.executionMode, envScope);
 
     const closed24h = this.store
-      .getClosedPositionsSince(nowMs - 24 * 3600_000, config.executionMode)
+      .getClosedPositionsSince(nowMs - 24 * 3600_000, config.executionMode, envScope)
       .filter((p) => p.trueR !== null && p.closedAtMs !== null)
       .map((p) => ({ trueR: p.trueR as number, closedAtMs: p.closedAtMs as number }));
 
@@ -712,10 +1033,16 @@ export class ExecutionEngineV7 {
       circuitBreakerResetAtMs: cbResetAtMs,
     });
     if (safe04.safeModeHalted) {
-      this.store.setKillSwitchState(true, safe04.haltReason, nowMs);
+      // Permanent SQLite kill-switch ONLY on 25% Equity DD breach; -4.0R 24h cap is a rolling 24h circuit breaker!
+      if (safe04.drawdownPct >= config.maxEquityDdPct) {
+        this.store.setKillSwitchState(true, safe04.haltReason, nowMs, {
+          mode: config.executionMode,
+          bybitEnv: envScope,
+        });
+      }
       warnings.push(safe04.haltReason ?? 'SAFE-04 halted');
       this.onAlert?.({
-        title: `Apex v7 SAFE-04 HALT (${config.executionMode})`,
+        title: `Apex v7 SAFE-04 HALT (${config.executionMode}${envScope ? ` · ${envScope}` : ''})`,
         message: safe04.haltReason ?? 'SAFE-04 halted trading',
         priority: 'urgent',
         tags: ['rotating_light'],
@@ -736,13 +1063,31 @@ export class ExecutionEngineV7 {
 
     if (config.executionMode === 'AUTO_LIVE') {
       try {
-        const [liveOrders, livePositions] = await Promise.all([
+        const [liveOrders, livePositions, posMode] = await Promise.all([
           this.client.getOpenOrders(),
           this.client.getPositions(),
+          this.client.checkOneWayPositionMode('BTCUSDT').catch(() => ({ oneWayMode: true, detectedPositionIdx: [0] })),
         ]);
+        if (!posMode.oneWayMode) {
+          const hedgeMsg = `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode (positionIdx=0).`;
+          warnings.push(hedgeMsg);
+          return {
+            timestampMs: nowMs,
+            scannedSymbols: bars1hBySymbol.size,
+            breadth,
+            macroStandDown,
+            allSignals,
+            freshSignals,
+            rankedCandidates,
+            ordersPlaced,
+            outcomes,
+            warnings,
+          };
+        }
+
         const knownSymbols = new Set([
-          ...this.store.getOpenPositions('AUTO_LIVE').map((p) => normalizeBybitSymbol(p.symbol)),
-          ...this.store.getPendingOrders('AUTO_LIVE').map((o) => normalizeBybitSymbol(o.symbol)),
+          ...this.store.getOpenPositions('AUTO_LIVE', envScope).map((p) => normalizeBybitSymbol(p.symbol)),
+          ...this.store.getPendingOrders('AUTO_LIVE', envScope).map((o) => normalizeBybitSymbol(o.symbol)),
         ]);
         const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
         if (collision.blockAutoLive) {
@@ -791,7 +1136,10 @@ export class ExecutionEngineV7 {
     for (const candidate of rankedCandidates) {
       const sig = candidate.signal;
       const orderLinkId = buildV7OrderLinkId(sig.id);
-      if (this.store.getOrderByLinkId(orderLinkId) || this.store.getOrderBySignalId(sig.id)) {
+      if (
+        this.store.getOrderByLinkId(orderLinkId) ||
+        this.store.getOrderBySignalId(sig.id, config.executionMode, envScope)
+      ) {
         outcomes.push({
           signalId: sig.id,
           symbol: sig.symbol,
@@ -802,8 +1150,8 @@ export class ExecutionEngineV7 {
         continue;
       }
 
-      const openPositions = this.store.getOpenPositions(config.executionMode);
-      const pendingOrders = this.store.getPendingOrders(config.executionMode);
+      const openPositions = this.store.getOpenPositions(config.executionMode, envScope);
+      const pendingOrders = this.store.getPendingOrders(config.executionMode, envScope);
       const slotCheck = checkPortfolioSlots(
         openPositions,
         pendingOrders,
@@ -824,13 +1172,15 @@ export class ExecutionEngineV7 {
       }
 
       try {
-        const outcome = await this.placeOneShotPostOnlyEntry({
+        const outcome = await this.placeOneShotEntry({
           signal: sig,
           equityUsd,
           availableBalanceUsd: remainingAvailableBalanceUsd,
           nowMs,
           config,
+          entryOrderType: config.entryOrderType,
           instrumentOverrides: options.instrumentOverrides,
+          postOnlyVerifyDelayMs: options.postOnlyVerifyDelayMs,
         });
         outcomes.push(outcome);
         if (outcome.placed && outcome.order) {
@@ -881,11 +1231,37 @@ export class ExecutionEngineV7 {
     instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
     postOnlyVerifyDelayMs?: number;
   }): Promise<OrderPlacementOutcome> {
+    return this.placeOneShotEntry({
+      ...params,
+      entryOrderType: 'POST_ONLY',
+    });
+  }
+
+  public async placeOneShotEntry(params: {
+    signal: PureSignalV7;
+    equityUsd: number;
+    availableBalanceUsd?: number;
+    nowMs?: number;
+    config?: RuntimeConfig;
+    entryOrderType?: EntryOrderType;
+    instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
+    postOnlyVerifyDelayMs?: number;
+  }): Promise<OrderPlacementOutcome> {
     const { signal, equityUsd } = params;
     const nowMs = params.nowMs ?? Date.now();
     const config = params.config ?? this.getConfig();
-    const baseOrderLinkId = buildV7OrderLinkId(signal.id);
-    const verifyDelayMs = Math.max(0, params.postOnlyVerifyDelayMs ?? 150);
+    const orderStyle: EntryOrderType = params.entryOrderType ?? config.entryOrderType ?? 'IOC_LIMIT';
+    const envScope: BybitEnvironment | undefined =
+      config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+    const baseOrderLinkId = buildV7OrderLinkId(
+      config.executionMode === 'SHADOW'
+        ? `sh_${signal.id}`
+        : envScope && envScope !== 'MAINNET'
+          ? `${envScope.slice(0, 1).toLowerCase()}_${signal.id}`
+          : signal.id
+    );
+    const legacyLinkId = buildV7OrderLinkId(signal.id);
+    const verifyDelayMs = Math.max(0, params.postOnlyVerifyDelayMs ?? (orderStyle === 'IOC_LIMIT' ? 50 : 150));
 
     if (
       config.executionMode === 'AUTO_LIVE' &&
@@ -903,7 +1279,11 @@ export class ExecutionEngineV7 {
     }
 
     return this.symbolMutex.withLock(signal.symbol, async () => {
-      if (this.store.getOrderByLinkId(baseOrderLinkId) || this.store.getOrderBySignalId(signal.id)) {
+      if (
+        this.store.getOrderByLinkId(baseOrderLinkId) ||
+        this.store.getOrderByLinkId(legacyLinkId) ||
+        this.store.getOrderBySignalId(signal.id, config.executionMode, envScope)
+      ) {
         return {
           signalId: signal.id,
           symbol: signal.symbol,
@@ -913,129 +1293,165 @@ export class ExecutionEngineV7 {
         };
       }
 
-      const instrument = await this.resolveInstrumentSpec(
+      const currentOpen = this.store.getOpenPositions(config.executionMode, envScope);
+      const currentPending = this.store.getPendingOrders(config.executionMode, envScope);
+      const slotGuard = checkPortfolioSlots(
+        currentOpen,
+        currentPending,
         signal.symbol,
-        params.instrumentOverrides
+        signal.action,
+        config.maxOpenSlots,
+        config.maxSameDir
       );
-      const tickSize = resolveTickSize(instrument, signal.entryPrice);
-      const signalLimitPrice = roundLimitToMakerSide(signal.entryPrice, signal.action, tickSize);
-      const slPrice = roundToTick(signal.swing16SlPrice, tickSize);
-
-      let limitPrice = signalLimitPrice;
-      let sizing = computeOneShotSizing({
-        equityUsd,
-        riskPct: config.riskPct,
-        maxRiskPct: config.maxRiskPct,
-        entryPrice: limitPrice,
-        slPrice,
-        instrument,
-        availableBalanceUsd: params.availableBalanceUsd,
-      });
-
-      if (!sizing.ok) {
+      if (!slotGuard.allowed) {
         return {
           signalId: signal.id,
           symbol: signal.symbol,
           action: signal.action,
           placed: false,
-          reason: sizing.reason,
+          reason: slotGuard.reason ?? 'Portfolio slot guard blocked',
         };
       }
 
-      let activeOrderLinkId = baseOrderLinkId;
+      const instrument = await this.resolveInstrumentSpec(
+        signal.symbol,
+        params.instrumentOverrides
+      );
+      const tickSize = resolveTickSize(instrument, signal.entryPrice);
+      const signalLimitPrice =
+        orderStyle === 'POST_ONLY'
+          ? roundLimitToMakerSide(signal.entryPrice, signal.action, tickSize)
+          : roundToTick(signal.entryPrice, tickSize);
+      const slPrice = roundToTick(signal.swing16SlPrice, tickSize);
+      const origSlDist = Math.abs(signalLimitPrice - slPrice);
+
+      // Baseline signal sizing: caps contract qty so adverse price drift NEVER inflates notional into a falling knife!
+      const baseSignalSizing = computeOneShotSizing({
+        equityUsd,
+        riskPct: config.riskPct,
+        maxRiskPct: config.maxRiskPct,
+        entryPrice: signalLimitPrice,
+        slPrice,
+        instrument,
+        availableBalanceUsd: params.availableBalanceUsd,
+      });
+
+      if (!baseSignalSizing.ok) {
+        return {
+          signalId: signal.id,
+          symbol: signal.symbol,
+          action: signal.action,
+          placed: false,
+          reason: baseSignalSizing.reason,
+        };
+      }
+
+      let limitPrice = signalLimitPrice;
+      let finalQty = baseSignalSizing.qty;
+      let finalRiskUsd = baseSignalSizing.riskUsd;
+      let finalSlDistPct = baseSignalSizing.slDistPct;
+      let finalLeverage = baseSignalSizing.leverage;
+
+      let activeOrderLinkId =
+        params.entryOrderType === 'POST_ONLY' && !envScope ? legacyLinkId : baseOrderLinkId;
       let bybitOrderId: string | null = null;
 
-      if (config.executionMode === 'AUTO_LIVE') {
-        const maxPostOnlyAttempts = 3; // initial + up to 2 volatile-market reprices
-        let lastPreparedLeverage = 0;
-        let marginEnsured = false;
+      const recomputeCappedSizing = (candidatePrice: number) => {
+        const raw = computeOneShotSizing({
+          equityUsd,
+          riskPct: config.riskPct,
+          maxRiskPct: config.maxRiskPct,
+          entryPrice: candidatePrice,
+          slPrice,
+          instrument,
+          availableBalanceUsd: params.availableBalanceUsd,
+        });
+        if (!raw.ok) return raw;
+        // Cap qty at baseSignalSizing.qty so adverse drift toward SL never inflates contract size
+        const cappedQty = Math.min(raw.qty, baseSignalSizing.qty);
+        const actualRisk = Number((cappedQty * raw.slAbsDist).toFixed(4));
+        if (cappedQty < instrument.minQty || actualRisk <= 0) {
+          return { ok: false as const, reason: `Capped qty ${cappedQty} below minQty ${instrument.minQty}` };
+        }
+        return {
+          ...raw,
+          qty: cappedQty,
+          riskUsd: actualRisk,
+          notionalUsd: Number((cappedQty * candidatePrice).toFixed(4)),
+        };
+      };
 
-        for (let attempt = 0; attempt < maxPostOnlyAttempts; attempt++) {
-          // Fetch fresh live BBO and clamp strictly to passive Maker side (never chasing!)
+      if (config.executionMode === 'AUTO_LIVE') {
+        if (orderStyle === 'IOC_LIMIT') {
+          let bboBid: number | undefined;
+          let bboAsk: number | undefined;
           try {
             const bbo = await this.client.getTickerBbo(signal.symbol);
             if (bbo) {
-              const clamped = clampPostOnlyLimitToBbo({
-                signalLimitPrice,
-                slPrice,
-                side: signal.action,
-                tickSize,
-                bid1Price: bbo.bid1Price,
-                ask1Price: bbo.ask1Price,
-                extraMakerTicks: attempt,
-              });
-              if (!clamped.ok) {
-                return {
-                  signalId: signal.id,
-                  symbol: signal.symbol,
-                  action: signal.action,
-                  placed: false,
-                  reason: clamped.reason,
-                };
-              }
-              limitPrice = clamped.limitPrice;
+              bboBid = bbo.bid1Price;
+              bboAsk = bbo.ask1Price;
             }
           } catch {
-            // If public ticker lookup fails transiently, keep current limitPrice
+            // Proceed with signal-anchored slippage cap if public ticker transiently unavailable
           }
 
-          sizing = computeOneShotSizing({
-            equityUsd,
-            riskPct: config.riskPct,
-            maxRiskPct: config.maxRiskPct,
-            entryPrice: limitPrice,
+          const iocRes = computeBoundedIocLimitPrice({
+            signalEntryPrice: signal.entryPrice,
             slPrice,
-            instrument,
-            availableBalanceUsd: params.availableBalanceUsd,
+            side: signal.action,
+            tickSize,
+            bid1Price: bboBid,
+            ask1Price: bboAsk,
+            maxEntrySlippageBps: config.maxEntrySlippageBps,
           });
-          if (!sizing.ok) {
+          if (!iocRes.ok) {
             return {
               signalId: signal.id,
               symbol: signal.symbol,
               action: signal.action,
               placed: false,
-              reason: sizing.reason,
+              reason: iocRes.reason,
             };
           }
+          limitPrice = iocRes.limitPrice;
 
-          if (!marginEnsured) {
-            await ensureIsolatedMarginFailClosed(this.client, signal.symbol, sizing.leverage);
-            marginEnsured = true;
+          const sized = recomputeCappedSizing(limitPrice);
+          if (!sized.ok) {
+            return {
+              signalId: signal.id,
+              symbol: signal.symbol,
+              action: signal.action,
+              placed: false,
+              reason: sized.reason,
+            };
           }
-          if (sizing.leverage !== lastPreparedLeverage) {
-            await this.client.setLeverage(signal.symbol, sizing.leverage);
-            lastPreparedLeverage = sizing.leverage;
-          }
+          finalQty = sized.qty;
+          finalRiskUsd = sized.riskUsd;
+          finalSlDistPct = sized.slDistPct;
+          finalLeverage = sized.leverage;
 
-          activeOrderLinkId =
-            attempt === 0 ? baseOrderLinkId : buildV7OrderLinkId(`${signal.id}_r${attempt}`);
+          await ensureIsolatedMarginFailClosed(this.client, signal.symbol, finalLeverage);
+          await this.client.setLeverage(signal.symbol, finalLeverage);
 
           try {
-            const placed = await this.client.placePostOnlyLimitOrder({
+            const placed = await this.client.placeEntryOrder({
               symbol: signal.symbol,
               side: signal.action === 'LONG' ? 'Buy' : 'Sell',
-              qty: formatFixedDecimal(sizing.qty, instrument.qtyStep),
+              qty: formatFixedDecimal(finalQty, instrument.qtyStep),
               price: formatFixedDecimal(limitPrice, tickSize),
+              timeInForce: 'IOC',
               orderLinkId: activeOrderLinkId,
               stopLoss: formatFixedDecimal(slPrice, tickSize),
               positionIdx: 0,
             });
             bybitOrderId = placed.orderId || null;
           } catch (err) {
-            // P1-3: Handle 110072 duplicate orderLinkId after retryable socket timeout
             if (err instanceof BybitApiError && err.retCode === 110072) {
               const existingOnExchange = await this.client.getOpenOrders(signal.symbol, {
-                openOnly: 0,
+                openOnly: 1,
                 orderLinkId: activeOrderLinkId,
               });
-              const matched =
-                existingOnExchange.find((o) => o.orderLinkId === activeOrderLinkId) ??
-                (
-                  await this.client.getOpenOrders(signal.symbol, {
-                    openOnly: 1,
-                    orderLinkId: activeOrderLinkId,
-                  })
-                ).find((o) => o.orderLinkId === activeOrderLinkId);
+              const matched = existingOnExchange.find((o) => o.orderLinkId === activeOrderLinkId);
               if (matched) {
                 bybitOrderId = matched.orderId || null;
               } else {
@@ -1046,12 +1462,9 @@ export class ExecutionEngineV7 {
             }
           }
 
-          // Check whether Bybit immediately auto-cancelled the PostOnly order due to volatile price tick
           if (verifyDelayMs > 0) {
             await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
           }
-          let postOnlyRejected = false;
-          let rejectReasonText = '';
           try {
             const statusList = await this.client.getOpenOrders(signal.symbol, {
               openOnly: 1,
@@ -1065,37 +1478,182 @@ export class ExecutionEngineV7 {
             if (
               statusItem &&
               statusItem.cumExecQty <= 0 &&
-              (statusItem.orderStatus === 'Cancelled' || statusItem.orderStatus === 'Rejected') &&
-              statusItem.rejectReason === 'EC_PostOnlyWillTakeLiquidity'
+              (statusItem.orderStatus === 'Cancelled' || statusItem.orderStatus === 'Rejected')
             ) {
-              postOnlyRejected = true;
-              rejectReasonText = statusItem.rejectReason;
+              const reasonCode = statusItem.rejectReason || 'IOC_UNFILLED_WITHIN_SLIPPAGE_CAP';
+              return {
+                signalId: signal.id,
+                symbol: signal.symbol,
+                action: signal.action,
+                placed: false,
+                reason: `IOC_CANCELLED_UNFILLED (${reasonCode})`,
+              };
             }
           } catch {
-            // Verification lookup is best-effort; reconciler handles subsequent tracking
+            // Best-effort immediate check; reconciler tracks live position
           }
+        } else {
+          // POST_ONLY entry mode with BBO Maker-Clamp + up to 2 volatile-market reprices
+          const maxPostOnlyAttempts = 3;
+          let lastPreparedLeverage = 0;
+          let marginEnsured = false;
 
-          if (!postOnlyRejected) {
-            break;
-          }
+          for (let attempt = 0; attempt < maxPostOnlyAttempts; attempt++) {
+            try {
+              const bbo = await this.client.getTickerBbo(signal.symbol);
+              if (bbo) {
+                const clamped = clampPostOnlyLimitToBbo({
+                  signalLimitPrice,
+                  slPrice,
+                  side: signal.action,
+                  tickSize,
+                  bid1Price: bbo.bid1Price,
+                  ask1Price: bbo.ask1Price,
+                  extraMakerTicks: attempt,
+                });
+                if (!clamped.ok) {
+                  return {
+                    signalId: signal.id,
+                    symbol: signal.symbol,
+                    action: signal.action,
+                    placed: false,
+                    reason: clamped.reason,
+                  };
+                }
+                limitPrice = clamped.limitPrice;
+              }
+            } catch {
+              // Keep current limitPrice if public ticker lookup fails transiently
+            }
 
-          if (attempt === maxPostOnlyAttempts - 1) {
-            return {
-              signalId: signal.id,
-              symbol: signal.symbol,
-              action: signal.action,
-              placed: false,
-              reason: `POST_ONLY_REJECTED_AFTER_${maxPostOnlyAttempts}_ATTEMPTS (${rejectReasonText})`,
-            };
+            const sized = recomputeCappedSizing(limitPrice);
+            if (!sized.ok) {
+              return {
+                signalId: signal.id,
+                symbol: signal.symbol,
+                action: signal.action,
+                placed: false,
+                reason: sized.reason,
+              };
+            }
+            finalQty = sized.qty;
+            finalRiskUsd = sized.riskUsd;
+            finalSlDistPct = sized.slDistPct;
+            finalLeverage = sized.leverage;
+
+            if (!marginEnsured) {
+              await ensureIsolatedMarginFailClosed(this.client, signal.symbol, finalLeverage);
+              marginEnsured = true;
+            }
+            if (finalLeverage !== lastPreparedLeverage) {
+              await this.client.setLeverage(signal.symbol, finalLeverage);
+              lastPreparedLeverage = finalLeverage;
+            }
+
+            const linkPrefix =
+              params.entryOrderType === 'POST_ONLY' && !envScope ? signal.id : `${envScope ? `${envScope.slice(0, 1).toLowerCase()}_` : ''}${signal.id}`;
+            activeOrderLinkId =
+              attempt === 0
+                ? buildV7OrderLinkId(linkPrefix)
+                : buildV7OrderLinkId(`${linkPrefix}_r${attempt}`);
+
+            try {
+              const placed = await this.client.placePostOnlyLimitOrder({
+                symbol: signal.symbol,
+                side: signal.action === 'LONG' ? 'Buy' : 'Sell',
+                qty: formatFixedDecimal(finalQty, instrument.qtyStep),
+                price: formatFixedDecimal(limitPrice, tickSize),
+                orderLinkId: activeOrderLinkId,
+                stopLoss: formatFixedDecimal(slPrice, tickSize),
+                positionIdx: 0,
+              });
+              bybitOrderId = placed.orderId || null;
+            } catch (err) {
+              if (err instanceof BybitApiError && err.retCode === 110072) {
+                const existingOnExchange = await this.client.getOpenOrders(signal.symbol, {
+                  openOnly: 0,
+                  orderLinkId: activeOrderLinkId,
+                });
+                const matched =
+                  existingOnExchange.find((o) => o.orderLinkId === activeOrderLinkId) ??
+                  (
+                    await this.client.getOpenOrders(signal.symbol, {
+                      openOnly: 1,
+                      orderLinkId: activeOrderLinkId,
+                    })
+                  ).find((o) => o.orderLinkId === activeOrderLinkId);
+                if (matched) {
+                  bybitOrderId = matched.orderId || null;
+                } else {
+                  throw err;
+                }
+              } else {
+                throw err;
+              }
+            }
+
+            if (verifyDelayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
+            }
+            let postOnlyRejected = false;
+            let rejectReasonText = '';
+            try {
+              const statusList = await this.client.getOpenOrders(signal.symbol, {
+                openOnly: 1,
+                orderLinkId: activeOrderLinkId,
+              });
+              const statusItem = statusList.find(
+                (o) =>
+                  o.orderLinkId === activeOrderLinkId ||
+                  (bybitOrderId !== null && o.orderId === bybitOrderId)
+              );
+              if (
+                statusItem &&
+                statusItem.cumExecQty <= 0 &&
+                (statusItem.orderStatus === 'Cancelled' || statusItem.orderStatus === 'Rejected')
+              ) {
+                rejectReasonText = statusItem.rejectReason || statusItem.orderStatus;
+                if (statusItem.rejectReason === 'EC_PostOnlyWillTakeLiquidity') {
+                  postOnlyRejected = true;
+                } else {
+                  // Immediate exchange rejection (e.g. EC_InsufficientBalance) -> do NOT insert ghost PENDING_LIMIT!
+                  return {
+                    signalId: signal.id,
+                    symbol: signal.symbol,
+                    action: signal.action,
+                    placed: false,
+                    reason: `BYBIT_ORDER_REJECTED (${rejectReasonText})`,
+                  };
+                }
+              }
+            } catch {
+              // Best-effort verification; reconciler handles subsequent tracking
+            }
+
+            if (!postOnlyRejected) {
+              break;
+            }
+
+            if (attempt === maxPostOnlyAttempts - 1) {
+              return {
+                signalId: signal.id,
+                symbol: signal.symbol,
+                action: signal.action,
+                placed: false,
+                reason: `POST_ONLY_REJECTED_AFTER_${maxPostOnlyAttempts}_ATTEMPTS (${rejectReasonText})`,
+              };
+            }
           }
         }
       }
 
-      const trailingStopDist = roundToTick(config.trailR * sizing.slAbsDist, tickSize);
+      // Preserve structural Swing16 1.4R & 0.4R distances (never shrink Chandelier on adverse entry drift!)
+      const structuralSlDist = origSlDist > 0 ? origSlDist : Math.abs(limitPrice - slPrice);
+      const trailingStopDist = roundToTick(config.trailR * structuralSlDist, tickSize);
       const activationPrice = roundToTick(
         signal.action === 'LONG'
-          ? limitPrice + config.activationR * sizing.slAbsDist
-          : limitPrice - config.activationR * sizing.slAbsDist,
+          ? limitPrice + config.activationR * structuralSlDist
+          : limitPrice - config.activationR * structuralSlDist,
         tickSize
       );
 
@@ -1106,14 +1664,15 @@ export class ExecutionEngineV7 {
         signalId: signal.id,
         symbol: signal.symbol,
         side: signal.action,
-        qty: sizing.qty,
+        qty: finalQty,
         limitPrice,
         slPrice,
         trailingStopDist,
         activationPrice,
-        riskUsd: sizing.riskUsd,
-        slDistPct: sizing.slDistPct,
+        riskUsd: finalRiskUsd,
+        slDistPct: finalSlDistPct,
         mode: config.executionMode,
+        bybitEnv: config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : 'ALL',
         status: 'PENDING_LIMIT',
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
@@ -1129,7 +1688,7 @@ export class ExecutionEngineV7 {
         symbol: signal.symbol,
         action: signal.action,
         placed: true,
-        reason: `Placed ${config.executionMode} PostOnly limit @ ${formatFixedDecimal(limitPrice, tickSize)} (qty=${formatFixedDecimal(sizing.qty, instrument.qtyStep)}, risk=$${sizing.riskUsd})`,
+        reason: `Placed ${config.executionMode} ${orderStyle} @ ${formatFixedDecimal(limitPrice, tickSize)} (qty=${formatFixedDecimal(finalQty, instrument.qtyStep)}, risk=$${finalRiskUsd})`,
         order,
       };
     });

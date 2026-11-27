@@ -3,7 +3,12 @@ import type { Server } from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
-import type { ExecutionMode, RuntimeConfig } from './src/shared/types.ts';
+import type {
+  ChandelierMode,
+  EntryOrderType,
+  ExecutionMode,
+  RuntimeConfig,
+} from './src/shared/types.ts';
 import {
   clampHtfAdxThreshold,
   clampHtfSuperTrendFactor,
@@ -67,10 +72,22 @@ export async function createApexV7Server(
     );
   }
 
+  const mergedEntryOrderType: EntryOrderType =
+    savedOverrides?.entryOrderType === 'IOC_LIMIT' || savedOverrides?.entryOrderType === 'POST_ONLY'
+      ? savedOverrides.entryOrderType
+      : envConfig.entryOrderType;
+  const mergedChandelierMode: ChandelierMode =
+    savedOverrides?.chandelierMode === 'BAR_1H_MARK' ||
+    savedOverrides?.chandelierMode === 'BYBIT_LASTPRICE_TICK'
+      ? savedOverrides.chandelierMode
+      : envConfig.chandelierMode;
+
   let runtimeConfig: RuntimeConfig = {
     ...envConfig,
     ...(savedOverrides ?? {}),
     executionMode: effectiveMode,
+    entryOrderType: mergedEntryOrderType,
+    chandelierMode: mergedChandelierMode,
     allowDevLiveTrading: envConfig.allowDevLiveTrading,
     liveExecutionPermitted: livePermitted,
     bybitEnvironment,

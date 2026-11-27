@@ -1,6 +1,8 @@
 import type {
   BreadthMode,
   BybitEnvironment,
+  ChandelierMode,
+  EntryOrderType,
   ExecutionMode,
   RuntimeConfig,
 } from '../../shared/types.ts';
@@ -9,6 +11,9 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   executionMode: 'SHADOW',
   allowDevLiveTrading: false,
   liveExecutionPermitted: false,
+  entryOrderType: 'POST_ONLY',
+  maxEntrySlippageBps: 15,
+  chandelierMode: 'BYBIT_LASTPRICE_TICK',
   riskPct: 1.0,
   maxRiskPct: 2.5,
   breadthMode: 'ALL40_40PCT',
@@ -107,6 +112,19 @@ export function loadRuntimeConfigFromEnv(
   const rawBreadth = env.BREADTH_MODE?.trim().toUpperCase();
   const breadthMode: BreadthMode = rawBreadth === 'MAJ10_50PCT' ? 'MAJ10_50PCT' : 'ALL40_40PCT';
 
+  const rawEntryOrderType = env.ENTRY_ORDER_TYPE?.trim().toUpperCase();
+  const entryOrderType: EntryOrderType =
+    rawEntryOrderType === 'IOC_LIMIT' ? 'IOC_LIMIT' : 'POST_ONLY';
+
+  const maxEntrySlippageBps = Math.max(
+    1,
+    Math.min(100, parseNumberEnv(env.MAX_ENTRY_SLIPPAGE_BPS, DEFAULT_RUNTIME_CONFIG.maxEntrySlippageBps))
+  );
+
+  const rawChandelierMode = env.CHANDELIER_MODE?.trim().toUpperCase();
+  const chandelierMode: ChandelierMode =
+    rawChandelierMode === 'BAR_1H_MARK' ? 'BAR_1H_MARK' : 'BYBIT_LASTPRICE_TICK';
+
   const maxRiskPct = DEFAULT_RUNTIME_CONFIG.maxRiskPct;
   const riskPct = clampRiskPct(parseNumberEnv(env.RISK_PCT, DEFAULT_RUNTIME_CONFIG.riskPct), maxRiskPct);
 
@@ -130,6 +148,9 @@ export function loadRuntimeConfigFromEnv(
     executionMode,
     allowDevLiveTrading,
     liveExecutionPermitted,
+    entryOrderType,
+    maxEntrySlippageBps,
+    chandelierMode,
     riskPct,
     breadthMode,
     shadowEquityUsd,

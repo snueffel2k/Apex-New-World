@@ -6,6 +6,9 @@ import type {
   ApiScanResponse,
   ApiStateResponse,
   BreadthMode,
+  BybitEnvironment,
+  ChandelierMode,
+  EntryOrderType,
   ExecutionMode,
   RuntimeConfig,
   SafetyStatus,
@@ -67,6 +70,13 @@ function isAuthConfigured(pin: string | undefined, secret: string | undefined): 
       secret.trim() !== '' &&
       secret !== 'REPLACE_WITH_STRONG_HMAC_SECRET'
   );
+}
+
+function getEnvScope(
+  mode: ExecutionMode | undefined,
+  config: RuntimeConfig
+): BybitEnvironment | undefined {
+  return mode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
 }
 
 export function createApiRouter(deps: ApiRoutesDeps): Router {
@@ -175,9 +185,10 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   router.get('/state', async (_req: Request, res: Response) => {
     const nowMs = Date.now();
     const config = deps.getConfig();
-    const openPositions = deps.store.getOpenPositions(config.executionMode);
-    const pendingOrders = deps.store.getPendingOrders(config.executionMode);
-    const killState = deps.store.getKillSwitchState();
+    const envScope = getEnvScope(config.executionMode, config);
+    const openPositions = deps.store.getOpenPositions(config.executionMode, envScope);
+    const pendingOrders = deps.store.getPendingOrders(config.executionMode, envScope);
+    const killState = deps.store.getKillSwitchState(config.executionMode, envScope);
 
     const shadowEquityUsd =
       deps.store.getKv<number>('shadow_equity_usd') ?? config.shadowEquityUsd;
@@ -214,8 +225,12 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
             currentEquityUsd = wallet.totalEquityUsd;
           }
           const knownSymbols = new Set([
-            ...deps.store.getOpenPositions('AUTO_LIVE').map((p) => normalizeBybitSymbol(p.symbol)),
-            ...deps.store.getPendingOrders('AUTO_LIVE').map((o) => normalizeBybitSymbol(o.symbol)),
+            ...deps.store
+              .getOpenPositions('AUTO_LIVE', config.bybitEnvironment)
+              .map((p) => normalizeBybitSymbol(p.symbol)),
+            ...deps.store
+              .getPendingOrders('AUTO_LIVE', config.bybitEnvironment)
+              .map((o) => normalizeBybitSymbol(o.symbol)),
           ]);
           const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
           foreignBotDetected = collision.collisionDetected;
@@ -237,15 +252,15 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     if (config.executionMode === 'SHADOW') {
       deps.store.setPeakEquityUsd(currentEquityUsd, 'SHADOW');
     } else if (currentEquityUsd > 0) {
-      deps.store.setPeakEquityUsd(currentEquityUsd, 'AUTO_LIVE');
+      deps.store.setPeakEquityUsd(currentEquityUsd, 'AUTO_LIVE', config.bybitEnvironment);
     }
     const peakEquityUsd =
-      deps.store.getPeakEquityUsd(config.executionMode) ??
+      deps.store.getPeakEquityUsd(config.executionMode, envScope) ??
       (currentEquityUsd > 0 ? currentEquityUsd : 0);
 
-    const cbResetAtMs = deps.store.getCircuitBreakerResetAtMs(config.executionMode);
+    const cbResetAtMs = deps.store.getCircuitBreakerResetAtMs(config.executionMode, envScope);
     const closed24h = deps.store
-      .getClosedPositionsSince(nowMs - 24 * 3600_000, config.executionMode)
+      .getClosedPositionsSince(nowMs - 24 * 3600_000, config.executionMode, envScope)
       .filter((p) => p.trueR !== null && p.closedAtMs !== null)
       .map((p) => ({ trueR: p.trueR as number, closedAtMs: p.closedAtMs as number }));
 
@@ -281,6 +296,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       timestampMs: nowMs,
       config,
       safety,
+      diagnostics: deps.watchdog?.getRuntimeDiagnostics(),
       breadth: deps.store.getLatestBreadthSnapshot(),
       macroStandDown: evaluateMacroStandDown(nowMs),
       openPositions,
@@ -299,13 +315,14 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         : rawMode === 'SHADOW' || rawMode === 'AUTO_LIVE'
           ? rawMode
           : config.executionMode;
+    const envFilter = getEnvScope(modeFilter, config);
 
     const payload: ApiPositionsResponse = {
       ok: true,
-      openPositions: deps.store.getOpenPositions(modeFilter),
-      closedPositions: deps.store.getClosedPositions(100, modeFilter),
-      pendingOrders: deps.store.getPendingOrders(modeFilter),
-      recentOrders: deps.store.getRecentOrders(50, modeFilter),
+      openPositions: deps.store.getOpenPositions(modeFilter, envFilter),
+      closedPositions: deps.store.getClosedPositions(100, modeFilter, envFilter),
+      pendingOrders: deps.store.getPendingOrders(modeFilter, envFilter),
+      recentOrders: deps.store.getRecentOrders(50, modeFilter, envFilter),
     };
     res.json(payload);
   });
@@ -320,9 +337,12 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     });
   });
 
-  router.post('/scan', requireOwnerPin, async (_req: Request, res: Response) => {
+  router.post('/scan', requireOwnerPin, async (req: Request, res: Response) => {
     try {
-      const result = await deps.engine.runHourlyScanCycle();
+      const body = (req.body ?? {}) as { executeEntries?: unknown };
+      // Safe-by-default: manual UI scan refreshes signals/breadth without placing mid-hour orders unless executeEntries=true
+      const executeEntries = body.executeEntries === true;
+      const result = await deps.engine.runHourlyScanCycle({ executeEntries });
       const sortedSignals = [...result.allSignals]
         .filter((s) => s.passesE1Pure)
         .sort((a, b) => b.entryTsMs - a.entryTsMs)
@@ -374,6 +394,16 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       return;
     }
 
+    const nextEntryOrderType: EntryOrderType =
+      body.entryOrderType === 'IOC_LIMIT' || body.entryOrderType === 'POST_ONLY'
+        ? body.entryOrderType
+        : current.entryOrderType;
+
+    const nextChandelierMode: ChandelierMode =
+      body.chandelierMode === 'BAR_1H_MARK' || body.chandelierMode === 'BYBIT_LASTPRICE_TICK'
+        ? body.chandelierMode
+        : current.chandelierMode;
+
     const nextBreadth: BreadthMode =
       body.breadthMode === 'ALL40_40PCT' || body.breadthMode === 'MAJ10_50PCT'
         ? body.breadthMode
@@ -386,13 +416,27 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
     if (nextMode === 'AUTO_LIVE' && current.executionMode !== 'AUTO_LIVE') {
       try {
-        const [liveOrders, livePositions] = await Promise.all([
+        const [liveOrders, livePositions, posMode] = await Promise.all([
           deps.client.getOpenOrders(),
           deps.client.getPositions(),
+          deps.client.checkOneWayPositionMode('BTCUSDT'),
         ]);
+        if (!posMode.oneWayMode) {
+          const resp: ApiConfigResponse = {
+            ok: false,
+            config: current,
+            error: `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode first`,
+          };
+          res.status(409).json(resp);
+          return;
+        }
         const knownSymbols = new Set([
-          ...deps.store.getOpenPositions('AUTO_LIVE').map((p) => normalizeBybitSymbol(p.symbol)),
-          ...deps.store.getPendingOrders('AUTO_LIVE').map((o) => normalizeBybitSymbol(o.symbol)),
+          ...deps.store
+            .getOpenPositions('AUTO_LIVE', current.bybitEnvironment)
+            .map((p) => normalizeBybitSymbol(p.symbol)),
+          ...deps.store
+            .getPendingOrders('AUTO_LIVE', current.bybitEnvironment)
+            .map((o) => normalizeBybitSymbol(o.symbol)),
         ]);
         const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
         if (collision.blockAutoLive) {
@@ -418,6 +462,8 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const nextConfig: RuntimeConfig = {
       ...current,
       executionMode: nextMode,
+      entryOrderType: nextEntryOrderType,
+      chandelierMode: nextChandelierMode,
       breadthMode: nextBreadth,
       riskPct: nextRiskPct,
       htfSuperTrendFactor:
@@ -433,36 +479,48 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     deps.setConfig(nextConfig);
     deps.store.saveRuntimeConfigOverrides({
       executionMode: nextConfig.executionMode,
+      entryOrderType: nextConfig.entryOrderType,
+      chandelierMode: nextConfig.chandelierMode,
       breadthMode: nextConfig.breadthMode,
       riskPct: nextConfig.riskPct,
       htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
       htfAdxThreshold: nextConfig.htfAdxThreshold,
     });
 
-    if (nextMode !== current.executionMode) {
-      let liveEquity: number | null = null;
+    const nextEnvScope = getEnvScope(nextConfig.executionMode, nextConfig);
+
+    // Non-destructive Peak-Equity seeding: NEVER wipe drawdown memory on mode toggle unless explicitly requested via resetPeakEquity=true!
+    if (body.resetPeakEquity === true || nextMode !== current.executionMode) {
       if (nextMode === 'AUTO_LIVE') {
-        try {
-          const wb = await deps.client.getWalletBalance('USDT');
-          if (wb.totalEquityUsd > 0) liveEquity = wb.totalEquityUsd;
-        } catch {
-          // Will re-baseline on first successful wallet sync
+        const existingPeak = deps.store.getPeakEquityUsd('AUTO_LIVE', nextConfig.bybitEnvironment);
+        if (body.resetPeakEquity === true || existingPeak === null) {
+          let liveEquity: number | null = null;
+          try {
+            const wb = await deps.client.getWalletBalance('USDT');
+            if (wb.totalEquityUsd > 0) liveEquity = wb.totalEquityUsd;
+          } catch {
+            // Will baseline on first successful wallet sync
+          }
+          deps.store.resetPeakEquityUsd(liveEquity, 'AUTO_LIVE', nextConfig.bybitEnvironment);
         }
-        deps.store.resetPeakEquityUsd(liveEquity, 'AUTO_LIVE');
       } else {
-        const shadowEq = deps.store.getKv<number>('shadow_equity_usd') ?? nextConfig.shadowEquityUsd;
-        deps.store.resetPeakEquityUsd(shadowEq, 'SHADOW');
+        const existingShadowPeak = deps.store.getPeakEquityUsd('SHADOW');
+        if (body.resetPeakEquity === true || existingShadowPeak === null) {
+          const shadowEq =
+            deps.store.getKv<number>('shadow_equity_usd') ?? nextConfig.shadowEquityUsd;
+          deps.store.resetPeakEquityUsd(shadowEq, 'SHADOW');
+        }
       }
     }
 
     if (body.resetCircuitBreaker === true) {
-      deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode);
+      deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);
     }
 
     if (typeof body.safeModeHalted === 'boolean') {
       if (!body.safeModeHalted) {
-        deps.store.resetPeakEquityUsd(null, nextConfig.executionMode);
-        deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode);
+        deps.store.resetPeakEquityUsd(null, nextConfig.executionMode, nextEnvScope);
+        deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);
       }
       deps.store.setKillSwitchState(
         body.safeModeHalted,
@@ -476,7 +534,8 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
   router.post('/kill-switch', requireOwnerPin, (req: Request, res: Response) => {
     const config = deps.getConfig();
-    const current = deps.store.getKillSwitchState();
+    const envScope = getEnvScope(config.executionMode, config);
+    const current = deps.store.getKillSwitchState(config.executionMode, envScope);
     const body = (req.body ?? {}) as {
       halted?: unknown;
       reason?: unknown;
@@ -490,15 +549,15 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       : null;
 
     if (!nextHalted) {
-      deps.store.resetPeakEquityUsd(null, config.executionMode);
+      deps.store.resetPeakEquityUsd(null, config.executionMode, envScope);
       if (body.resetCircuitBreaker !== false) {
-        deps.store.setCircuitBreakerResetAtMs(Date.now(), config.executionMode);
+        deps.store.setCircuitBreakerResetAtMs(Date.now(), config.executionMode, envScope);
       }
     }
     deps.store.setKillSwitchState(nextHalted, reason, Date.now());
     res.json({
       ok: true,
-      killSwitch: deps.store.getKillSwitchState(),
+      killSwitch: deps.store.getKillSwitchState(config.executionMode, envScope),
     });
   });
 
