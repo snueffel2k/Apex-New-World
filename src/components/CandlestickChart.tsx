@@ -51,6 +51,7 @@ export interface CandlestickChartProps {
   referencePrice?: number;
   priceLines: ChartPriceLineSpec[];
   marker?: ChartMarkerSpec | null;
+  markers?: ChartMarkerSpec[];
   candleLimit?: number;
   defaultVisibleBars?: number;
   outerClassName?: string;
@@ -91,6 +92,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   referencePrice,
   priceLines,
   marker,
+  markers,
   candleLimit = 220,
   defaultVisibleBars = 75,
   outerClassName,
@@ -332,7 +334,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   // 3. Price-Lines, Marker & optional BTC-Shadow flackerfrei in-place aktualisieren
   const serializedPriceLines = JSON.stringify(priceLines);
-  const serializedMarker = JSON.stringify(marker ?? null);
+  const serializedMarkers = JSON.stringify(
+    markers && markers.length > 0 ? markers : marker ? [marker] : []
+  );
 
   useEffect(() => {
     const candles = candlesDataRef.current;
@@ -387,29 +391,33 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
     }
 
-    const parsedMarker = JSON.parse(serializedMarker) as ChartMarkerSpec | null;
+    const parsedMarkers = JSON.parse(serializedMarkers) as ChartMarkerSpec[];
     if (markersPluginRef.current) {
-      if (!parsedMarker) {
+      if (parsedMarkers.length === 0) {
         markersPluginRef.current.setMarkers([]);
-      } else if (Number.isFinite(parsedMarker.timestamp) && parsedMarker.timestamp > 0) {
-        let targetCandle = candles[0];
-        let minDiff = Infinity;
-        for (const c of candles) {
-          const diff = Math.abs(c.time - parsedMarker.timestamp);
-          if (diff < minDiff) {
-            minDiff = diff;
-            targetCandle = c;
-          }
-        }
-        markersPluginRef.current.setMarkers([
-          {
-            time: targetCandle.time as UTCTimestamp,
-            position: parsedMarker.position,
-            color: parsedMarker.color,
-            shape: parsedMarker.shape,
-            text: parsedMarker.text,
-          },
-        ]);
+      } else {
+        const resolved = parsedMarkers
+          .filter((m) => Number.isFinite(m.timestamp) && m.timestamp > 0)
+          .map((m) => {
+            let targetCandle = candles[0];
+            let minDiff = Infinity;
+            for (const c of candles) {
+              const diff = Math.abs(c.time - m.timestamp);
+              if (diff < minDiff) {
+                minDiff = diff;
+                targetCandle = c;
+              }
+            }
+            return {
+              time: targetCandle.time as UTCTimestamp,
+              position: m.position,
+              color: m.color,
+              shape: m.shape,
+              text: m.text,
+            };
+          })
+          .sort((a, b) => Number(a.time) - Number(b.time));
+        markersPluginRef.current.setMarkers(resolved);
       }
     }
 
@@ -509,7 +517,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     candleLimit,
     referencePrice,
     serializedPriceLines,
-    serializedMarker,
+    serializedMarkers,
     enableBtcShadow,
   ]);
 

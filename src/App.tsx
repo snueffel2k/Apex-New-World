@@ -346,6 +346,8 @@ export default function App() {
             onOpenPinModal={() => setPinModalOpen(true)}
             busyAction={busyAction}
             scanResult={scanResult}
+            defaultTrailR={state?.config.trailR}
+            defaultActivationR={state?.config.activationR}
           />
         )}
         {activeTab === 'safety' && (

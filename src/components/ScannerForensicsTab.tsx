@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react';
-import { ArrowDownUp, ClipboardList, Filter, Radar, RefreshCw, Table2 } from 'lucide-react';
+import { ArrowDownUp, ClipboardList, Filter, Maximize2, Radar, RefreshCw, Table2 } from 'lucide-react';
 import type {
   ApiPositionsResponse,
   BreadthSnapshot,
   OrderRecord,
+  PositionRecord,
   PureSignalV7,
   SleeveId,
 } from '../shared/types.ts';
+import { TradeChartModal, type InspectedTrade } from './TradeChartModal.tsx';
 
 interface ScannerForensicsTabProps {
   breadth: BreadthSnapshot | null;
@@ -19,6 +21,8 @@ interface ScannerForensicsTabProps {
   onOpenPinModal: () => void;
   busyAction: string | null;
   scanResult: { type: 'ok' | 'err'; text: string } | null;
+  defaultTrailR?: number;
+  defaultActivationR?: number;
 }
 
 function formatPrice(val: number | null | undefined): string {
@@ -138,9 +142,12 @@ export function ScannerForensicsTab({
   onOpenPinModal,
   busyAction,
   scanResult,
+  defaultTrailR = 1.4,
+  defaultActivationR = 0.4,
 }: ScannerForensicsTabProps) {
   const [sortByHeat, setSortByHeat] = useState(true);
   const [signalView, setSignalView] = useState<'passed' | 'rejected'>('passed');
+  const [inspectedTrade, setInspectedTrade] = useState<InspectedTrade | null>(null);
 
   const closed = positions?.closedPositions ?? [];
   const recentOrders = positions?.recentOrders ?? [];
@@ -460,10 +467,17 @@ export function ScannerForensicsTab({
 
       {/* True-R & Fee Forensics */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-100">
-          <Table2 className="h-4 w-4 text-sky-400" />
-          Fill-, Gebühren- & True-R-Forensik ({closed.length} geschlossene Trades)
-        </h3>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <Table2 className="h-4 w-4 text-sky-400" />
+            Fill-, Gebühren- & True-R-Forensik ({closed.length} geschlossene Trades)
+          </h3>
+          {closed.length > 0 && (
+            <span className="font-mono text-[11px] text-slate-400">
+              Klick auf Zeile öffnet Chart mit Entry & Exit
+            </span>
+          )}
+        </div>
         {closed.length === 0 ? (
           <div className="py-4 text-center text-xs text-slate-500">
             Noch keine geschlossenen Trades für die True-R-Forensik vorhanden.
@@ -481,16 +495,22 @@ export function ScannerForensicsTab({
                   <th className="py-2 pr-3">Fees / Fund</th>
                   <th className="py-2 pr-3">PnL ($)</th>
                   <th className="py-2 pr-3">True-R</th>
-                  <th className="py-2">Grund</th>
+                  <th className="py-2 pr-3">Grund</th>
+                  <th className="py-2 text-right">Chart</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {closed.map((p) => (
-                  <tr key={p.id} className="text-slate-200">
+                {closed.map((p: PositionRecord) => (
+                  <tr
+                    key={p.id}
+                    onClick={() => setInspectedTrade({ kind: 'position', position: p })}
+                    className="group cursor-pointer text-slate-200 transition-colors hover:bg-slate-800/60"
+                    title={`${p.symbol} Trade-Chart mit Entry & Exit öffnen`}
+                  >
                     <td className="py-2 pr-3">
                       <SleeveBadge sleeve={p.sleeve} />
                     </td>
-                    <td className="py-2 pr-3 font-bold">{p.symbol}</td>
+                    <td className="py-2 pr-3 font-bold group-hover:text-cyan-300">{p.symbol}</td>
                     <td className="py-2 pr-3">{p.side}</td>
                     <td className="py-2 pr-3">
                       {formatPrice(p.entryPrice)} → {formatPrice(p.exitPrice)}
@@ -513,7 +533,12 @@ export function ScannerForensicsTab({
                     >
                       {p.trueR !== null ? `${p.trueR >= 0 ? '+' : ''}${p.trueR.toFixed(2)}R` : '—'}
                     </td>
-                    <td className="py-2 text-slate-400">{p.closeReason ?? '—'}</td>
+                    <td className="py-2 pr-3 text-slate-400">{p.closeReason ?? '—'}</td>
+                    <td className="py-2 text-right">
+                      <span className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-cyan-300 transition-colors group-hover:border-cyan-500/60 group-hover:bg-cyan-500/15">
+                        <Maximize2 className="h-3 w-3" />
+                      </span>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -521,6 +546,13 @@ export function ScannerForensicsTab({
           </div>
         )}
       </section>
+
+      <TradeChartModal
+        trade={inspectedTrade}
+        defaultTrailR={defaultTrailR}
+        defaultActivationR={defaultActivationR}
+        onClose={() => setInspectedTrade(null)}
+      />
     </div>
   );
 }

@@ -55,6 +55,11 @@ export function TradeChartModal({
   if (!trade) return null;
 
   const isPosition = trade.kind === 'position';
+  const isClosedPosition =
+    isPosition &&
+    trade.position.status === 'CLOSED' &&
+    trade.position.exitPrice !== null &&
+    Number.isFinite(trade.position.exitPrice);
   const item = isPosition ? trade.position : trade.order;
   const isLong = item.side === 'LONG';
   const isS4b = item.sleeve === 'S4B_XSEC';
@@ -72,6 +77,8 @@ export function TradeChartModal({
 
   const slDiffStr = pctDiff(slPrice, entryPrice);
   const actDiffStr = pctDiff(activationPrice, entryPrice);
+  const closedPos = isClosedPosition ? trade.position : null;
+  const isWin = (closedPos?.trueR ?? closedPos?.realisedPnlUsd ?? 0) >= 0;
 
   const priceLines: ChartPriceLineSpec[] = [
     {
@@ -97,16 +104,42 @@ export function TradeChartModal({
     },
   ];
 
-  const marker: ChartMarkerSpec = {
-    timestamp: Math.floor(openedAtMs / 1000),
-    position: isLong ? 'belowBar' : 'aboveBar',
-    color: isLong ? '#10B981' : '#F43F5E',
-    shape: isLong ? 'arrowUp' : 'arrowDown',
-    text: isPosition ? `${sleeveShort} ${item.side}` : `${sleeveShort} LIMIT`,
-  };
+  if (closedPos && closedPos.exitPrice !== null) {
+    priceLines.push({
+      price: closedPos.exitPrice,
+      color: isWin ? '#10B981' : '#FB7185',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      title: 'EXIT',
+    });
+  }
+
+  const markers: ChartMarkerSpec[] = [
+    {
+      timestamp: Math.floor(openedAtMs / 1000),
+      position: isLong ? 'belowBar' : 'aboveBar',
+      color: isLong ? '#10B981' : '#F43F5E',
+      shape: isLong ? 'arrowUp' : 'arrowDown',
+      text: isPosition ? `${sleeveShort} ${item.side}` : `${sleeveShort} LIMIT`,
+    },
+  ];
+
+  if (closedPos && closedPos.closedAtMs) {
+    const rText =
+      closedPos.trueR !== null
+        ? `${closedPos.trueR >= 0 ? '+' : ''}${closedPos.trueR.toFixed(2)}R`
+        : 'EXIT';
+    markers.push({
+      timestamp: Math.floor(closedPos.closedAtMs / 1000),
+      position: isLong ? 'aboveBar' : 'belowBar',
+      color: isWin ? '#34D399' : '#FB7185',
+      shape: isLong ? 'arrowDown' : 'arrowUp',
+      text: `EXIT ${rText}`,
+    });
+  }
 
   const syncKey = isPosition
-    ? `pos-${trade.position.id}-${trade.position.symbol}`
+    ? `pos-${trade.position.id}-${trade.position.status}-${trade.position.symbol}`
     : `ord-${trade.order.id}-${trade.order.symbol}`;
 
   const hudPills = (
@@ -126,6 +159,20 @@ export function TradeChartModal({
       <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">
         TRAIL AKTIV {formatDynamicPrice(activationPrice)} {actDiffStr ? `(${actDiffStr})` : ''}
       </span>
+      {closedPos && closedPos.exitPrice !== null && (
+        <span
+          className={`rounded border px-1.5 py-0.5 font-semibold ${
+            isWin
+              ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+              : 'border-rose-400/50 bg-rose-500/20 text-rose-200'
+          }`}
+        >
+          EXIT {formatDynamicPrice(closedPos.exitPrice)}
+          {closedPos.trueR !== null
+            ? ` (${closedPos.trueR >= 0 ? '+' : ''}${closedPos.trueR.toFixed(2)}R)`
+            : ''}
+        </span>
+      )}
     </div>
   );
 
@@ -165,19 +212,30 @@ export function TradeChartModal({
           Time-Stop: <strong className="text-slate-200">{timeStopHours}h</strong>
         </span>
       </div>
-      <div className="flex items-center gap-3 text-slate-500">
+      <div className="flex flex-wrap items-center gap-3 text-slate-500">
         <span>
           {isPosition ? 'Eröffnet' : 'Order'}: {formatUtcShort(openedAtMs)}
         </span>
-        {isPosition && (
-          <span
-            className={`inline-flex items-center gap-1 font-semibold ${
-              trade.position.hardwareStopVerified ? 'text-emerald-400' : 'text-amber-400'
-            }`}
-          >
-            <ShieldCheck className="h-3.5 w-3.5" />
-            {trade.position.hardwareStopVerified ? 'Hardware-Trail aktiv' : 'Self-Heal ausstehend'}
-          </span>
+        {closedPos ? (
+          <>
+            <span>Closed: {formatUtcShort(closedPos.closedAtMs)}</span>
+            <span className={`font-semibold ${isWin ? 'text-emerald-400' : 'text-rose-400'}`}>
+              PnL: {(closedPos.realisedPnlUsd ?? 0) >= 0 ? '+' : '-'}$
+              {Math.abs(closedPos.realisedPnlUsd ?? 0).toFixed(2)}
+              {closedPos.closeReason ? ` · ${closedPos.closeReason}` : ''}
+            </span>
+          </>
+        ) : (
+          isPosition && (
+            <span
+              className={`inline-flex items-center gap-1 font-semibold ${
+                trade.position.hardwareStopVerified ? 'text-emerald-400' : 'text-amber-400'
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {trade.position.hardwareStopVerified ? 'Hardware-Trail aktiv' : 'Self-Heal ausstehend'}
+            </span>
+          )
         )}
       </div>
     </div>
@@ -217,6 +275,11 @@ export function TradeChartModal({
             >
               {isPosition ? item.side : `${item.side} LIMIT`}
             </span>
+            {closedPos && (
+              <span className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-300">
+                CLOSED
+              </span>
+            )}
             {isPosition ? (
               <span className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
                 {trade.position.leverage}x{' '}
@@ -252,7 +315,7 @@ export function TradeChartModal({
             syncKey={syncKey}
             referencePrice={entryPrice}
             priceLines={priceLines}
-            marker={marker}
+            markers={markers}
             candleLimit={240}
             defaultVisibleBars={80}
             outerClassName="relative flex h-full w-full flex-col overflow-hidden bg-slate-950 text-slate-200"
