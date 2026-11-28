@@ -110,6 +110,78 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     });
   });
 
+  const ALLOWED_KLINE_INTERVALS = new Set([
+    '1',
+    '3',
+    '5',
+    '15',
+    '30',
+    '60',
+    '120',
+    '240',
+    '720',
+    'D',
+    'W',
+  ] as const);
+
+  type AllowedKlineInterval =
+    | '1'
+    | '3'
+    | '5'
+    | '15'
+    | '30'
+    | '60'
+    | '120'
+    | '240'
+    | '720'
+    | 'D'
+    | 'W';
+
+  router.get('/market/klines/:symbol', async (req: Request, res: Response) => {
+    const rawSymbol = String(req.params.symbol ?? '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{2,20}(USDT)?$/.test(rawSymbol)) {
+      res.status(400).json({ ok: false, error: `Invalid symbol: ${rawSymbol}` });
+      return;
+    }
+    const symbol = normalizeBybitSymbol(rawSymbol);
+    if (!/^[A-Z0-9]{2,20}USDT$/.test(symbol)) {
+      res.status(400).json({ ok: false, error: `Invalid symbol: ${rawSymbol}` });
+      return;
+    }
+
+    const rawInterval = String(req.query.interval ?? '60').trim().toUpperCase();
+    if (!ALLOWED_KLINE_INTERVALS.has(rawInterval as AllowedKlineInterval)) {
+      res.status(400).json({ ok: false, error: `Unsupported interval: ${rawInterval}` });
+      return;
+    }
+    const interval = rawInterval as AllowedKlineInterval;
+
+    const rawLimit = Number(req.query.limit ?? 200);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+      : 200;
+
+    try {
+      const bars = await deps.client.getKlines(symbol, interval, limit);
+      const candles = bars
+        .filter((b) => Number.isFinite(b.open_time) && Number.isFinite(b.close))
+        .map((b) => ({
+          time: Math.floor(b.open_time / 1000),
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: b.volume,
+        }));
+      res.json({ ok: true, symbol, interval, candles });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to fetch klines from Bybit',
+      });
+    }
+  });
+
   router.get('/auth/status', (req: Request, res: Response) => {
     const pin = getOwnerPin();
     const secret = getVaultSecret();

@@ -476,7 +476,7 @@ export class BybitV5Client {
 
   public async getKlines(
     symbol: string,
-    interval: '60' | '240',
+    interval: '1' | '3' | '5' | '15' | '30' | '60' | '120' | '240' | '720' | 'D' | 'W',
     limit = 200,
     start?: number,
     end?: number

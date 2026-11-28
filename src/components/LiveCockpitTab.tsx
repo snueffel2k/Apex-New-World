@@ -1,4 +1,5 @@
-import { Activity, AlertOctagon, Layers, ShieldAlert, TrendingUp, Zap } from 'lucide-react';
+import { useState } from 'react';
+import { Activity, AlertOctagon, Layers, Maximize2, ShieldAlert, TrendingUp, Zap } from 'lucide-react';
 import type {
   ApiStateResponse,
   BreadthSnapshot,
@@ -7,6 +8,7 @@ import type {
   SleeveId,
   SleevePerfStats,
 } from '../shared/types.ts';
+import { TradeChartModal, type InspectedTrade } from './TradeChartModal.tsx';
 
 interface LiveCockpitTabProps {
   state: ApiStateResponse | null;
@@ -215,6 +217,7 @@ function SlotCard({
   defaultTrailR,
   s4bEnabled,
   nowMs,
+  onInspect,
 }: {
   index: number;
   position?: PositionRecord;
@@ -223,6 +226,7 @@ function SlotCard({
   defaultTrailR: number;
   s4bEnabled: boolean;
   nowMs: number;
+  onInspect: (trade: InspectedTrade) => void;
 }) {
   if (!position && !order) {
     return (
@@ -240,7 +244,12 @@ function SlotCard({
     const effectiveTrailR = position.trailR ?? defaultTrailR;
     const isS4b = position.sleeve === 'S4B_XSEC';
     return (
-      <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
+      <button
+        type="button"
+        onClick={() => onInspect({ kind: 'position', position })}
+        className="group w-full cursor-pointer rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 text-left transition-all hover:border-cyan-500/60 hover:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-cyan-500/50"
+        title={`${position.symbol} Precision-Chart öffnen`}
+      >
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex flex-wrap items-center gap-1.5">
             <SleeveBadge sleeve={position.sleeve} />
@@ -253,9 +262,12 @@ function SlotCard({
               {position.side}
             </span>
           </div>
-          <span className="font-mono text-[11px] text-slate-400">
-            {position.leverage}x {position.marginMode === 'ISOLATED_MARGIN' ? 'ISO' : ''}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono text-[11px] text-slate-400">
+              {position.leverage}x {position.marginMode === 'ISOLATED_MARGIN' ? 'ISO' : ''}
+            </span>
+            <Maximize2 className="h-3.5 w-3.5 text-slate-500 transition-colors group-hover:text-cyan-400" />
+          </div>
         </div>
         <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
           <span className="text-slate-400">Entry</span>
@@ -271,9 +283,11 @@ function SlotCard({
           <span className={position.hardwareStopVerified ? 'text-emerald-400' : 'text-amber-400'}>
             {position.hardwareStopVerified ? '✓ Hardware-Trail aktiv' : '⏳ Self-Heal ausstehend'}
           </span>
-          <span className="font-mono text-slate-500">{position.mode}</span>
+          <span className="font-mono text-cyan-400/80 transition-colors group-hover:text-cyan-300">
+            Chart öffnen →
+          </span>
         </div>
-      </div>
+      </button>
     );
   }
 
@@ -281,7 +295,12 @@ function SlotCard({
   const isS4b = order!.sleeve === 'S4B_XSEC';
   const orderTtlMs = order!.limitTtlMs ?? defaultLimitTtlMs;
   return (
-    <div className="rounded-xl border border-amber-500/30 bg-slate-900/70 p-3.5">
+    <button
+      type="button"
+      onClick={() => onInspect({ kind: 'order', order: order! })}
+      className="group w-full cursor-pointer rounded-xl border border-amber-500/30 bg-slate-900/70 p-3.5 text-left transition-all hover:border-amber-400/70 hover:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500/50"
+      title={`${order!.symbol} Limit-Order Chart öffnen`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <SleeveBadge sleeve={order!.sleeve} />
@@ -294,9 +313,12 @@ function SlotCard({
             {order!.side} LIMIT
           </span>
         </div>
-        <span className="font-mono text-[11px] text-amber-300">
-          {formatRemainingTtl(order!.createdAtMs, orderTtlMs, nowMs)}
-        </span>
+        <div className="flex items-center gap-1.5">
+          <span className="font-mono text-[11px] text-amber-300">
+            {formatRemainingTtl(order!.createdAtMs, orderTtlMs, nowMs)}
+          </span>
+          <Maximize2 className="h-3.5 w-3.5 text-slate-500 transition-colors group-hover:text-amber-300" />
+        </div>
       </div>
       <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
         <span className="text-slate-400">PostOnly</span>
@@ -308,7 +330,12 @@ function SlotCard({
         <span className="text-slate-400">Risk (1R)</span>
         <span className="text-right text-slate-200">${order!.riskUsd.toFixed(2)}</span>
       </div>
-    </div>
+      <div className="mt-2 flex items-center justify-end border-t border-slate-800/80 pt-1.5 text-[11px]">
+        <span className="font-mono text-amber-300/80 transition-colors group-hover:text-amber-200">
+          Chart öffnen →
+        </span>
+      </div>
+    </button>
   );
 }
 
@@ -319,6 +346,8 @@ export function LiveCockpitTab({
   onOpenPinModal,
   busyAction,
 }: LiveCockpitTabProps) {
+  const [inspectedTrade, setInspectedTrade] = useState<InspectedTrade | null>(null);
+
   if (!state) {
     return (
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-8 text-center text-sm text-slate-400">
@@ -621,10 +650,34 @@ export function LiveCockpitTab({
               defaultTrailR={config.trailR}
               s4bEnabled={config.s4bEnabled}
               nowMs={timestampMs}
+              onInspect={setInspectedTrade}
             />
           ))}
         </div>
       </section>
+
+      <TradeChartModal
+        trade={
+          inspectedTrade
+            ? inspectedTrade.kind === 'position'
+              ? {
+                  kind: 'position',
+                  position:
+                    openPositions.find((p) => p.id === inspectedTrade.position.id) ??
+                    inspectedTrade.position,
+                }
+              : {
+                  kind: 'order',
+                  order:
+                    pendingOrders.find((o) => o.id === inspectedTrade.order.id) ??
+                    inspectedTrade.order,
+                }
+            : null
+        }
+        defaultTrailR={config.trailR}
+        defaultActivationR={config.activationR}
+        onClose={() => setInspectedTrade(null)}
+      />
     </div>
   );
 }

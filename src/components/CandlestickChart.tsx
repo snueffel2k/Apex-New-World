@@ -1,0 +1,688 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  createChart,
+  CandlestickSeries,
+  LineSeries,
+  LineStyle,
+  ColorType,
+  CrosshairMode,
+  createSeriesMarkers,
+  type IChartApi,
+  type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type IPriceLine,
+  type Time,
+  type UTCTimestamp,
+} from 'lightweight-charts';
+import { AlertTriangle, RefreshCw, RotateCcw, Target } from 'lucide-react';
+import { getDynamicPriceDecimals } from '../utils/pricePrecision.ts';
+import { TradingViewLinkControls, toTvIntervalCode } from '../utils/tradingviewLinks.tsx';
+
+export interface CandleBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+}
+
+export interface ChartPriceLineSpec {
+  price: number;
+  color: string;
+  lineWidth?: 1 | 2 | 3 | 4;
+  lineStyle?: 'solid' | 'dashed' | 'dotted' | 'largeDashed';
+  title: string;
+}
+
+export interface ChartMarkerSpec {
+  timestamp: number;
+  position: 'belowBar' | 'aboveBar';
+  color: string;
+  shape: 'arrowUp' | 'arrowDown';
+  text: string;
+}
+
+export interface CandlestickChartProps {
+  symbol: string;
+  initialTimeframe?: string;
+  syncKey?: string | number;
+  timeframeOptions?: Array<{ value: string; label: string }>;
+  referencePrice?: number;
+  priceLines: ChartPriceLineSpec[];
+  marker?: ChartMarkerSpec | null;
+  candleLimit?: number;
+  defaultVisibleBars?: number;
+  outerClassName?: string;
+  canvasContainerClassName?: string;
+  loadingText?: string;
+  showAutofit?: boolean;
+  showTradingViewLink?: boolean;
+  focusLabel?: string;
+  badgeContent?: React.ReactNode;
+  hudLeftExtra?: React.ReactNode;
+  hudRightExtra?: React.ReactNode;
+  bottomLegend?: React.ReactNode;
+  enableBtcShadow?: boolean;
+}
+
+const DEFAULT_TIMEFRAME_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '5m', label: '5m' },
+  { value: '15m', label: '15m' },
+  { value: '30m', label: '30m' },
+  { value: '1h', label: '1h' },
+  { value: '4h', label: '4h' },
+  { value: '12h', label: '12h' },
+  { value: '1d', label: 'Daily (1D)' },
+];
+
+function resolveLineStyle(style?: ChartPriceLineSpec['lineStyle']): LineStyle {
+  if (style === 'solid') return LineStyle.Solid;
+  if (style === 'dotted') return LineStyle.Dotted;
+  if (style === 'largeDashed') return LineStyle.LargeDashed;
+  return LineStyle.Dashed;
+}
+
+export const CandlestickChart: React.FC<CandlestickChartProps> = ({
+  symbol,
+  initialTimeframe = '1h',
+  syncKey,
+  timeframeOptions = DEFAULT_TIMEFRAME_OPTIONS,
+  referencePrice,
+  priceLines,
+  marker,
+  candleLimit = 220,
+  defaultVisibleBars = 75,
+  outerClassName,
+  canvasContainerClassName,
+  loadingText = 'Lade Bybit V5 Live-Kerzen...',
+  showAutofit = true,
+  showTradingViewLink = true,
+  focusLabel = 'Fokus',
+  badgeContent,
+  hudLeftExtra,
+  hudRightExtra,
+  bottomLegend,
+  enableBtcShadow = false,
+}) => {
+  const chartContainerRef = useRef<HTMLDivElement | null>(null);
+  const chartInstanceRef = useRef<IChartApi | null>(null);
+  const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const btcShadowSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
+  const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const isDisposedRef = useRef<boolean>(false);
+
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+  const [prevSyncKey, setPrevSyncKey] = useState<string | number | undefined>(syncKey);
+  const [activeTf, setActiveTf] = useState<string>(initialTimeframe || '1h');
+  const [retryCount, setRetryCount] = useState<number>(0);
+
+  if (syncKey !== undefined && syncKey !== prevSyncKey) {
+    setPrevSyncKey(syncKey);
+    if (initialTimeframe && initialTimeframe !== activeTf) {
+      setActiveTf(initialTimeframe);
+    }
+  }
+
+  const cleanSymbol = symbol.toUpperCase().trim();
+
+  // 1. Chart & Series einmalig auf Mount erstellen
+  useEffect(() => {
+    const container = chartContainerRef.current;
+    if (!container) return;
+    isDisposedRef.current = false;
+
+    const chart = createChart(container, {
+      width: Math.max(container.clientWidth, 200),
+      height: container.clientHeight > 0 ? container.clientHeight : 420,
+      layout: {
+        background: {
+          type: ColorType.Solid,
+          color: '#090D16',
+        },
+        textColor: '#94A3B8',
+        fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: {
+          color: 'rgba(30, 41, 59, 0.45)',
+        },
+        horzLines: {
+          color: 'rgba(30, 41, 59, 0.45)',
+        },
+      },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: {
+          color: '#64748B',
+          width: 1,
+          style: LineStyle.Dashed,
+          labelBackgroundColor: '#1E293B',
+        },
+        horzLine: {
+          color: '#64748B',
+          width: 1,
+          style: LineStyle.Dashed,
+          labelBackgroundColor: '#1E293B',
+        },
+      },
+      rightPriceScale: {
+        borderColor: '#1E293B',
+        scaleMargins: {
+          top: 0.14,
+          bottom: 0.14,
+        },
+      },
+      timeScale: {
+        borderColor: '#1E293B',
+        timeVisible: true,
+        secondsVisible: false,
+        rightOffset: 15,
+        barSpacing: 9,
+        minBarSpacing: 2,
+        shiftVisibleRangeOnNewBar: true,
+      },
+    });
+
+    const series = chart.addSeries(CandlestickSeries, {
+      upColor: '#10B981',
+      downColor: '#F43F5E',
+      borderVisible: false,
+      wickUpColor: '#10B981',
+      wickDownColor: '#F43F5E',
+    });
+
+    chartInstanceRef.current = chart;
+    seriesRef.current = series;
+    markersPluginRef.current = createSeriesMarkers(series, []);
+
+    const observer = new ResizeObserver((entries) => {
+      if (isDisposedRef.current || !chartInstanceRef.current) return;
+      const entry = entries[0];
+      if (entry && entry.contentRect.width > 0) {
+        try {
+          chartInstanceRef.current.applyOptions({
+            width: entry.contentRect.width,
+            height: entry.contentRect.height > 0 ? entry.contentRect.height : 420,
+          });
+        } catch {
+          // ignore disposal race
+        }
+      }
+    });
+    observer.observe(container);
+
+    return () => {
+      isDisposedRef.current = true;
+      observer.disconnect();
+      priceLinesRef.current = [];
+      markersPluginRef.current = null;
+      btcShadowSeriesRef.current = null;
+      seriesRef.current = null;
+      const chartToDispose = chartInstanceRef.current;
+      chartInstanceRef.current = null;
+      if (chartToDispose) {
+        try {
+          chartToDispose.remove();
+        } catch {
+          // ignore disposal race
+        }
+      }
+    };
+  }, []);
+
+  // 2. Kerzendaten nur bei Symbol-/Timeframe-/Limit-/Retry-Wechsel laden
+  const candlesDataRef = useRef<CandleBar[]>([]);
+  const btcCacheRef = useRef<{ key: string; candles: CandleBar[] } | null>(null);
+  const [candlesVersion, setCandlesVersion] = useState<number>(0);
+
+  useEffect(() => {
+    if (isDisposedRef.current || !chartInstanceRef.current || !seriesRef.current) return;
+    let isCancelled = false;
+
+    setLoading(true);
+    setError(null);
+
+    const loadCandles = async () => {
+      try {
+        const tfInterval = toTvIntervalCode(activeTf);
+        let data: { candles?: CandleBar[] } | null = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (isCancelled || isDisposedRef.current) return;
+          try {
+            const res = await fetch(
+              `/api/market/klines/${encodeURIComponent(cleanSymbol)}?interval=${encodeURIComponent(tfInterval)}&limit=${candleLimit}`,
+              { headers: { Accept: 'application/json' } }
+            );
+            const contentType = res.headers.get('content-type') || '';
+            if (res.ok && contentType.includes('application/json')) {
+              data = (await res.json()) as { candles?: CandleBar[] };
+              break;
+            }
+          } catch {
+            // transient network error
+          }
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+          }
+        }
+        if (!data) {
+          throw new Error('Kerzendaten aktuell nicht erreichbar');
+        }
+        const candles = data.candles || [];
+        if (isCancelled || isDisposedRef.current || !seriesRef.current || !chartInstanceRef.current) {
+          return;
+        }
+        if (candles.length === 0) {
+          throw new Error(`Keine Kerzen für ${cleanSymbol} verfügbar`);
+        }
+
+        const series = seriesRef.current;
+        const chart = chartInstanceRef.current;
+
+        const priceSample = referencePrice || candles[candles.length - 1]?.close || 1;
+        const chartDecimals = getDynamicPriceDecimals(priceSample);
+        const minMove = Number((1 / Math.pow(10, chartDecimals)).toFixed(chartDecimals));
+
+        series.applyOptions({
+          priceFormat: {
+            type: 'price',
+            precision: chartDecimals,
+            minMove,
+          },
+        });
+
+        candlesDataRef.current = candles;
+        const formattedCandles = candles.map((c) => ({
+          time: c.time as UTCTimestamp,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+        }));
+        series.setData(formattedCandles);
+
+        const totalBars = formattedCandles.length;
+        if (totalBars > 0) {
+          chart.timeScale().setVisibleLogicalRange({
+            from: Math.max(0, totalBars - defaultVisibleBars),
+            to: totalBars + 14,
+          });
+        }
+
+        setCandlesVersion((v) => v + 1);
+        setLoading(false);
+      } catch (err: unknown) {
+        if (!isCancelled && !isDisposedRef.current) {
+          setError(err instanceof Error ? err.message : 'Fehler beim Laden des Charts');
+          setLoading(false);
+        }
+      }
+    };
+
+    void loadCandles();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [cleanSymbol, activeTf, candleLimit, defaultVisibleBars, retryCount, referencePrice]);
+
+  // 3. Price-Lines, Marker & optional BTC-Shadow flackerfrei in-place aktualisieren
+  const serializedPriceLines = JSON.stringify(priceLines);
+  const serializedMarker = JSON.stringify(marker ?? null);
+
+  useEffect(() => {
+    const candles = candlesDataRef.current;
+    if (
+      candlesVersion === 0 ||
+      candles.length === 0 ||
+      isDisposedRef.current ||
+      !chartInstanceRef.current ||
+      !seriesRef.current
+    ) {
+      return;
+    }
+
+    let isCancelled = false;
+    const series = seriesRef.current;
+    const chart = chartInstanceRef.current;
+
+    const priceSample = referencePrice || candles[candles.length - 1]?.close || 1;
+    const chartDecimals = getDynamicPriceDecimals(priceSample);
+    const minMove = Number((1 / Math.pow(10, chartDecimals)).toFixed(chartDecimals));
+
+    series.applyOptions({
+      priceFormat: {
+        type: 'price',
+        precision: chartDecimals,
+        minMove,
+      },
+    });
+
+    for (const oldLine of priceLinesRef.current) {
+      try {
+        series.removePriceLine(oldLine);
+      } catch {
+        // ignore
+      }
+    }
+    priceLinesRef.current = [];
+
+    const parsedLines = JSON.parse(serializedPriceLines) as ChartPriceLineSpec[];
+    for (const pl of parsedLines) {
+      if (typeof pl.price === 'number' && Number.isFinite(pl.price) && pl.price > 0) {
+        priceLinesRef.current.push(
+          series.createPriceLine({
+            price: pl.price,
+            color: pl.color,
+            lineWidth: pl.lineWidth ?? 2,
+            lineStyle: resolveLineStyle(pl.lineStyle),
+            axisLabelVisible: true,
+            title: pl.title,
+          })
+        );
+      }
+    }
+
+    const parsedMarker = JSON.parse(serializedMarker) as ChartMarkerSpec | null;
+    if (markersPluginRef.current) {
+      if (!parsedMarker) {
+        markersPluginRef.current.setMarkers([]);
+      } else if (Number.isFinite(parsedMarker.timestamp) && parsedMarker.timestamp > 0) {
+        let targetCandle = candles[0];
+        let minDiff = Infinity;
+        for (const c of candles) {
+          const diff = Math.abs(c.time - parsedMarker.timestamp);
+          if (diff < minDiff) {
+            minDiff = diff;
+            targetCandle = c;
+          }
+        }
+        markersPluginRef.current.setMarkers([
+          {
+            time: targetCandle.time as UTCTimestamp,
+            position: parsedMarker.position,
+            color: parsedMarker.color,
+            shape: parsedMarker.shape,
+            text: parsedMarker.text,
+          },
+        ]);
+      }
+    }
+
+    if (btcShadowSeriesRef.current) {
+      try {
+        chart.removeSeries(btcShadowSeriesRef.current);
+      } catch {
+        // ignore
+      }
+      btcShadowSeriesRef.current = null;
+    }
+
+    if (enableBtcShadow && cleanSymbol !== 'BTCUSDT') {
+      const renderBtcShadow = async () => {
+        try {
+          const tfInterval = toTvIntervalCode(activeTf);
+          const cacheKey = `${tfInterval}|${candleLimit}`;
+          let btcCandles: CandleBar[] = [];
+          if (btcCacheRef.current && btcCacheRef.current.key === cacheKey) {
+            btcCandles = btcCacheRef.current.candles;
+          } else {
+            const btcRes = await fetch(
+              `/api/market/klines/BTCUSDT?interval=${encodeURIComponent(tfInterval)}&limit=${candleLimit}`
+            );
+            if (!isCancelled && !isDisposedRef.current && btcRes.ok) {
+              const btcJson = (await btcRes.json()) as { candles?: CandleBar[] };
+              btcCandles = btcJson.candles || [];
+              if (btcCandles.length > 0) {
+                btcCacheRef.current = { key: cacheKey, candles: btcCandles };
+              }
+            }
+          }
+
+          if (
+            isCancelled ||
+            isDisposedRef.current ||
+            chartInstanceRef.current !== chart ||
+            btcCandles.length <= 10 ||
+            candles.length <= 10
+          ) {
+            return;
+          }
+
+          const anchorIndex = Math.max(0, candles.length - 36);
+          const coinAnchorTime = candles[anchorIndex].time;
+          const coinAnchorClose = candles[anchorIndex].close;
+          const btcMap = new Map<number, number>();
+          for (const b of btcCandles) btcMap.set(b.time, b.close);
+          const btcAnchorClose =
+            btcMap.get(coinAnchorTime) || btcCandles[Math.max(0, btcCandles.length - 36)].close;
+
+          if (btcAnchorClose > 0 && coinAnchorClose > 0) {
+            const normalizedBtcPoints: Array<{ time: UTCTimestamp; value: number }> = [];
+            for (const c of candles) {
+              const btcClose = btcMap.get(c.time);
+              if (btcClose) {
+                normalizedBtcPoints.push({
+                  time: c.time as UTCTimestamp,
+                  value: coinAnchorClose * (btcClose / btcAnchorClose),
+                });
+              }
+            }
+            if (normalizedBtcPoints.length > 5 && chartInstanceRef.current === chart) {
+              const btcShadowSeries = chart.addSeries(LineSeries, {
+                color: 'rgba(148, 163, 184, 0.45)',
+                lineWidth: 2,
+                lineStyle: LineStyle.Dashed,
+                crosshairMarkerVisible: false,
+                lastValueVisible: true,
+                priceLineVisible: false,
+                title: 'BTC',
+                priceFormat: {
+                  type: 'price',
+                  precision: chartDecimals,
+                  minMove,
+                },
+              });
+              btcShadowSeries.setData(normalizedBtcPoints);
+              btcShadowSeriesRef.current = btcShadowSeries;
+            }
+          }
+        } catch {
+          // ignore secondary BTC shadow fetch issue
+        }
+      };
+
+      void renderBtcShadow();
+    }
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [
+    candlesVersion,
+    cleanSymbol,
+    activeTf,
+    candleLimit,
+    referencePrice,
+    serializedPriceLines,
+    serializedMarker,
+    enableBtcShadow,
+  ]);
+
+  // 4. Nahtloses Live-6s-Polling der aktuellen Kerze
+  useEffect(() => {
+    const updateInterval = window.setInterval(async () => {
+      if (isDisposedRef.current || !seriesRef.current || loading || error) return;
+      try {
+        const tfInterval = toTvIntervalCode(activeTf);
+        const res = await fetch(
+          `/api/market/klines/${encodeURIComponent(cleanSymbol)}?interval=${encodeURIComponent(tfInterval)}&limit=3`,
+          { headers: { Accept: 'application/json' } }
+        );
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) return;
+        const data = (await res.json()) as { candles?: CandleBar[] };
+        const candles = data.candles || [];
+        if (candles.length > 0 && seriesRef.current && !isDisposedRef.current) {
+          const latest = candles[candles.length - 1];
+          seriesRef.current.update({
+            time: latest.time as UTCTimestamp,
+            open: latest.open,
+            high: latest.high,
+            low: latest.low,
+            close: latest.close,
+          });
+        }
+      } catch {
+        // silent background poll
+      }
+    }, 6000);
+
+    return () => window.clearInterval(updateInterval);
+  }, [cleanSymbol, activeTf, loading, error]);
+
+  const handleResetFocus = () => {
+    if (!chartInstanceRef.current || !seriesRef.current) return;
+    const count = seriesRef.current.data().length;
+    if (count > 0) {
+      chartInstanceRef.current.timeScale().setVisibleLogicalRange({
+        from: Math.max(0, count - defaultVisibleBars),
+        to: count + 14,
+      });
+    }
+  };
+
+  const handleFitContent = () => {
+    if (!chartInstanceRef.current || !seriesRef.current) return;
+    const count = seriesRef.current.data().length;
+    if (count > 0) {
+      chartInstanceRef.current.timeScale().setVisibleLogicalRange({
+        from: 0,
+        to: count + 14,
+      });
+    } else {
+      chartInstanceRef.current.timeScale().fitContent();
+    }
+  };
+
+  const selectValue =
+    activeTf.toLowerCase() === 'd' || activeTf.toLowerCase() === 'daily' ? '1d' : activeTf;
+
+  return (
+    <div
+      className={
+        outerClassName ||
+        'relative flex h-full w-full flex-col overflow-hidden rounded-lg border border-slate-700/60 bg-slate-950 text-slate-200 shadow-inner'
+      }
+    >
+      {/* Top HUD Control Bar */}
+      <div className="z-20 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-200 backdrop-blur-md sm:px-3 sm:py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+          {badgeContent !== undefined ? (
+            badgeContent
+          ) : (
+            <div className="hidden items-center gap-1.5 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-bold text-cyan-400 sm:flex">
+              <Target className="h-3 w-3 text-cyan-400" />
+              <span>Precision Chart</span>
+            </div>
+          )}
+
+          {/* Timeframe Selection */}
+          <div className="flex items-center gap-1">
+            <label className="font-mono text-[10px] font-semibold text-slate-400">TF:</label>
+            <select
+              value={selectValue}
+              onChange={(e) => setActiveTf(e.target.value)}
+              aria-label="Chart Timeframe"
+              className="cursor-pointer rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] font-bold text-cyan-300 focus:outline-none"
+            >
+              {timeframeOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {hudLeftExtra}
+        </div>
+
+        <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
+          {hudRightExtra}
+
+          <button
+            type="button"
+            onClick={handleResetFocus}
+            className="flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:bg-slate-700 sm:text-[11px]"
+            title="Signal-Fokus mit 15 Bars Freiraum rechts wiederherstellen"
+          >
+            <RotateCcw className="h-3 w-3 text-cyan-500" />
+            <span>{focusLabel}</span>
+          </button>
+
+          {showAutofit && (
+            <button
+              type="button"
+              onClick={handleFitContent}
+              className="flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:bg-slate-700 sm:text-[11px]"
+              title="Gesamte Historie anzeigen"
+            >
+              <span>Autofit</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setRetryCount((c) => c + 1)}
+            className="flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 p-1 text-slate-300 transition-colors hover:bg-slate-700"
+            title="Kerzen neu laden"
+            aria-label="Kerzen neu laden"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
+          </button>
+
+          {showTradingViewLink && (
+            <TradingViewLinkControls symbol={cleanSymbol} timeframe={activeTf} />
+          )}
+        </div>
+      </div>
+
+      {/* Chart Canvas & States */}
+      <div
+        className={
+          canvasContainerClassName ||
+          'relative h-full min-h-[280px] w-full flex-1 overflow-hidden bg-slate-950 sm:min-h-[380px]'
+        }
+      >
+        {loading && (
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-slate-950/70 font-mono text-xs text-slate-300 backdrop-blur-xs">
+            <RefreshCw className="h-5 w-5 animate-spin text-cyan-400" />
+            <span>{loadingText}</span>
+          </div>
+        )}
+
+        {error && (
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-slate-950/90 p-4 text-center font-mono text-xs text-rose-400">
+            <AlertTriangle className="h-6 w-6 text-rose-500" />
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => setRetryCount((c) => c + 1)}
+              className="mt-2 cursor-pointer rounded border border-slate-700 bg-slate-800 px-3 py-1 text-slate-200 hover:bg-slate-700"
+            >
+              Erneut versuchen
+            </button>
+          </div>
+        )}
+
+        <div ref={chartContainerRef} className="h-full w-full" />
+      </div>
+
+      {bottomLegend}
+    </div>
+  );
+};

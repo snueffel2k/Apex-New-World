@@ -626,3 +626,73 @@ test('POST /api/config v7.1 controls persist across full SQLite server restart',
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('GET /api/market/klines/:symbol returns normalized UTC-second candles and validates symbol/interval', async () => {
+  const transport: BybitTransport = async (req) => {
+    const url = new URL(req.url);
+    if (url.pathname === '/v5/market/kline') {
+      const symbol = url.searchParams.get('symbol');
+      const interval = url.searchParams.get('interval');
+      assert.equal(symbol, 'TRXUSDT');
+      assert.equal(interval, '60');
+      return {
+        statusCode: 200,
+        body: JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: {
+            list: [
+              ['1700003600000', '0.3005', '0.3020', '0.2990', '0.3010', '1500'],
+              ['1700000000000', '0.3000', '0.3015', '0.2985', '0.3005', '1200'],
+            ],
+          },
+        }),
+      };
+    }
+    return { statusCode: 200, body: JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }) };
+  };
+
+  const client = new BybitV5Client({
+    apiKey: 'test-key',
+    apiSecret: 'test-secret',
+    environment: 'DEMO',
+    transport,
+  });
+
+  const srv = await createApexV7Server({
+    dbPath: ':memory:',
+    client,
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+  });
+  const httpSrv = await srv.start(0);
+  const baseUrl = `http://127.0.0.1:${(httpSrv.address() as AddressInfo).port}`;
+  try {
+    const okRes = await fetch(`${baseUrl}/api/market/klines/TRXUSDT?interval=60&limit=50`);
+    assert.equal(okRes.status, 200);
+    const okJson = (await okRes.json()) as {
+      ok: boolean;
+      symbol: string;
+      interval: string;
+      candles: Array<{ time: number; open: number; high: number; low: number; close: number }>;
+    };
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.symbol, 'TRXUSDT');
+    assert.equal(okJson.interval, '60');
+    assert.equal(okJson.candles.length, 2);
+    // Sorted oldest-first and converted to UTC seconds
+    assert.equal(okJson.candles[0].time, 1700000000);
+    assert.equal(okJson.candles[1].time, 1700003600);
+    assert.equal(okJson.candles[1].close, 0.301);
+
+    const badTfRes = await fetch(`${baseUrl}/api/market/klines/TRXUSDT?interval=24`);
+    assert.equal(badTfRes.status, 400);
+
+    const badSymRes = await fetch(`${baseUrl}/api/market/klines/INVALID$SYM?interval=60`);
+    assert.equal(badSymRes.status, 400);
+  } finally {
+    await srv.shutdown();
+  }
+});
+
