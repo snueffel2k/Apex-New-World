@@ -1,0 +1,33 @@
+# Apex v7.1 Pure Quant — Zentrale ToDo-Liste
+
+> **Single Source of Truth** für offene Aufgaben, Sicherheits-Checks, Automatisierungen und abgeschlossene Meilensteine in `snueffel2k/Apex-New-World`.
+> Verwaltet durch den Skill `apex-todo-manager`.
+
+---
+
+## 1. Sofort / Sicherheit & Bybit (Offen)
+
+- [ ] **Alte Apex-v6.2-App / alte Demo-API-Keys abschalten**
+  - Nur den aktiven Bybit-Demo-Key behalten: **API ID `125957246`** (`Apex New World`, `3fUevW...79Qi`).
+  - Alle älteren Demo-API-Keys in Bybit löschen/deaktivieren, damit keine fremden `reduceOnly`-TP-Orders mehr injiziert werden.
+- [ ] **IP-Whitelist für Bybit-API-Key `125957246` setzen**
+  - Im Bybit API-Management `ips: ["*"]` auf die statische Hetzner-VPS-IP **`65.109.174.175`** einschränken.
+
+---
+
+## 2. Automatisierung & Features (Backlog)
+
+- [ ] **Watchdog-Alert bei Fremd-Bot-Erkennung (`apex-watchdog.sh`)**
+  - `/usr/local/bin/apex-watchdog.sh` auf dem VPS erweitern: sofortiger `ntfy.sh`-Push-Alert, sobald `/api/state` -> `safety.foreignBotDetected === true` meldet.
+- [ ] **Go-Live-Vorbereitung (ca. \$700 Startkapital)**
+  - Nach ausreichender Demo-Laufzeit: Mainnet-API-Key (mit IP-Whitelist `65.109.174.175`, Isolated Margin, One-Way Mode) anlegen, `.env` auf `BYBIT_ENV=MAINNET` umstellen, `CPPI` (`OFF` vs. `STD`) und Risk/Slot (`0.75%`–`1.0%`) final festlegen.
+
+---
+
+## 3. Erledigt (Verlauf)
+
+- [x] **2026-11-28** — Klick-auf-Chart-Modal für **abgeschlossene Trades** in `ScannerForensicsTab` (inkl. `EXIT`-Preislinie, `EXIT`-Pill, Entry/Exit-Pfeilmarkern, PnL & Close-Reason) (`6931e41`)
+- [x] **2026-11-28** — Full-Size Precision Trade-Chart-Modal (`lightweight-charts` v5.2.1 + `/api/market/klines/:symbol`) für offene Positionen & Pending-Limit-Orders (`c6cb070`)
+- [x] **2026-11-28** — 6 fremde `TRXUSDT` `reduceOnly`-Orders auf Bybit DEMO bereinigt (`foreignBotDetected: false`)
+- [x] **2026-11-27** — Dual-Sleeve `E1_PURE` + `S4B_XSEC` (00:00 UTC) + `InvVol` + `CPPI` + `GUARD-2` + Zero-Upsie 5-Gate-Suite auf Hetzner-VPS live deployed (`10461f7`)
+- [x] **2026-11-27** — 24/7 VPS-Betrieb eingerichtet (`apex-watchdog.sh`, `apex-daily-report.sh`, `apex-backup.sh`, `apex-status`, Tailscale Serve `https://ubuntu-1gb-hel1-1.tail0dd016.ts.net/`)
