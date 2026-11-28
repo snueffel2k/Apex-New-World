@@ -19,6 +19,8 @@
 
 - [ ] **Watchdog-Alert bei Fremd-Bot-Erkennung (`apex-watchdog.sh`)**
   - `/usr/local/bin/apex-watchdog.sh` auf dem VPS erweitern: sofortiger `ntfy.sh`-Push-Alert, sobald `/api/state` -> `safety.foreignBotDetected === true` meldet.
+- [ ] **Automatisches Batch-Post-Mortem / Wöchentlicher Quant-Report (ab `N ≥ 15–20` Trades)**
+  - Skript / Sonntags-Report (`ntfy.sh`) aus der SQLite-DB: vergleicht Live-Performance vs. Backtest-Erwartung pro Sleeve (`E1_PURE` / `S4B_XSEC`) anhand von Winrate, Ø True-R, Fill-Rate, Slippage und Funding-Drag (kein `N = 1`-Overfitting).
 - [ ] **Go-Live-Vorbereitung (ca. \$700 Startkapital)**
   - Nach ausreichender Demo-Laufzeit: Mainnet-API-Key (mit IP-Whitelist `65.109.174.175`, Isolated Margin, One-Way Mode) anlegen, `.env` auf `BYBIT_ENV=MAINNET` umstellen, `CPPI` (`OFF` vs. `STD`) und Risk/Slot (`0.75%`–`1.0%`) final festlegen.
 
