@@ -1,5 +1,14 @@
 import { useState } from 'react';
-import { Activity, AlertOctagon, Layers, Maximize2, ShieldAlert, TrendingUp, Zap } from 'lucide-react';
+import {
+  Activity,
+  AlertOctagon,
+  ChevronDown,
+  Layers,
+  Maximize2,
+  ShieldAlert,
+  TrendingUp,
+  Zap,
+} from 'lucide-react';
 import type {
   ApiStateResponse,
   BreadthSnapshot,
@@ -369,6 +378,7 @@ export function LiveCockpitTab({
   busyAction,
 }: LiveCockpitTabProps) {
   const [inspectedTrade, setInspectedTrade] = useState<InspectedTrade | null>(null);
+  const [telemetryExpanded, setTelemetryExpanded] = useState(false);
 
   if (!state) {
     return (
@@ -547,10 +557,42 @@ export function LiveCockpitTab({
         {renderBreadth(breadth)}
       </section>
 
-      {/* Dual-Sleeve Telemetrie & Risk-Scaling */}
+      {/* Portfolio Slots */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-100">
+            Portfolio-Slots ({activeSlots.length}/{effectiveMaxSlots} · max {effectiveMaxSameDir} je Richtung)
+          </h2>
+          <span className="font-mono text-xs text-slate-400">
+            Order-Präfix: <span className="text-slate-200">v7-*</span>
+          </span>
+        </div>
+        <div className="grid gap-3 md:grid-cols-3">
+          {Array.from({ length: slotCount }, (_, idx) => (
+            <SlotCard
+              key={idx}
+              index={idx}
+              position={activeSlots[idx]?.position}
+              order={activeSlots[idx]?.order}
+              defaultLimitTtlMs={config.limitTtlMs}
+              defaultTrailR={config.trailR}
+              s4bEnabled={config.s4bEnabled}
+              nowMs={timestampMs}
+              onInspect={setInspectedTrade}
+            />
+          ))}
+        </div>
+      </section>
+
+      {/* Dual-Sleeve Telemetrie & Risk-Scaling (eingeklappt per Default, ganz unten) */}
       {showDualSleeveTelemetry && (
         <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setTelemetryExpanded((v) => !v)}
+            aria-expanded={telemetryExpanded}
+            className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 text-left"
+          >
             <div className="flex items-center gap-2">
               <Layers className="h-4 w-4 text-violet-400" />
               <h2 className="text-sm font-semibold text-slate-100">
@@ -585,98 +627,80 @@ export function LiveCockpitTab({
               >
                 CPPI: {config.cppiMode}
               </span>
-            </div>
-          </div>
-
-          <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
-              <div className="text-[10px] text-slate-400">24h/30d VolRatio</div>
-              <div className="mt-0.5 text-sm font-bold text-slate-100">
-                {volRatio !== undefined ? `${volRatio.toFixed(2)}×` : '—'}
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
-              <div className="text-[10px] text-slate-400">InvVol ×</div>
-              <div className="mt-0.5 text-sm font-bold text-sky-300">
-                {invVolMult !== undefined
-                  ? `${invVolMult.toFixed(2)}×`
-                  : config.inverseVolEnabled
-                    ? '1.00×'
-                    : '1.00× (Aus)'}
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
-              <div className="text-[10px] text-slate-400">CPPI ×</div>
-              <div className="mt-0.5 text-sm font-bold text-amber-300">
-                {cppiMult !== undefined
-                  ? `${cppiMult.toFixed(2)}×`
-                  : config.cppiMode === 'OFF'
-                    ? '1.00× (OFF)'
-                    : '1.00×'}
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
-              <div className="text-[10px] text-slate-400">Effektiver Risiko-Multiplikator</div>
-              <div
-                className={`mt-0.5 text-sm font-bold ${
-                  effectiveRiskMult === undefined
-                    ? 'text-slate-300'
-                    : effectiveRiskMult < 0.85
-                      ? 'text-amber-300'
-                      : 'text-emerald-300'
+              <ChevronDown
+                className={`ml-1 h-4 w-4 text-slate-400 transition-transform duration-200 ${
+                  telemetryExpanded ? 'rotate-180' : ''
                 }`}
-              >
-                {effectiveRiskMult !== undefined ? `${effectiveRiskMult.toFixed(2)}×` : '—'}
-              </div>
+              />
             </div>
-          </div>
+          </button>
 
-          {sleeveStats && (
-            <div className="grid gap-3 md:grid-cols-2">
-              <SleeveTelemetryCard
-                title="Sleeve 1: E1_PURE (1h H-Div)"
-                subtitle={`Risk ${config.riskPct.toFixed(2)}% · Trail ${config.trailR.toFixed(1)}R · Max ${config.e1MaxSlots} Slots`}
-                stats={sleeveStats.E1_PURE}
-                accent="emerald"
-              />
-              <SleeveTelemetryCard
-                title="Sleeve 2: S4B_XSEC (00:00 UTC)"
-                subtitle={`Risk ${config.s4bRiskPct.toFixed(2)}% · Trail ${config.s4bTrailR.toFixed(1)}R · Max ${config.s4bMaxSlots} Slots`}
-                stats={sleeveStats.S4B_XSEC}
-                accent="violet"
-                disabledBadge={!config.s4bEnabled}
-              />
+          {telemetryExpanded && (
+            <div className="mt-3">
+              <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+                  <div className="text-[10px] text-slate-400">24h/30d VolRatio</div>
+                  <div className="mt-0.5 text-sm font-bold text-slate-100">
+                    {volRatio !== undefined ? `${volRatio.toFixed(2)}×` : '—'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+                  <div className="text-[10px] text-slate-400">InvVol ×</div>
+                  <div className="mt-0.5 text-sm font-bold text-sky-300">
+                    {invVolMult !== undefined
+                      ? `${invVolMult.toFixed(2)}×`
+                      : config.inverseVolEnabled
+                        ? '1.00×'
+                        : '1.00× (Aus)'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+                  <div className="text-[10px] text-slate-400">CPPI ×</div>
+                  <div className="mt-0.5 text-sm font-bold text-amber-300">
+                    {cppiMult !== undefined
+                      ? `${cppiMult.toFixed(2)}×`
+                      : config.cppiMode === 'OFF'
+                        ? '1.00× (OFF)'
+                        : '1.00×'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+                  <div className="text-[10px] text-slate-400">Effektiver Risiko-Multiplikator</div>
+                  <div
+                    className={`mt-0.5 text-sm font-bold ${
+                      effectiveRiskMult === undefined
+                        ? 'text-slate-300'
+                        : effectiveRiskMult < 0.85
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                    }`}
+                  >
+                    {effectiveRiskMult !== undefined ? `${effectiveRiskMult.toFixed(2)}×` : '—'}
+                  </div>
+                </div>
+              </div>
+
+              {sleeveStats && (
+                <div className="grid gap-3 md:grid-cols-2">
+                  <SleeveTelemetryCard
+                    title="Sleeve 1: E1_PURE (1h H-Div)"
+                    subtitle={`Risk ${config.riskPct.toFixed(2)}% · Trail ${config.trailR.toFixed(1)}R · Max ${config.e1MaxSlots} Slots`}
+                    stats={sleeveStats.E1_PURE}
+                    accent="emerald"
+                  />
+                  <SleeveTelemetryCard
+                    title="Sleeve 2: S4B_XSEC (00:00 UTC)"
+                    subtitle={`Risk ${config.s4bRiskPct.toFixed(2)}% · Trail ${config.s4bTrailR.toFixed(1)}R · Max ${config.s4bMaxSlots} Slots`}
+                    stats={sleeveStats.S4B_XSEC}
+                    accent="violet"
+                    disabledBadge={!config.s4bEnabled}
+                  />
+                </div>
+              )}
             </div>
           )}
         </section>
       )}
-
-      {/* Portfolio Slots */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-100">
-            Portfolio-Slots ({activeSlots.length}/{effectiveMaxSlots} · max {effectiveMaxSameDir} je Richtung)
-          </h2>
-          <span className="font-mono text-xs text-slate-400">
-            Order-Präfix: <span className="text-slate-200">v7-*</span>
-          </span>
-        </div>
-        <div className="grid gap-3 md:grid-cols-3">
-          {Array.from({ length: slotCount }, (_, idx) => (
-            <SlotCard
-              key={idx}
-              index={idx}
-              position={activeSlots[idx]?.position}
-              order={activeSlots[idx]?.order}
-              defaultLimitTtlMs={config.limitTtlMs}
-              defaultTrailR={config.trailR}
-              s4bEnabled={config.s4bEnabled}
-              nowMs={timestampMs}
-              onInspect={setInspectedTrade}
-            />
-          ))}
-        </div>
-      </section>
 
       <TradeChartModal
         trade={
