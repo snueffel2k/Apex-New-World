@@ -26,7 +26,18 @@
 
 ---
 
-## 3. Erledigt (Verlauf)
+## 3. Quant Research (erst nach 22.6M OOS-/Walk-Forward-Test!)
+
+- [ ] **Trade-Regel „Time Decay“ (Stale-Trade Stop-Tightening / Soft-Invalidation)**
+  - **Hypothese:** Ein Setup invalidiert sich nicht nur über den Preis, sondern auch über die **Zeit**. Verweilt der Kurs nach `T` Stunden (z. B. `24h` / `36h` / `48h`) seitwärts am Entry, ohne den Hardware-Chandelier (`+0.4R` / `+0.6R`) zu aktivieren, deutet das oft auf Bodenbildung / Micro-Trendumkehr hin (vgl. `TRXUSDT SHORT` 2026-11-28/29).
+  - **Zu testende Varianten (getrennt für `E1_PURE` & `S4B_XSEC`):**
+    1. **SL-Decay:** Nach `T` Stunden ohne Trail-Aktivierung SL schrittweise enger ziehen (z. B. `-1.0R` → `-0.5R` → Breakeven, streng kompatibel mit `INV-02` Never-Widen-SL).
+    2. **Kürzerer Stale-Time-Stop:** Früherer Exit (`36h–48h`) ausschließlich für Trades, die bis dahin noch nie `+0.4R`/`+0.6R` erreicht haben (während laufende Gewinner weiterhin die vollen `120h`/`140h` behalten).
+  - **Akzeptanzkriterium:** Nur in Produktion übernehmen, wenn im 40-Coin Full-Stack-Replay (22,6 Monate, Walk-Forward OOS) Profit-Factor, Calmar und Max-DD netto profitieren (kein `N = 1`-Overfitting).
+
+---
+
+## 4. Erledigt (Verlauf)
 
 - [x] **2026-11-28** — Klick-auf-Chart-Modal für **abgeschlossene Trades** in `ScannerForensicsTab` (inkl. `EXIT`-Preislinie, `EXIT`-Pill, Entry/Exit-Pfeilmarkern, PnL & Close-Reason) (`6931e41`)
 - [x] **2026-11-28** — Full-Size Precision Trade-Chart-Modal (`lightweight-charts` v5.2.1 + `/api/market/klines/:symbol`) für offene Positionen & Pending-Limit-Orders (`c6cb070`)
