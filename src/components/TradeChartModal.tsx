@@ -79,6 +79,23 @@ export function TradeChartModal({
   const actDiffStr = pctDiff(activationPrice, entryPrice);
   const closedPos = isClosedPosition ? trade.position : null;
   const isWin = (closedPos?.trueR ?? closedPos?.realisedPnlUsd ?? 0) >= 0;
+  const liveTrailExitPrice =
+    isPosition &&
+    !isClosedPosition &&
+    typeof trade.position.liveTrailingStopPrice === 'number' &&
+    Number.isFinite(trade.position.liveTrailingStopPrice) &&
+    trade.position.liveTrailingStopPrice > 0
+      ? trade.position.liveTrailingStopPrice
+      : null;
+  const liveTrailExitDiffStr =
+    liveTrailExitPrice !== null ? pctDiff(liveTrailExitPrice, entryPrice) : '';
+  const liveUnrealisedPnl =
+    isPosition &&
+    !isClosedPosition &&
+    typeof trade.position.liveUnrealisedPnlUsd === 'number' &&
+    Number.isFinite(trade.position.liveUnrealisedPnlUsd)
+      ? trade.position.liveUnrealisedPnlUsd
+      : null;
 
   const priceLines: ChartPriceLineSpec[] = [
     {
@@ -103,6 +120,16 @@ export function TradeChartModal({
       title: `TRAIL +${effectiveActR.toFixed(1)}R`,
     },
   ];
+
+  if (liveTrailExitPrice !== null) {
+    priceLines.push({
+      price: liveTrailExitPrice,
+      color: '#F59E0B',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      title: 'TRAIL EXIT',
+    });
+  }
 
   if (closedPos && closedPos.exitPrice !== null) {
     priceLines.push({
@@ -159,6 +186,12 @@ export function TradeChartModal({
       <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">
         TRAIL AKTIV {formatDynamicPrice(activationPrice)} {actDiffStr ? `(${actDiffStr})` : ''}
       </span>
+      {liveTrailExitPrice !== null && (
+        <span className="rounded border border-amber-400/60 bg-amber-500/20 px-1.5 py-0.5 font-semibold text-amber-200">
+          TRAIL EXIT {formatDynamicPrice(liveTrailExitPrice)}{' '}
+          {liveTrailExitDiffStr ? `(${liveTrailExitDiffStr})` : ''}
+        </span>
+      )}
       {closedPos && closedPos.exitPrice !== null && (
         <span
           className={`rounded border px-1.5 py-0.5 font-semibold ${
@@ -201,6 +234,14 @@ export function TradeChartModal({
         <span>
           Risk (1R): <strong className="text-slate-200">${item.riskUsd.toFixed(2)}</strong>
         </span>
+        {liveUnrealisedPnl !== null && (
+          <span>
+            uPnL:{' '}
+            <strong className={liveUnrealisedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+              {liveUnrealisedPnl >= 0 ? '+' : '-'}${Math.abs(liveUnrealisedPnl).toFixed(2)}
+            </strong>
+          </span>
+        )}
         <span>
           Hardware-Chandelier:{' '}
           <strong className="text-emerald-300">

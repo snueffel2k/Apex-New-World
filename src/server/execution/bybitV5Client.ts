@@ -56,6 +56,7 @@ export interface BybitOpenOrderItem {
   cumExecQty: number;
   avgPrice: number;
   orderStatus: string;
+  triggerPrice?: number;
   rejectReason?: string;
   timeInForce: string;
   reduceOnly?: boolean;
@@ -732,6 +733,7 @@ export class BybitV5Client {
           cumExecQty: parseBybitNumber(o.cumExecQty) ?? 0,
           avgPrice: parseBybitNumber(o.avgPrice) ?? 0,
           orderStatus: String(o.orderStatus ?? ''),
+          triggerPrice: parseBybitPositiveNumber(o.triggerPrice) ?? undefined,
           rejectReason: typeof o.rejectReason === 'string' && o.rejectReason ? o.rejectReason : undefined,
           timeInForce: String(o.timeInForce ?? ''),
           reduceOnly: typeof o.reduceOnly === 'boolean' ? o.reduceOnly : undefined,

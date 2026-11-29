@@ -696,3 +696,166 @@ test('GET /api/market/klines/:symbol returns normalized UTC-second candles and v
   }
 });
 
+test('GET /api/state enriches open AUTO_LIVE positions with live Bybit TrailingStop triggerPrice and uPnL', async () => {
+  const transport: BybitTransport = async (req) => {
+    const url = new URL(req.url);
+    if (url.pathname === '/v5/order/realtime') {
+      const filter = url.searchParams.get('orderFilter');
+      if (filter === 'StopOrder') {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            retCode: 0,
+            retMsg: 'OK',
+            result: {
+              list: [
+                {
+                  orderId: 'trail-1',
+                  orderLinkId: '',
+                  symbol: 'TRXUSDT',
+                  side: 'Buy',
+                  orderType: 'Market',
+                  stopOrderType: 'TrailingStop',
+                  triggerPrice: '0.3055',
+                  price: '0',
+                  qty: '313',
+                  leavesQty: '313',
+                  cumExecQty: '0',
+                  avgPrice: '0',
+                  orderStatus: 'Untriggered',
+                  timeInForce: 'IOC',
+                  reduceOnly: true,
+                  createdTime: String(Date.now()),
+                  updatedTime: String(Date.now()),
+                },
+              ],
+            },
+          }),
+        };
+      }
+      return { statusCode: 200, body: JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }) };
+    }
+    if (url.pathname === '/v5/position/list') {
+      return {
+        statusCode: 200,
+        body: JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: {
+            list: [
+              {
+                symbol: 'TRXUSDT',
+                side: 'Sell',
+                size: '313',
+                avgPrice: '0.3008',
+                markPrice: '0.2976',
+                leverage: '10',
+                tradeMode: 1,
+                stopLoss: '0.3066',
+                trailingStop: '0.0093',
+                unrealisedPnl: '1.0016',
+                cumRealisedPnl: '0',
+                positionIdx: 0,
+              },
+            ],
+          },
+        }),
+      };
+    }
+    if (url.pathname === '/v5/account/info') {
+      return {
+        statusCode: 200,
+        body: JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: { marginMode: 'ISOLATED_MARGIN', unifiedMarginStatus: 6 },
+        }),
+      };
+    }
+    if (url.pathname === '/v5/account/wallet-balance') {
+      return {
+        statusCode: 200,
+        body: JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: { list: [{ totalEquity: '300.55', coin: [{ coin: 'USDT', walletBalance: '300.55', equity: '300.55' }] }] },
+        }),
+      };
+    }
+    return { statusCode: 200, body: JSON.stringify({ retCode: 0, retMsg: 'OK', result: { list: [] } }) };
+  };
+
+  const client = new BybitV5Client({
+    apiKey: 'test-key',
+    apiSecret: 'test-secret',
+    environment: 'DEMO',
+    transport,
+  });
+
+  const srv = await createApexV7Server({
+    dbPath: ':memory:',
+    client,
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+    env: { NODE_ENV: 'production', BYBIT_ENV: 'DEMO', EXECUTION_MODE: 'AUTO_LIVE' },
+  });
+  srv.store.insertPosition({
+    id: 'pos-trx-live-1',
+    orderLinkId: 'v7-trx-1',
+    signalId: 'sig-trx-1',
+    sleeve: 'S4B_XSEC',
+    symbol: 'TRXUSDT',
+    side: 'SHORT',
+    qty: 313,
+    entryPrice: 0.3008,
+    slPrice: 0.3066,
+    trailingStopDist: 0.0093,
+    activationPrice: 0.2973,
+    trailR: 1.6,
+    activationR: 0.6,
+    timeStopHours: 120,
+    riskUsd: 1.8154,
+    slDistPct: 1.93,
+    leverage: 10,
+    marginMode: 'ISOLATED_MARGIN',
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    status: 'OPEN',
+    openedAtMs: Date.now() - 3600_000,
+    closedAtMs: null,
+    exitPrice: null,
+    realisedPnlUsd: null,
+    feesUsd: 0,
+    fundingUsd: 0,
+    trueR: null,
+    closeReason: null,
+    hardwareStopVerified: true,
+  });
+
+  const httpSrv = await srv.start(0);
+  const baseUrl = `http://127.0.0.1:${(httpSrv.address() as AddressInfo).port}`;
+  try {
+    const res = await fetch(`${baseUrl}/api/state`);
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as {
+      openPositions: Array<{
+        symbol: string;
+        liveTrailingStopPrice?: number | null;
+        liveTrailingStopStatus?: string | null;
+        liveMarkPrice?: number | null;
+        liveUnrealisedPnlUsd?: number | null;
+      }>;
+    };
+    assert.equal(json.openPositions.length, 1);
+    assert.equal(json.openPositions[0].symbol, 'TRXUSDT');
+    assert.equal(json.openPositions[0].liveTrailingStopPrice, 0.3055);
+    assert.equal(json.openPositions[0].liveTrailingStopStatus, 'ACTIVE');
+    assert.equal(json.openPositions[0].liveMarkPrice, 0.2976);
+    assert.equal(json.openPositions[0].liveUnrealisedPnlUsd, 1.0016);
+  } finally {
+    await srv.shutdown();
+  }
+});
+
+

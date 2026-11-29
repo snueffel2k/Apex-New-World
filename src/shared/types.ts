@@ -180,6 +180,11 @@ export interface PositionRecord {
   trueR: number | null;
   closeReason: string | null;
   hardwareStopVerified: boolean;
+  /** Enriched live from Bybit V5 StopOrder/Position snapshot in /api/state (not persisted in SQLite). */
+  liveTrailingStopPrice?: number | null;
+  liveTrailingStopStatus?: 'ACTIVE' | 'ARMED' | null;
+  liveMarkPrice?: number | null;
+  liveUnrealisedPnlUsd?: number | null;
 }
 
 export interface SafetyStatus {

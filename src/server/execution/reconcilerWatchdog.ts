@@ -45,6 +45,7 @@ export interface NtfyNotificationParams {
 export interface LiveAccountSnapshot {
   fetchedAtMs: number;
   openOrders: BybitOpenOrderItem[];
+  stopOrders?: BybitOpenOrderItem[];
   livePositions: BybitPositionItem[];
   totalEquityUsd: number;
   availableBalanceUsd: number;
@@ -367,8 +368,12 @@ export class ReconcilerWatchdog {
     const work = (async (): Promise<LiveAccountSnapshot | null> => {
       const config = this.getConfig();
       const envScope = config.bybitEnvironment;
-      const [openOrders, livePositions, wallet, accountInfo, posMode] = await Promise.all([
+      const openAutoLivePos = this.store.getOpenPositions('AUTO_LIVE', envScope);
+      const [openOrders, stopOrders, livePositions, wallet, accountInfo, posMode] = await Promise.all([
         this.client.getOpenOrders(),
+        openAutoLivePos.length > 0
+          ? this.client.getOpenOrders(undefined, { orderFilter: 'StopOrder' }).catch(() => [])
+          : Promise.resolve([]),
         this.client.getPositions(),
         config.executionMode === 'AUTO_LIVE'
           ? this.client.getWalletBalance('USDT')
@@ -381,7 +386,7 @@ export class ReconcilerWatchdog {
       ]);
 
       const knownSymbols = new Set([
-        ...this.store.getOpenPositions('AUTO_LIVE', envScope).map((p) => normalizeBybitSymbol(p.symbol)),
+        ...openAutoLivePos.map((p) => normalizeBybitSymbol(p.symbol)),
         ...this.store.getPendingOrders('AUTO_LIVE', envScope).map((o) => normalizeBybitSymbol(o.symbol)),
       ]);
       const collision = checkForeignBotCollision(openOrders, livePositions, knownSymbols);
@@ -398,6 +403,7 @@ export class ReconcilerWatchdog {
       const snapshot: LiveAccountSnapshot = {
         fetchedAtMs: nowMs,
         openOrders,
+        stopOrders,
         livePositions,
         totalEquityUsd: wallet?.totalEquityUsd ?? 0,
         availableBalanceUsd: wallet?.availableBalanceUsd ?? 0,

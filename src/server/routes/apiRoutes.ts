@@ -276,6 +276,18 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
     const hasKeys = deps.client.hasCredentials() || config.executionMode === 'AUTO_LIVE';
 
+    let livePositionsForEnrich: Array<{
+      symbol: string;
+      markPrice: number;
+      unrealisedPnl: number;
+      trailingStop: number;
+    }> = [];
+    let stopOrdersForEnrich: Array<{
+      symbol: string;
+      stopOrderType?: string;
+      triggerPrice?: number;
+    }> = [];
+
     if (hasKeys) {
       try {
         let snapshot = deps.watchdog?.getCachedLiveSnapshot(15_000, nowMs) ?? null;
@@ -289,15 +301,24 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           foreignBotDetected = snapshot.foreignBotDetected;
           foreignBotDetails = snapshot.foreignBotDetails;
           isolatedMarginVerified = snapshot.isolatedMarginVerified;
+          livePositionsForEnrich = snapshot.livePositions;
+          stopOrdersForEnrich = snapshot.stopOrders ?? [];
         } else {
-          const [liveOrders, livePositions, wallet, accountInfo] = await Promise.all([
+          const hasOpenLive =
+            config.executionMode === 'AUTO_LIVE' && openPositions.length > 0;
+          const [liveOrders, livePositions, stopOrders, wallet, accountInfo] = await Promise.all([
             deps.client.getOpenOrders(),
             deps.client.getPositions(),
+            hasOpenLive
+              ? deps.client.getOpenOrders(undefined, { orderFilter: 'StopOrder' }).catch(() => [])
+              : Promise.resolve([]),
             config.executionMode === 'AUTO_LIVE'
               ? deps.client.getWalletBalance('USDT')
               : Promise.resolve(null),
             deps.client.getAccountInfo().catch(() => null),
           ]);
+          livePositionsForEnrich = livePositions;
+          stopOrdersForEnrich = stopOrders;
           if (config.executionMode === 'AUTO_LIVE' && wallet && wallet.totalEquityUsd > 0) {
             currentEquityUsd = wallet.totalEquityUsd;
           }
@@ -325,6 +346,45 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         // Keep safe defaults; NEVER overwrite live peak equity with shadow fallback on transient failure!
       }
     }
+
+    const enrichedOpenPositions =
+      config.executionMode === 'AUTO_LIVE' && openPositions.length > 0
+        ? openPositions.map((pos) => {
+            const normSym = normalizeBybitSymbol(pos.symbol);
+            const livePos = livePositionsForEnrich.find(
+              (lp) => normalizeBybitSymbol(lp.symbol) === normSym
+            );
+            const trailingOrder = stopOrdersForEnrich.find(
+              (so) =>
+                normalizeBybitSymbol(so.symbol) === normSym &&
+                (so.stopOrderType === 'TrailingStop' || so.stopOrderType === 'TrailingProfit')
+            );
+            let liveTrailingStopPrice: number | null = null;
+            let liveTrailingStopStatus: 'ACTIVE' | 'ARMED' | null = null;
+            if (
+              trailingOrder?.stopOrderType === 'TrailingStop' &&
+              typeof trailingOrder.triggerPrice === 'number' &&
+              Number.isFinite(trailingOrder.triggerPrice) &&
+              trailingOrder.triggerPrice > 0
+            ) {
+              liveTrailingStopPrice = trailingOrder.triggerPrice;
+              liveTrailingStopStatus = 'ACTIVE';
+            } else if (
+              trailingOrder?.stopOrderType === 'TrailingProfit' ||
+              (livePos && livePos.trailingStop > 0)
+            ) {
+              liveTrailingStopStatus = 'ARMED';
+            }
+            return {
+              ...pos,
+              liveTrailingStopPrice,
+              liveTrailingStopStatus,
+              liveMarkPrice: livePos && livePos.markPrice > 0 ? livePos.markPrice : null,
+              liveUnrealisedPnlUsd:
+                livePos && Number.isFinite(livePos.unrealisedPnl) ? livePos.unrealisedPnl : null,
+            };
+          })
+        : openPositions;
 
     if (config.executionMode === 'SHADOW') {
       deps.store.setPeakEquityUsd(currentEquityUsd, 'SHADOW');
@@ -376,7 +436,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       diagnostics: deps.watchdog?.getRuntimeDiagnostics(),
       breadth: deps.store.getLatestBreadthSnapshot(),
       macroStandDown: evaluateMacroStandDown(nowMs),
-      openPositions,
+      openPositions: enrichedOpenPositions,
       pendingOrders,
       lastScanAtMs: deps.store.getKv<number>('last_scan_at_ms'),
     };

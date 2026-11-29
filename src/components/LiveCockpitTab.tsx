@@ -276,8 +276,30 @@ function SlotCard({
           <span className="text-right text-rose-300">{formatPrice(position.slPrice)}</span>
           <span className="text-slate-400">{effectiveTrailR.toFixed(1)}R Trail</span>
           <span className="text-right text-emerald-300">±{formatPrice(position.trailingStopDist)}</span>
+          {typeof position.liveTrailingStopPrice === 'number' &&
+            position.liveTrailingStopPrice > 0 && (
+              <>
+                <span className="text-amber-300">Trail Exit (Live)</span>
+                <span className="text-right font-semibold text-amber-300">
+                  {formatPrice(position.liveTrailingStopPrice)}
+                </span>
+              </>
+            )}
           <span className="text-slate-400">Risk (1R)</span>
-          <span className="text-right text-slate-200">${position.riskUsd.toFixed(2)}</span>
+          <span className="text-right text-slate-200">
+            ${position.riskUsd.toFixed(2)}
+            {typeof position.liveUnrealisedPnlUsd === 'number' &&
+              Number.isFinite(position.liveUnrealisedPnlUsd) && (
+                <span
+                  className={`ml-1.5 font-semibold ${
+                    position.liveUnrealisedPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  ({position.liveUnrealisedPnlUsd >= 0 ? '+' : '-'}$
+                  {Math.abs(position.liveUnrealisedPnlUsd).toFixed(2)})
+                </span>
+              )}
+          </span>
         </div>
         <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2 text-[11px]">
           <span className={position.hardwareStopVerified ? 'text-emerald-400' : 'text-amber-400'}>
