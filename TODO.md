@@ -17,8 +17,6 @@
 
 ## 2. Automatisierung & Features (Backlog)
 
-- [ ] **Watchdog-Alert bei Fremd-Bot-Erkennung (`apex-watchdog.sh`)**
-  - `/usr/local/bin/apex-watchdog.sh` auf dem VPS erweitern: sofortiger `ntfy.sh`-Push-Alert, sobald `/api/state` -> `safety.foreignBotDetected === true` meldet.
 - [ ] **Automatisches Batch-Post-Mortem / Wöchentlicher Quant-Report (ab `N ≥ 15–20` Trades)**
   - Skript / Sonntags-Report (`ntfy.sh`) aus der SQLite-DB: vergleicht Live-Performance vs. Backtest-Erwartung pro Sleeve (`E1_PURE` / `S4B_XSEC`) anhand von Winrate, Ø True-R, Fill-Rate, Slippage und Funding-Drag (kein `N = 1`-Overfitting).
 - [ ] **Go-Live-Vorbereitung (ca. \$700 Startkapital)**
@@ -39,6 +37,9 @@
 
 ## 4. Erledigt (Verlauf)
 
+- [x] **2026-11-29** — `ntfy.sh` Topic (`apex-nwo-9f4k2x`) im VPS-`.env` aktiviert & **Watchdog-Push-Alert** bei `foreignBotDetected === true` (inkl. Entwarnung) in `/usr/local/bin/apex-watchdog.sh` eingerichtet
+- [x] **2026-11-29** — UI: **Dual-Sleeve Telemetrie & Risk-Scaling** standardmäßig eingeklappt & nach unten verschoben (`e43fafd`)
+- [x] **2026-11-29** — Live Bybit **`TRAIL EXIT`**-Linie + HUD-Pill + **`uPnL`** in Chart-Modal & Slot-Karte (`712e5b0`)
 - [x] **2026-11-28** — Klick-auf-Chart-Modal für **abgeschlossene Trades** in `ScannerForensicsTab` (inkl. `EXIT`-Preislinie, `EXIT`-Pill, Entry/Exit-Pfeilmarkern, PnL & Close-Reason) (`6931e41`)
 - [x] **2026-11-28** — Full-Size Precision Trade-Chart-Modal (`lightweight-charts` v5.2.1 + `/api/market/klines/:symbol`) für offene Positionen & Pending-Limit-Orders (`c6cb070`)
 - [x] **2026-11-28** — 6 fremde `TRXUSDT` `reduceOnly`-Orders auf Bybit DEMO bereinigt (`foreignBotDetected: false`)
