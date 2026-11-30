@@ -7,11 +7,7 @@
 
 ## 1. Sofort / Sicherheit & Bybit (Offen)
 
-- [ ] **Alte Apex-v6.2-App / alte Demo-API-Keys abschalten**
-  - Nur den aktiven Bybit-Demo-Key behalten: **API ID `125957246`** (`Apex New World`, `3fUevW...79Qi`).
-  - Alle älteren Demo-API-Keys in Bybit löschen/deaktivieren, damit keine fremden `reduceOnly`-TP-Orders mehr injiziert werden.
-- [ ] **IP-Whitelist für Bybit-API-Key `125957246` setzen**
-  - Im Bybit API-Management `ips: ["*"]` auf die statische Hetzner-VPS-IP **`65.109.174.175`** einschränken.
+- *(Aktuell keine offenen Sofort-Punkte — Konto & IP-Whitelist sauber!)*
 
 ---
 
@@ -41,6 +37,7 @@
 
 ## 4. Erledigt (Verlauf)
 
+- [x] **2026-11-30** — Alte Apex-v6.2-Demo-API-Keys abgeschaltet (nur `125957246` / `Apex New World` aktiv) & **IP-Whitelist `65.109.174.175`** auf Bybit gesetzt
 - [x] **2026-11-29** — `ntfy.sh` Topic (`apex-nwo-9f4k2x`) im VPS-`.env` aktiviert & **Watchdog-Push-Alert** bei `foreignBotDetected === true` (inkl. Entwarnung) in `/usr/local/bin/apex-watchdog.sh` eingerichtet
 - [x] **2026-11-29** — UI: **Dual-Sleeve Telemetrie & Risk-Scaling** standardmäßig eingeklappt & nach unten verschoben (`e43fafd`)
 - [x] **2026-11-29** — Live Bybit **`TRAIL EXIT`**-Linie + HUD-Pill + **`uPnL`** in Chart-Modal & Slot-Karte (`712e5b0`)
