@@ -17,6 +17,10 @@
 
 ## 2. Automatisierung & Features (Backlog)
 
+- [ ] **Discretionary „Breakout Radar“ (v7.1-Regelwerk für manuelles Trading, strikt isoliert von `AUTO_LIVE`)**
+  - Konzept aus alter `alphaRadarEngine.ts` sauber als Read-Only-Radar-Tab in v7.1 integrieren (ohne Auto-Orders oder Verfälschung der `E1_PURE`/`S4B_XSEC`-Statistik).
+  - Verwendet als harte Filter: **4h SuperTrend + ADX ≥ 20**, **20d Market Breadth (`EMA 480`)**, **`GUARD-2` Funding- & Max-SL-Check (`≤ 4.5%`)** sowie `R`-normierte Vorschau (`Entry`, `SL`, `TRAIL AKTIV`, `1.4R/1.6R` Chandelier).
+  - Klick auf Radar-Kandidat öffnet direkt das **`TradeChartModal`** (inkl. `BTC`-Overlay & `TV-Chart`-Link) + optionaler `ntfy.sh`-Radar-Push.
 - [ ] **Automatisches Batch-Post-Mortem / Wöchentlicher Quant-Report (ab `N ≥ 15–20` Trades)**
   - Skript / Sonntags-Report (`ntfy.sh`) aus der SQLite-DB: vergleicht Live-Performance vs. Backtest-Erwartung pro Sleeve (`E1_PURE` / `S4B_XSEC`) anhand von Winrate, Ø True-R, Fill-Rate, Slippage und Funding-Drag (kein `N = 1`-Overfitting).
 - [ ] **Go-Live-Vorbereitung (ca. \$700 Startkapital)**
