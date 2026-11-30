@@ -1,0 +1,109 @@
+/**
+ * Curated Multi-Theme System for Apex v7.1 Pure Quant
+ * Default: "quant" (Original Slate 950 + Emerald/Rose)
+ */
+
+/* 1. TERMINAL — Pure OLED Black + Phosphor Amber/Emerald */
+:root[data-theme='terminal'] {
+  color-scheme: dark;
+  --color-slate-950: #050506;
+  --color-slate-900: #0d0e11;
+  --color-slate-800: #23262d;
+  --color-slate-700: #343944;
+  --color-slate-600: #525968;
+  --color-slate-500: #7c8494;
+  --color-slate-400: #a1a9b8;
+  --color-slate-300: #d1d6df;
+  --color-slate-200: #e7eaef;
+  --color-slate-100: #f6f7f9;
+  --color-emerald-400: #00e676;
+  --color-emerald-300: #69f0ae;
+  --color-emerald-500: #00c853;
+  --color-amber-300: #ffd54f;
+  --color-amber-400: #ffca28;
+  --color-rose-400: #ff5252;
+  --color-rose-300: #ff8a80;
+}
+
+/* 2. NORDIC — Arctic Midnight + Ice Cyan/Mint */
+:root[data-theme='nordic'] {
+  color-scheme: dark;
+  --color-slate-950: #09111e;
+  --color-slate-900: #101d32;
+  --color-slate-800: #223552;
+  --color-slate-700: #31496e;
+  --color-slate-500: #748cab;
+  --color-slate-400: #96adc8;
+  --color-slate-300: #c7d5e6;
+  --color-slate-200: #e2ebf5;
+  --color-slate-100: #f1f6fc;
+  --color-emerald-400: #5eead4;
+  --color-emerald-300: #99f6e4;
+  --color-emerald-500: #2dd4bf;
+  --color-cyan-400: #38bdf8;
+  --color-cyan-300: #7dd3fc;
+  --color-rose-400: #fb7185;
+  --color-rose-300: #fda4af;
+}
+
+/* 3. MONOLITH — Warm Carbon Neutral + Gold/Teal */
+:root[data-theme='monolith'] {
+  color-scheme: dark;
+  --color-slate-950: #111113;
+  --color-slate-900: #1a1a1e;
+  --color-slate-800: #2e2e34;
+  --color-slate-700: #42424a;
+  --color-slate-500: #858591;
+  --color-slate-400: #a8a8b3;
+  --color-slate-300: #d4d4dc;
+  --color-slate-200: #e9e9ee;
+  --color-slate-100: #f6f6f8;
+  --color-emerald-400: #34d399;
+  --color-emerald-300: #6ee7b7;
+  --color-amber-300: #fcd34d;
+  --color-amber-400: #fbbf24;
+  --color-rose-400: #f87171;
+  --color-rose-300: #fca5a5;
+}
+
+/* 4. PAPER — Crisp Daylight Light Mode for Outdoor / Mobile Contrast */
+:root[data-theme='paper'] {
+  color-scheme: light;
+  --color-slate-950: #f8fafc;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #e2e8f0;
+  --color-slate-700: #cbd5e1;
+  --color-slate-600: #64748b;
+  --color-slate-500: #64748b;
+  --color-slate-400: #475569;
+  --color-slate-300: #334155;
+  --color-slate-200: #1e293b;
+  --color-slate-100: #0f172a;
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-violet-300: #6d28d9;
+  --color-violet-400: #7c3aed;
+  --color-sky-300: #0369a1;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0891b2;
+}
+
+html[data-theme='paper'] body {
+  background-color: #f1f5f9 !important;
+  color: #0f172a !important;
+}
+
+html[data-theme='paper'] ::-webkit-scrollbar-track {
+  background: #e2e8f0;
+}
+
+html[data-theme='paper'] ::-webkit-scrollbar-thumb {
+  background: #94a3b8;
+}

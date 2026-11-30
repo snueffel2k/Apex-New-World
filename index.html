@@ -1,9 +1,17 @@
 <!doctype html>
-<html lang="de" class="dark">
+<html lang="de" class="dark" data-theme="quant">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Apex v7 Pure Quant</title>
+    <script>
+      try {
+        var t = localStorage.getItem('apex_ui_theme');
+        if (t === 'quant' || t === 'terminal' || t === 'nordic' || t === 'monolith' || t === 'paper') {
+          document.documentElement.dataset.theme = t;
+        }
+      } catch (e) {}
+    </script>
     <meta name="description" content="Standalone Pure Quant Bybit V5 trading engine with 20d Market Breadth and Atomic Hardware Chandelier." />
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>

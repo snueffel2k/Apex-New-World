@@ -129,6 +129,77 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   }
 
   const cleanSymbol = symbol.toUpperCase().trim();
+  const [activeTheme, setActiveTheme] = useState<string>(
+    () => (typeof document !== 'undefined' && document.documentElement.dataset.theme) || 'quant'
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const sync = () => setActiveTheme(document.documentElement.dataset.theme || 'quant');
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => obs.disconnect();
+  }, []);
+
+  const getChartPalette = (themeId: string) => {
+    if (themeId === 'paper') {
+      return {
+        bg: '#FFFFFF',
+        text: '#334155',
+        grid: 'rgba(203, 213, 225, 0.7)',
+        border: '#CBD5E1',
+        crosshairBg: '#E2E8F0',
+        up: '#059669',
+        down: '#E11D48',
+      };
+    }
+    if (themeId === 'terminal') {
+      return {
+        bg: '#050506',
+        text: '#A1A9B8',
+        grid: 'rgba(35, 38, 45, 0.6)',
+        border: '#23262D',
+        crosshairBg: '#16181D',
+        up: '#00E676',
+        down: '#FF5252',
+      };
+    }
+    if (themeId === 'nordic') {
+      return {
+        bg: '#09111E',
+        text: '#96ADC8',
+        grid: 'rgba(34, 53, 82, 0.5)',
+        border: '#223552',
+        crosshairBg: '#101D32',
+        up: '#5EEAD4',
+        down: '#FB7185',
+      };
+    }
+    if (themeId === 'monolith') {
+      return {
+        bg: '#111113',
+        text: '#A8A8B3',
+        grid: 'rgba(46, 46, 52, 0.55)',
+        border: '#2E2E34',
+        crosshairBg: '#1A1A1E',
+        up: '#34D399',
+        down: '#F87171',
+      };
+    }
+    return {
+      bg: '#090D16',
+      text: '#94A3B8',
+      grid: 'rgba(30, 41, 59, 0.45)',
+      border: '#1E293B',
+      crosshairBg: '#1E293B',
+      up: '#10B981',
+      down: '#F43F5E',
+    };
+  };
 
   // 1. Chart & Series einmalig auf Mount erstellen
   useEffect(() => {
@@ -136,24 +207,27 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     if (!container) return;
     isDisposedRef.current = false;
 
+    const pal = getChartPalette(
+      (typeof document !== 'undefined' && document.documentElement.dataset.theme) || 'quant'
+    );
     const chart = createChart(container, {
       width: Math.max(container.clientWidth, 200),
       height: container.clientHeight > 0 ? container.clientHeight : 420,
       layout: {
         background: {
           type: ColorType.Solid,
-          color: '#090D16',
+          color: pal.bg,
         },
-        textColor: '#94A3B8',
+        textColor: pal.text,
         fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
         fontSize: 11,
       },
       grid: {
         vertLines: {
-          color: 'rgba(30, 41, 59, 0.45)',
+          color: pal.grid,
         },
         horzLines: {
-          color: 'rgba(30, 41, 59, 0.45)',
+          color: pal.grid,
         },
       },
       crosshair: {
@@ -162,24 +236,24 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           color: '#64748B',
           width: 1,
           style: LineStyle.Dashed,
-          labelBackgroundColor: '#1E293B',
+          labelBackgroundColor: pal.crosshairBg,
         },
         horzLine: {
           color: '#64748B',
           width: 1,
           style: LineStyle.Dashed,
-          labelBackgroundColor: '#1E293B',
+          labelBackgroundColor: pal.crosshairBg,
         },
       },
       rightPriceScale: {
-        borderColor: '#1E293B',
+        borderColor: pal.border,
         scaleMargins: {
           top: 0.14,
           bottom: 0.14,
         },
       },
       timeScale: {
-        borderColor: '#1E293B',
+        borderColor: pal.border,
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 15,
@@ -190,11 +264,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     });
 
     const series = chart.addSeries(CandlestickSeries, {
-      upColor: '#10B981',
-      downColor: '#F43F5E',
+      upColor: pal.up,
+      downColor: pal.down,
       borderVisible: false,
-      wickUpColor: '#10B981',
-      wickDownColor: '#F43F5E',
+      wickUpColor: pal.up,
+      wickDownColor: pal.down,
     });
 
     chartInstanceRef.current = chart;
@@ -235,6 +309,37 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (isDisposedRef.current || !chartInstanceRef.current || !seriesRef.current) return;
+    const pal = getChartPalette(activeTheme);
+    try {
+      chartInstanceRef.current.applyOptions({
+        layout: {
+          background: { type: ColorType.Solid, color: pal.bg },
+          textColor: pal.text,
+        },
+        grid: {
+          vertLines: { color: pal.grid },
+          horzLines: { color: pal.grid },
+        },
+        crosshair: {
+          vertLine: { labelBackgroundColor: pal.crosshairBg },
+          horzLine: { labelBackgroundColor: pal.crosshairBg },
+        },
+        rightPriceScale: { borderColor: pal.border },
+        timeScale: { borderColor: pal.border },
+      });
+      seriesRef.current.applyOptions({
+        upColor: pal.up,
+        downColor: pal.down,
+        wickUpColor: pal.up,
+        wickDownColor: pal.down,
+      });
+    } catch {
+      // ignore
+    }
+  }, [activeTheme]);
 
   // 2. Kerzendaten nur bei Symbol-/Timeframe-/Limit-/Retry-Wechsel laden
   const candlesDataRef = useRef<CandleBar[]>([]);

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Lock, LogOut, Radar, Shield, Terminal, Unlock } from 'lucide-react';
+import { Lock, LogOut, Palette, Radar, Shield, Terminal, Unlock } from 'lucide-react';
 import { LiveCockpitTab } from './components/LiveCockpitTab.tsx';
 import { SafetySettingsTab } from './components/SafetySettingsTab.tsx';
 import { ScannerForensicsTab } from './components/ScannerForensicsTab.tsx';
@@ -13,9 +13,29 @@ import type {
 } from './shared/types.ts';
 
 type TabId = 'cockpit' | 'forensics' | 'safety';
+type UiTheme = 'quant' | 'terminal' | 'nordic' | 'monolith' | 'paper';
+
+const UI_THEMES: Array<{ id: UiTheme; label: string }> = [
+  { id: 'quant', label: 'Quant' },
+  { id: 'terminal', label: 'Terminal' },
+  { id: 'nordic', label: 'Nordic' },
+  { id: 'monolith', label: 'Monolith' },
+  { id: 'paper', label: 'Paper (Hell)' },
+];
+
+function readInitialTheme(): UiTheme {
+  try {
+    const saved = window.localStorage.getItem('apex_ui_theme') as UiTheme | null;
+    if (saved && UI_THEMES.some((t) => t.id === saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return 'quant';
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('cockpit');
+  const [uiTheme, setUiTheme] = useState<UiTheme>(readInitialTheme);
   const [state, setState] = useState<ApiStateResponse | null>(null);
   const [positions, setPositions] = useState<ApiPositionsResponse | null>(null);
   const [signals, setSignals] = useState<PureSignalV7[]>([]);
@@ -31,6 +51,15 @@ export default function App() {
   const [scanResult, setScanResult] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = uiTheme;
+    try {
+      window.localStorage.setItem('apex_ui_theme', uiTheme);
+    } catch {
+      // ignore
+    }
+  }, [uiTheme]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -230,7 +259,26 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <label
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] font-semibold text-slate-200 hover:border-slate-500"
+              title="UI-Theme auswählen"
+            >
+              <Palette className="h-3.5 w-3.5 text-emerald-400" />
+              <select
+                value={uiTheme}
+                onChange={(e) => setUiTheme(e.target.value as UiTheme)}
+                aria-label="UI Theme"
+                className="cursor-pointer bg-transparent text-slate-200 focus:outline-none"
+              >
+                {UI_THEMES.map((t) => (
+                  <option key={t.id} value={t.id} className="bg-slate-900 text-slate-100">
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
             <span
               className={`rounded-full px-2.5 py-1 font-mono text-[11px] font-bold ring-1 ${
                 bybitEnv === 'MAINNET'
