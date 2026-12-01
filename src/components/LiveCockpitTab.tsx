@@ -18,6 +18,7 @@ import type {
   SleevePerfStats,
 } from '../shared/types.ts';
 import { TradeChartModal, type InspectedTrade } from './TradeChartModal.tsx';
+import { InfoTip } from './InfoTip.tsx';
 
 interface LiveCockpitTabProps {
   state: ApiStateResponse | null;
@@ -489,7 +490,10 @@ export function LiveCockpitTab({
 
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>GATE-01 US-Makro-Schutz</span>
+            <span className="inline-flex items-center gap-1">
+              <span>GATE-01 US-Makro</span>
+              <InfoTip text={macroStandDown.reason} label="GATE-01 Details" />
+            </span>
             <Zap className={`h-4 w-4 ${macroStandDown.active ? 'text-amber-400' : 'text-emerald-400'}`} />
           </div>
           <div
@@ -502,19 +506,19 @@ export function LiveCockpitTab({
             }`}
           >
             {macroStandDown.active
-              ? 'STAND-DOWN AKTIV'
+              ? 'STAND-DOWN'
               : macroStandDown.scheduleExpired
-                ? 'KALENDER ABGELAUFEN'
+                ? 'ABGELAUFEN'
                 : 'FREI (CLEAR)'}
-          </div>
-          <div className="mt-1 truncate text-[11px] text-slate-400" title={macroStandDown.reason}>
-            {macroStandDown.reason}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Not-Aus (Kill-Switch)</span>
+            <span className="inline-flex items-center gap-1">
+              <span>Not-Aus</span>
+              <InfoTip text={`Letzter Scan: ${formatUtc(lastScanAtMs)}`} label="Scan-Zeit" />
+            </span>
             <AlertOctagon className={`h-4 w-4 ${safety.safeModeHalted ? 'text-rose-400' : 'text-slate-500'}`} />
           </div>
           <button
@@ -533,9 +537,6 @@ export function LiveCockpitTab({
                 ? 'Kill-Switch entsperren (PIN)'
                 : 'NOT-AUS AKTIVIEREN'}
           </button>
-          <div className="mt-1.5 font-mono text-[10px] text-slate-500">
-            Letzter Scan: {formatUtc(lastScanAtMs)}
-          </div>
         </div>
       </div>
 
@@ -550,9 +551,9 @@ export function LiveCockpitTab({
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Activity className="h-4 w-4 text-emerald-400" />
-            <h2 className="text-sm font-semibold text-slate-100">20d Market Breadth (EMA 480h)</h2>
+            <h2 className="text-sm font-semibold text-slate-100">20d Market Breadth</h2>
+            <InfoTip text={`20d EMA 480h · Aktives Profil: ${config.breadthMode}`} label="Breadth-Info" />
           </div>
-          <span className="font-mono text-xs text-slate-400">Profil: {config.breadthMode}</span>
         </div>
         {renderBreadth(breadth)}
       </section>
@@ -560,12 +561,15 @@ export function LiveCockpitTab({
       {/* Portfolio Slots */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-100">
-            Portfolio-Slots ({activeSlots.length}/{effectiveMaxSlots} · max {effectiveMaxSameDir} je Richtung)
-          </h2>
-          <span className="font-mono text-xs text-slate-400">
-            Order-Präfix: <span className="text-slate-200">v7-*</span>
-          </span>
+          <div className="flex items-center gap-1.5">
+            <h2 className="text-sm font-semibold text-slate-100">
+              Portfolio-Slots ({activeSlots.length}/{effectiveMaxSlots})
+            </h2>
+            <InfoTip
+              text={`Max ${effectiveMaxSameDir} je Richtung · Order-Präfix: v7-*`}
+              label="Slot-Limits"
+            />
+          </div>
         </div>
         <div className="grid gap-3 md:grid-cols-3">
           {Array.from({ length: slotCount }, (_, idx) => (

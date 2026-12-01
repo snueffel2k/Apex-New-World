@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
+import { InfoTip } from './InfoTip.tsx';
 import type {
   ApiConfigUpdateRequest,
   ApiStateResponse,
@@ -284,8 +285,9 @@ export function SafetySettingsTab({
 
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              Entry-Physik (empfohlen: POST_ONLY Maker, 2 bps Fee)
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <span>Entry-Physik</span>
+              <InfoTip text="Empfohlen: POST_ONLY (Maker, 2 bps Gebühr) mit BBO-Clamp. IOC_LIMIT nutzt aggressivere Market-Fills bis max. Slippage." />
             </label>
             <div className="grid grid-cols-2 gap-2">
               {(['POST_ONLY', 'IOC_LIMIT'] as const).map((et) => (
@@ -309,8 +311,9 @@ export function SafetySettingsTab({
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              Chandelier-Physik (E1 1.4R / S4B 1.6R · Tick Hardware-Stop)
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <span>Chandelier-Physik</span>
+              <InfoTip text="E1 nutzt 1.4R Hardware-Trailing-Stop (ab +0.4R), S4B nutzt 1.6R (ab +0.6R) direkt auf Bybit per Tick." />
             </label>
             <div className="grid grid-cols-2 gap-2">
               {(['BYBIT_LASTPRICE_TICK', 'BAR_1H_MARK'] as const).map((cm) => (
@@ -337,8 +340,9 @@ export function SafetySettingsTab({
         {/* v7.1 Dual-Sleeve & Risk-Scaling Controls */}
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              Dual-Sleeve (S4B_XSEC 00:00 UTC)
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <span>Dual-Sleeve (S4B_XSEC)</span>
+              <InfoTip text="Rebalanciert zusätzlich täglich um 00:00 UTC die Top-2 Leader / Bottom-2 Laggards (max. 5 Slots gesamt, max. 3 je Richtung)." />
             </label>
             <div className="grid grid-cols-2 gap-2">
               {([true, false] as const).map((enabled) => (
@@ -357,15 +361,16 @@ export function SafetySettingsTab({
                       : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
                   }`}
                 >
-                  {enabled ? 'Aktiv: 5 Slots / max 3 dir' : 'Aus: nur E1 (3 Slots / 2 dir)'}
+                  {enabled ? 'Aktiv (5 Slots / 3 Dir)' : 'Nur E1 (3 Slots / 2 Dir)'}
                 </button>
               ))}
             </div>
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              Inverse-Vol Risk Scaling (0.60x–1.30x)
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <span>Inverse-Vol Scaling</span>
+              <InfoTip text="Skaliert das Risiko je Trade dynamisch zwischen 0.60× und 1.30× anhand des 24h/30d-Marktvolatilitäts-Verhältnisses." />
             </label>
             <div className="grid grid-cols-2 gap-2">
               {([true, false] as const).map((enabled) => (
@@ -392,8 +397,9 @@ export function SafetySettingsTab({
         </div>
 
         <div>
-          <label className="mb-1.5 block text-xs font-medium text-slate-300">
-            CPPI Drawdown-Bremse
+          <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+            <span>CPPI Drawdown-Bremse</span>
+            <InfoTip text="OFF = konstantes Risiko (Balanced). STD = Fortress-Schutz (drosselt Risiko bei 10% DD auf 0.60× und ab 15% DD auf 0.35×)." />
           </label>
           <div className="grid gap-2 sm:grid-cols-2">
             {(['OFF', 'STD'] as const).map((cm) => (
@@ -412,7 +418,7 @@ export function SafetySettingsTab({
                     : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
                 }`}
               >
-                {cm === 'OFF' ? 'OFF — Balanced $300' : 'STD — Fortress 10%→0.6x / 15%→0.35x'}
+                {cm === 'OFF' ? 'OFF (Balanced)' : 'STD (Fortress 10%→0.6x)'}
               </button>
             ))}
           </div>
@@ -421,8 +427,9 @@ export function SafetySettingsTab({
         {/* Per-Sleeve Risk % */}
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              E1 Risiko % (Default 0.75% · max {config.maxRiskPct.toFixed(1)}%)
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <span>E1 Risiko %</span>
+              <InfoTip text={`Default 0.75% pro Trade (erlaubtes Maximum: ${config.maxRiskPct.toFixed(1)}%).`} />
             </label>
             <input
               type="number"
@@ -439,8 +446,9 @@ export function SafetySettingsTab({
           </div>
 
           <div className={!s4bEnabled ? 'opacity-60' : ''}>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              S4B Risiko % (Default 0.75% · max {config.maxRiskPct.toFixed(1)}%)
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <span>S4B Risiko %</span>
+              <InfoTip text={`Default 0.75% pro Trade für 00:00 UTC Rebalance (Maximum: ${config.maxRiskPct.toFixed(1)}%).`} />
             </label>
             <input
               type="number"
@@ -459,13 +467,15 @@ export function SafetySettingsTab({
 
         {/* GUARD-2 Physik-Vetos */}
         <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3.5">
-          <div className="mb-2.5 text-xs font-semibold text-slate-200">
-            GUARD-2 Physik-Vetos (0 = Deaktiviert)
+          <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+            <span>GUARD-2 Physik-Vetos</span>
+            <InfoTip text="Empirische Schutzfilter: 0 deaktiviert den jeweiligen Guard." />
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                E1 Crowded Funding (bp) · Default 2.0 (0=Aus)
+              <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                <span>E1 Crowded Funding (bp)</span>
+                <InfoTip text="Default 2.0 bp (0 = Aus). Blockiert E1-Signale bei überfülltem Gegen-Funding." />
               </label>
               <input
                 type="number"
@@ -482,8 +492,9 @@ export function SafetySettingsTab({
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                S4B Max SL (%) · Default 4.5 (0=Aus)
+              <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                <span>S4B Max SL (%)</span>
+                <InfoTip text="Default 4.5% (0 = Aus). Blockiert überdehnte S4B-Setups mit zu weitem Stop-Loss." />
               </label>
               <input
                 type="number"
