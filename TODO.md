@@ -17,26 +17,21 @@
   - Konzept aus alter `alphaRadarEngine.ts` sauber als Read-Only-Radar-Tab in v7.1 integrieren (ohne Auto-Orders oder Verfälschung der `E1_PURE`/`S4B_XSEC`-Statistik).
   - Verwendet als harte Filter: **4h SuperTrend + ADX ≥ 20**, **20d Market Breadth (`EMA 480`)**, **`GUARD-2` Funding- & Max-SL-Check (`≤ 4.5%`)** sowie `R`-normierte Vorschau (`Entry`, `SL`, `TRAIL AKTIV`, `1.4R/1.6R` Chandelier).
   - Klick auf Radar-Kandidat öffnet direkt das **`TradeChartModal`** (inkl. `BTC`-Overlay & `TV-Chart`-Link) + optionaler `ntfy.sh`-Radar-Push.
-- [ ] **Automatisches Batch-Post-Mortem / Wöchentlicher Quant-Report (ab `N ≥ 15–20` Trades)**
-  - Skript / Sonntags-Report (`ntfy.sh`) aus der SQLite-DB: vergleicht Live-Performance vs. Backtest-Erwartung pro Sleeve (`E1_PURE` / `S4B_XSEC`) anhand von Winrate, Ø True-R, Fill-Rate, Slippage und Funding-Drag (kein `N = 1`-Overfitting).
 - [ ] **Go-Live-Vorbereitung (ca. \$700 Startkapital)**
   - Nach ausreichender Demo-Laufzeit: Mainnet-API-Key (mit IP-Whitelist `65.109.174.175`, Isolated Margin, One-Way Mode) anlegen, `.env` auf `BYBIT_ENV=MAINNET` umstellen, `CPPI` (`OFF` vs. `STD`) und Risk/Slot (`0.75%`–`1.0%`) final festlegen.
 
 ---
 
-## 3. Quant Research (erst nach 22.6M OOS-/Walk-Forward-Test!)
+## 3. Quant Research (Pflicht: echter 22,3M `runFullStackReplay` + Paired Decomposition!)
 
-- [ ] **Trade-Regel „Time Decay“ (Stale-Trade Stop-Tightening / Soft-Invalidation)**
-  - **Hypothese:** Ein Setup invalidiert sich nicht nur über den Preis, sondern auch über die **Zeit**. Verweilt der Kurs nach `T` Stunden (z. B. `24h` / `36h` / `48h`) seitwärts am Entry, ohne den Hardware-Chandelier (`+0.4R` / `+0.6R`) zu aktivieren, deutet das oft auf Bodenbildung / Micro-Trendumkehr hin (vgl. `TRXUSDT SHORT` 2026-11-28/29).
-  - **Zu testende Varianten (getrennt für `E1_PURE` & `S4B_XSEC`):**
-    1. **SL-Decay:** Nach `T` Stunden ohne Trail-Aktivierung SL schrittweise enger ziehen (z. B. `-1.0R` → `-0.5R` → Breakeven, streng kompatibel mit `INV-02` Never-Widen-SL).
-    2. **Kürzerer Stale-Time-Stop:** Früherer Exit (`36h–48h`) ausschließlich für Trades, die bis dahin noch nie `+0.4R`/`+0.6R` erreicht haben (während laufende Gewinner weiterhin die vollen `120h`/`140h` behalten).
-  - **Akzeptanzkriterium:** Nur in Produktion übernehmen, wenn im 40-Coin Full-Stack-Replay (22,6 Monate, Walk-Forward OOS) Profit-Factor, Calmar und Max-DD netto profitieren (kein `N = 1`-Overfitting).
+- *(Aktuell keine offenen Quant-Research-Hypothesen — Time-Decay & E1-Pyramiding empirisch widerlegt & verworfen.)*
 
 ---
 
 ## 4. Erledigt (Verlauf)
 
+- [x] **2026-12-01** — **Counterfactual Gate- & Drift-Attribution Engine + Wöchentlicher Quant-Report (`Feature 3`)**: Phantom-Ledger (`phantom_trades` + `phantom_gate_rollups` inkl. 180d-Pruning, 0 Extra-API-Calls), 2-Stufen Anti-False-Alarm Drift-Monitor kalibriert auf dem echten 22,3M Full-Stack-Replay (`N=600`, `+44,03%`, PF `1,20`, `0` Violations), `GET /api/attribution`, Forensik-UI in `ScannerForensicsTab.tsx` und `npm run report:weekly` (`scripts/weekly-quant-report.ts` inkl. `--ntfy`).
+- [x] **2026-12-01** — **Quant Research abgeschlossen & verworfen („Time Decay“ & „E1 One-Way Pyramiding“)**: Im echten 22,3M `runFullStackReplay` + gepaarter Trade-Level-Zerlegung empirisch widerlegt — harter `STALE_36H` zerstört `-16,8R` unconstrained; passiver SL-Decay `-1.0R → -0.5R` zeigt bei `48h` **negativen Direkteffekt** (`-0,51R`, `t = -0,14`, Y2026 OOS `-0,12R`) und bei `36h` reines Rauschen (`+1,59R`, `t = +0,37`, `E1_PURE = -1,37R`; scheinbarer Portfolio-Boost war zu 86 % Slot-Timing-Lotterie auf 10 Draws). Bewusst **nicht** eingebaut; eiserne 22,3M Full-Stack-Abnahme-Regel dauerhaft verankert.
 - [x] **2026-11-30** — Alte Apex-v6.2-Demo-API-Keys abgeschaltet (nur `125957246` / `Apex New World` aktiv) & **IP-Whitelist `65.109.174.175`** auf Bybit gesetzt
 - [x] **2026-11-29** — `ntfy.sh` Topic (`apex-nwo-9f4k2x`) im VPS-`.env` aktiviert & **Watchdog-Push-Alert** bei `foreignBotDetected === true` (inkl. Entwarnung) in `/usr/local/bin/apex-watchdog.sh` eingerichtet
 - [x] **2026-11-29** — UI: **Dual-Sleeve Telemetrie & Risk-Scaling** standardmäßig eingeklappt & nach unten verschoben (`e43fafd`)

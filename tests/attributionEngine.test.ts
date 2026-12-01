@@ -1,0 +1,271 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DEFAULT_RUNTIME_CONFIG } from '../src/server/config/runtimeConfig.ts';
+import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
+import {
+  buildGateScorecard,
+  classifyGateReason,
+  createPhantomFromSignal,
+  evaluateLiveDrift,
+  formatWeeklyQuantReportText,
+  selectPrimaryGate,
+  stepPhantomTrade,
+} from '../src/server/quant/attributionEngine.ts';
+import { ONE_HOUR_MS } from '../src/server/quant/pureSensorV7.ts';
+import type { OhlcvBar, PositionRecord, PureSignalV7, SleevePerfStats } from '../src/shared/types.ts';
+
+function makeSignal(overrides: Partial<PureSignalV7> = {}): PureSignalV7 {
+  return {
+    id: 'BTCUSDT_1740000000000_H-BULL',
+    sleeve: 'E1_PURE',
+    symbol: 'BTCUSDT',
+    action: 'LONG',
+    setupName: 'H-BULL',
+    entryTsMs: 1_740_000_000_000,
+    signalBarIndex: 100,
+    pivotBarIndex: 98,
+    entryPrice: 100,
+    swing16SlPrice: 98,
+    slDistPct: 2.0,
+    rawSlPrice: 98,
+    atr14: 1.0,
+    wt1: 30,
+    wt2: 28,
+    htfTrend: 'BULL',
+    htfAdx: 25,
+    adx14: 22,
+    divBars: 10,
+    londonBlocked: false,
+    volume30dUsd: 1_000_000_000,
+    passesE1Pure: false,
+    rejectReasons: ['LONDON_SWEEP_WINDOW'],
+    ...overrides,
+  };
+}
+
+function makeClosedPos(
+  id: string,
+  sleeve: 'E1_PURE' | 'S4B_XSEC',
+  trueR: number,
+  fundingUsd = -0.05
+): PositionRecord {
+  return {
+    id,
+    orderLinkId: `v7-${id}`,
+    signalId: `sig-${id}`,
+    sleeve,
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    qty: 1,
+    entryPrice: 100,
+    slPrice: 98,
+    trailingStopDist: 2.8,
+    activationPrice: 100.8,
+    trailR: sleeve === 'S4B_XSEC' ? 1.6 : 1.4,
+    activationR: sleeve === 'S4B_XSEC' ? 0.6 : 0.4,
+    timeStopHours: sleeve === 'S4B_XSEC' ? 120 : 140,
+    riskUsd: 10,
+    slDistPct: 2,
+    leverage: 10,
+    marginMode: 'ISOLATED_MARGIN',
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    status: 'CLOSED',
+    openedAtMs: 1_740_000_000_000,
+    closedAtMs: 1_740_010_000_000,
+    exitPrice: 100 + trueR * 2,
+    realisedPnlUsd: trueR * 10,
+    feesUsd: 0.08,
+    fundingUsd,
+    trueR,
+    closeReason: trueR > 0 ? 'CHANDELIER_1.4R' : 'STOP_LOSS',
+    hardwareStopVerified: true,
+  };
+}
+
+function makeSleeveStats(filled: number, expired: number): Record<'E1_PURE' | 'S4B_XSEC', SleevePerfStats> {
+  const rate = filled + expired > 0 ? Number(((filled / (filled + expired)) * 100).toFixed(1)) : null;
+  const base = (sleeve: 'E1_PURE' | 'S4B_XSEC'): SleevePerfStats => ({
+    sleeve,
+    openCount: 0,
+    pendingCount: 0,
+    closedCount: 0,
+    winCount: 0,
+    winRatePct: null,
+    totalTrueR: 0,
+    realisedPnlUsd: 0,
+    filledOrdersCount: sleeve === 'E1_PURE' ? filled : 0,
+    expiredOrdersCount: sleeve === 'E1_PURE' ? expired : 0,
+    fillRatePct: sleeve === 'E1_PURE' ? rate : null,
+  });
+  return { E1_PURE: base('E1_PURE'), S4B_XSEC: base('S4B_XSEC') };
+}
+
+test('Feature 3: Gate classification & pipeline precedence are deterministic', () => {
+  assert.equal(classifyGateReason('E1_PURE', 'HTF_TREND_BEAR_NEQ_BULL'), 'E1_HTF_TREND');
+  assert.equal(classifyGateReason('S4B_XSEC', 'HTF_TREND_NEUTRAL_NEQ_LONG'), 'S4B_HTF_TREND');
+  assert.equal(classifyGateReason('E1_PURE', 'GUARD2_ADVERSE_FUNDING_VETO_2.50BP'), 'E1_GUARD2_FUNDING');
+  assert.equal(classifyGateReason('S4B_XSEC', 'GUARD2_S4B_WIDE_SL_5.20PCT'), 'S4B_GUARD2_MAX_SL');
+  assert.equal(
+    classifyGateReason('E1_PURE', 'PORTFOLIO_GUARD: BTCUSDT already has an open position'),
+    'PORTFOLIO_SYMBOL_LOCK'
+  );
+  assert.equal(
+    classifyGateReason('E1_PURE', 'PORTFOLIO_GUARD: max same-direction LONG slots reached (3/3)'),
+    'PORTFOLIO_SAME_DIR'
+  );
+
+  const primary = selectPrimaryGate('E1_PURE', ['LONDON_SWEEP_WINDOW', 'HTF_TREND_BEAR_NEQ_BULL']);
+  assert.equal(primary.gateKey, 'E1_HTF_TREND');
+  assert.equal(primary.singleGate, false);
+});
+
+test('Feature 3: Phantom simulator enforces 2bp PostOnly queue-cross, same-bar SL anti-mirage, Chandelier and Time-Stop', () => {
+  const t0 = Date.UTC(2026, 2, 1, 0, 0, 0);
+  const sig = makeSignal({ entryTsMs: t0, entryPrice: 100, swing16SlPrice: 98 });
+  const ph = createPhantomFromSignal({
+    signal: sig,
+    reasons: ['LONDON_SWEEP_WINDOW'],
+    mode: 'SHADOW',
+    config: DEFAULT_RUNTIME_CONFIG,
+    nowMs: t0,
+  });
+  assert.ok(ph);
+
+  // 1. Bar touches 99.99 (only 1 bp below 100 -> must NOT fill; requires <= 99.98 = 2 bp cross!)
+  const barMiss: OhlcvBar = { open_time: t0, open: 100.1, high: 100.5, low: 99.99, close: 100.2, volume: 100 };
+  const afterMiss = stepPhantomTrade(ph, [barMiss], t0 + ONE_HOUR_MS);
+  assert.equal(afterMiss.updated.status, 'EXPIRED');
+  assert.equal(afterMiss.updated.trueR, 0);
+
+  // 2. Bar fills (low=99.95 <= 99.98) AND crashes through SL=98 on same bar -> anti-mirage immediate STOP_LOSS!
+  const barCrash: OhlcvBar = { open_time: t0, open: 100.1, high: 100.2, low: 97.5, close: 98.5, volume: 100 };
+  const afterCrash = stepPhantomTrade(ph, [barCrash], t0 + ONE_HOUR_MS);
+  assert.equal(afterCrash.updated.status, 'CLOSED');
+  assert.equal(afterCrash.updated.closeReason, 'STOP_LOSS');
+  assert.ok((afterCrash.updated.trueR ?? 0) < -1.0);
+
+  // 3. Incremental multi-step fill -> rally -> Chandelier profit lock (+1.4R trail from peak)
+  const barFill: OhlcvBar = { open_time: t0, open: 100.1, high: 100.4, low: 99.9, close: 100.2, volume: 100 };
+  const step1 = stepPhantomTrade(ph, [barFill], t0 + ONE_HOUR_MS);
+  assert.equal(step1.updated.status, 'OPEN');
+
+  const barRally: OhlcvBar = { open_time: t0 + ONE_HOUR_MS, open: 100.2, high: 106.0, low: 100.1, close: 105.5, volume: 100 };
+  const step2 = stepPhantomTrade(step1.updated, [barFill, barRally], t0 + 2 * ONE_HOUR_MS);
+  assert.equal(step2.updated.status, 'OPEN');
+  assert.equal(step2.updated.trailingActive, true);
+  // Peak 106 - 1.4*2 = 103.2
+  assert.ok(Math.abs(step2.updated.currentStop - 103.2) < 1e-6);
+
+  const barPullback: OhlcvBar = { open_time: t0 + 2 * ONE_HOUR_MS, open: 105.0, high: 105.2, low: 102.5, close: 103.0, volume: 100 };
+  const step3 = stepPhantomTrade(step2.updated, [barFill, barRally, barPullback], t0 + 3 * ONE_HOUR_MS);
+  assert.equal(step3.updated.status, 'CLOSED');
+  assert.equal(step3.updated.closeReason, 'CHANDELIER_1.4R');
+  assert.ok((step3.updated.trueR ?? 0) > 1.5);
+});
+
+test('Feature 3: SQLite phantom_trades enforces mode/env isolation and 180d rollup pruning without losing R history', () => {
+  const store = new SqliteStoreV7(':memory:');
+  try {
+    const oldTs = Date.UTC(2025, 0, 10, 0, 0, 0);
+    const nowTs = Date.UTC(2026, 0, 10, 0, 0, 0);
+    const makeClosedPhantom = (idx: number, mode: 'SHADOW' | 'AUTO_LIVE', env: 'ALL' | 'DEMO' | 'MAINNET', trueR: number) => ({
+      ...createPhantomFromSignal({
+        signal: makeSignal({ id: `sig_${mode}_${env}_${idx}`, entryTsMs: oldTs + idx * ONE_HOUR_MS }),
+        reasons: ['GUARD2_ADVERSE_FUNDING_VETO_2.40BP'],
+        mode,
+        bybitEnv: env === 'ALL' ? undefined : env,
+        config: DEFAULT_RUNTIME_CONFIG,
+        nowMs: oldTs,
+      })!,
+      status: 'CLOSED' as const,
+      openedAtMs: oldTs + ONE_HOUR_MS,
+      closedAtMs: oldTs + 5 * ONE_HOUR_MS,
+      exitPrice: 98,
+      trueR,
+      closeReason: 'STOP_LOSS',
+      updatedAtMs: oldTs + 5 * ONE_HOUR_MS,
+    });
+
+    store.insertPhantomTradesBatch([
+      makeClosedPhantom(1, 'AUTO_LIVE', 'DEMO', -1.0),
+      makeClosedPhantom(2, 'AUTO_LIVE', 'DEMO', -0.5),
+      makeClosedPhantom(3, 'AUTO_LIVE', 'MAINNET', +2.0),
+      makeClosedPhantom(4, 'SHADOW', 'ALL', -1.0),
+    ]);
+
+    // Check strict env isolation before prune
+    const demoBefore = buildGateScorecard(store.getPhantomGateAggregates('AUTO_LIVE', 'DEMO'));
+    assert.equal(demoBefore.length, 1);
+    assert.equal(demoBefore[0].closedCount, 2);
+    assert.equal(demoBefore[0].savedR, 1.5);
+
+    const mainnetBefore = buildGateScorecard(store.getPhantomGateAggregates('AUTO_LIVE', 'MAINNET'));
+    assert.equal(mainnetBefore[0].closedCount, 1);
+    assert.equal(mainnetBefore[0].savedR, -2.0);
+
+    // Prune raw rows older than 180d -> folded into phantom_gate_rollups
+    const pruned = store.pruneOldPhantomTrades(nowTs - 180 * 24 * ONE_HOUR_MS, nowTs);
+    assert.equal(pruned, 4);
+    assert.equal(store.getRecentPhantomTrades(50, 'AUTO_LIVE', 'DEMO').length, 0);
+
+    // Gate scorecard totals MUST remain 100% conserved after pruning!
+    const demoAfter = buildGateScorecard(store.getPhantomGateAggregates('AUTO_LIVE', 'DEMO'));
+    assert.equal(demoAfter.length, 1);
+    assert.equal(demoAfter[0].closedCount, 2);
+    assert.equal(demoAfter[0].savedR, 1.5);
+  } finally {
+    store.close();
+  }
+});
+
+test('Feature 3: 2-Tier Drift Monitor prevents small-N false alarms while catching execution-physics drift immediately', () => {
+  // 1. Small N = 15 with -0.35R avg -> MUST still be IN_BAND (p05 at N=15 is -0.452R!)
+  const smallDrawdown = Array.from({ length: 15 }, (_, i) => makeClosedPos(`e1_${i}`, 'E1_PURE', -0.35, -0.02));
+  const rep1 = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: smallDrawdown,
+    filledOrders: Array.from({ length: 15 }, () => ({ side: 'LONG' as const, sleeve: 'E1_PURE' as const, limitPrice: 100, fillPrice: 100 })),
+    sleeveStats: makeSleeveStats(14, 1),
+    accountingMatchedCount: 15,
+    accountingFallbackCount: 0,
+  });
+  const e1Rep1 = rep1.sleeves.find((s) => s.scope === 'E1_PURE')!;
+  assert.equal(e1Rep1.status, 'IN_BAND');
+  assert.equal(rep1.overallStatus, 'OK');
+
+  // 2. N = 20 with severe -0.60R -> WATCH (NOT DRIFT_ALERT because N < 50!)
+  const smallSevere = Array.from({ length: 20 }, (_, i) => makeClosedPos(`e1s_${i}`, 'E1_PURE', -0.6, -0.02));
+  const rep2 = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: smallSevere,
+    filledOrders: Array.from({ length: 20 }, () => ({ side: 'LONG' as const, sleeve: 'E1_PURE' as const, limitPrice: 100, fillPrice: 100 })),
+    sleeveStats: makeSleeveStats(19, 1),
+    accountingMatchedCount: 20,
+    accountingFallbackCount: 0,
+  });
+  assert.equal(rep2.sleeves.find((s) => s.scope === 'E1_PURE')!.status, 'WATCH');
+
+  // 3. N = 60 with -0.30R (below p05=-0.190R) -> DRIFT_ALERT!
+  const largeDrift = Array.from({ length: 60 }, (_, i) => makeClosedPos(`e1l_${i}`, 'E1_PURE', -0.3, -0.02));
+  const rep3 = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: largeDrift,
+    filledOrders: Array.from({ length: 15 }, () => ({ side: 'LONG' as const, sleeve: 'E1_PURE' as const, limitPrice: 100, fillPrice: 100.12 })), // +12 bp slippage -> Tier 1 ALERT!
+    sleeveStats: makeSleeveStats(6, 6), // 50% fill rate -> Tier 1 ALERT!
+    accountingMatchedCount: 4,
+    accountingFallbackCount: 2, // 66.7% match -> Tier 1 ALERT!
+  });
+  assert.equal(rep3.sleeves.find((s) => s.scope === 'E1_PURE')!.status, 'DRIFT_ALERT');
+  assert.equal(rep3.executionPhysics.find((c) => c.id === 'fill_rate')!.severity, 'ALERT');
+  assert.equal(rep3.executionPhysics.find((c) => c.id === 'entry_slippage')!.severity, 'ALERT');
+  assert.equal(rep3.executionPhysics.find((c) => c.id === 'accounting_match')!.severity, 'ALERT');
+  assert.equal(rep3.overallStatus, 'ALERT');
+
+  const text = formatWeeklyQuantReportText({ driftReport: rep3, gateScorecard: [] });
+  assert.ok(text.includes('DRIFT_ALERT'));
+  assert.ok(text.includes('Execution-Physik'));
+});

@@ -9,6 +9,7 @@ import type {
   MacroStandDownStatus,
   OhlcvBar,
   OrderRecord,
+  PhantomTradeRecord,
   PositionRecord,
   PureSignalV7,
   RuntimeConfig,
@@ -18,6 +19,11 @@ import type {
 import { isLiveExecutionPermitted } from '../config/runtimeConfig.ts';
 import { APEX_V7_UNIVERSE, getInstrumentMinSpec, normalizeBybitSymbol } from '../config/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
+import {
+  createPhantomFromSignal,
+  PHANTOM_PRUNE_AGE_MS,
+  stepPhantomTrade,
+} from '../quant/attributionEngine.ts';
 import { computeCausalBreadthSnapshot, passesBreadthGate } from '../quant/breadthEngine.ts';
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
 import { FOUR_HOUR_MS, ONE_HOUR_MS, scanPureSensorV7 } from '../quant/pureSensorV7.ts';
@@ -735,6 +741,7 @@ export class ExecutionEngineV7 {
   private scanInFlightPromise: Promise<ScanCycleResult> | null = null;
 
   private readonly persistedSignalIds = new Set<string>();
+  private lastPhantomPruneAtMs = 0;
 
   constructor(deps: {
     store: SqliteStoreV7;
@@ -1029,15 +1036,32 @@ export class ExecutionEngineV7 {
         sig.entryTsMs <= nowMs
     );
 
-    const breadthEligible = freshSignals.filter((sig) =>
-      sig.sleeve === 'S4B_XSEC'
-        ? true
-        : passesBreadthGate(breadth, sig.action, config.breadthMode).passes
+    const freshSensorRejected = allSignals.filter(
+      (sig) =>
+        !sig.passesE1Pure &&
+        sig.rejectReasons.length > 0 &&
+        sig.entryTsMs >= nowMs - entryFreshnessMs &&
+        sig.entryTsMs <= nowMs
     );
+
+    const breadthBlocked: Array<{ signal: PureSignalV7; reason: string }> = [];
+    const breadthEligible = freshSignals.filter((sig) => {
+      if (sig.sleeve === 'S4B_XSEC') return true;
+      const bg = passesBreadthGate(breadth, sig.action, config.breadthMode);
+      if (!bg.passes) {
+        breadthBlocked.push({
+          signal: sig,
+          reason: `BREADTH_GATE_${config.breadthMode}_${(bg.alignedShare * 100).toFixed(1)}PCT`,
+        });
+        return false;
+      }
+      return true;
+    });
 
     const ordersPlaced: OrderRecord[] = [];
     const outcomes: OrderPlacementOutcome[] = [];
     const eligibleAfterFunding: PureSignalV7[] = [];
+    const executionBlocked: Array<{ signal: PureSignalV7; reason: string }> = [];
 
     // GUARD-2 Rule #1: E1 Crowded-Funding Veto (NEVER applied to S4B_XSEC!)
     for (const sig of breadthEligible) {
@@ -1062,6 +1086,7 @@ export class ExecutionEngineV7 {
             sig.rejectReasons.push(veto.reason);
           }
           this.store.upsertSignal(sig, nowMs);
+          executionBlocked.push({ signal: sig, reason: veto.reason });
           outcomes.push({
             signalId: sig.id,
             sleeve: 'E1_PURE',
@@ -1081,7 +1106,16 @@ export class ExecutionEngineV7 {
 
     const rankedCandidates = rankCandidates(eligibleAfterFunding, breadth, config.breadthMode);
 
-    if (!executeEntries || rankedCandidates.length === 0) {
+    const finalize = (): ScanCycleResult => {
+      this.updateCounterfactualAttribution({
+        nowMs,
+        config,
+        envScope,
+        bars1hBySymbol,
+        freshSensorRejected,
+        breadthBlocked,
+        executionBlocked,
+      });
       return {
         timestampMs: nowMs,
         scannedSymbols: bars1hBySymbol.size,
@@ -1094,39 +1128,27 @@ export class ExecutionEngineV7 {
         outcomes,
         warnings,
       };
+    };
+
+    if (!executeEntries || rankedCandidates.length === 0) {
+      return finalize();
     }
 
     if (macroStandDown.active) {
       warnings.push(macroStandDown.reason);
-      return {
-        timestampMs: nowMs,
-        scannedSymbols: bars1hBySymbol.size,
-        breadth,
-        macroStandDown,
-        allSignals,
-        freshSignals,
-        rankedCandidates,
-        ordersPlaced,
-        outcomes,
-        warnings,
-      };
+      for (const c of rankedCandidates) {
+        executionBlocked.push({ signal: c.signal, reason: `MACRO_STAND_DOWN:${macroStandDown.reason}` });
+      }
+      return finalize();
     }
 
     const killState = this.store.getKillSwitchState(config.executionMode, envScope);
     if (killState.halted) {
       warnings.push(`Kill-switch active: ${killState.reason ?? 'halted'}`);
-      return {
-        timestampMs: nowMs,
-        scannedSymbols: bars1hBySymbol.size,
-        breadth,
-        macroStandDown,
-        allSignals,
-        freshSignals,
-        rankedCandidates,
-        ordersPlaced,
-        outcomes,
-        warnings,
-      };
+      for (const c of rankedCandidates) {
+        executionBlocked.push({ signal: c.signal, reason: `SAFE04_KILL_SWITCH:${killState.reason ?? 'halted'}` });
+      }
+      return finalize();
     }
 
     let equityUsd = this.resolveShadowEquityUsd(config);
@@ -1137,18 +1159,7 @@ export class ExecutionEngineV7 {
         warnings.push(
           'AUTO_LIVE blocked: live execution is not permitted outside production without ALLOW_DEV_LIVE_TRADING=true'
         );
-        return {
-          timestampMs: nowMs,
-          scannedSymbols: bars1hBySymbol.size,
-          breadth,
-          macroStandDown,
-          allSignals,
-          freshSignals,
-          rankedCandidates,
-          ordersPlaced,
-          outcomes,
-          warnings,
-        };
+        return finalize();
       }
 
       try {
@@ -1158,36 +1169,14 @@ export class ExecutionEngineV7 {
       } catch (err) {
         const msg = `AUTO_LIVE wallet fetch failed: ${err instanceof Error ? err.message : String(err)}`;
         warnings.push(msg);
-        return {
-          timestampMs: nowMs,
-          scannedSymbols: bars1hBySymbol.size,
-          breadth,
-          macroStandDown,
-          allSignals,
-          freshSignals,
-          rankedCandidates,
-          ordersPlaced,
-          outcomes,
-          warnings,
-        };
+        return finalize();
       }
 
       if (!Number.isFinite(equityUsd) || equityUsd <= 0) {
         warnings.push(
           `AUTO_LIVE skipped: invalid or zero wallet equity (${equityUsd}); SAFE-04 drawdown check skipped to avoid false kill-switch`
         );
-        return {
-          timestampMs: nowMs,
-          scannedSymbols: bars1hBySymbol.size,
-          breadth,
-          macroStandDown,
-          allSignals,
-          freshSignals,
-          rankedCandidates,
-          ordersPlaced,
-          outcomes,
-          warnings,
-        };
+        return finalize();
       }
     }
 
@@ -1218,24 +1207,16 @@ export class ExecutionEngineV7 {
         });
       }
       warnings.push(safe04.haltReason ?? 'SAFE-04 halted');
+      for (const c of rankedCandidates) {
+        executionBlocked.push({ signal: c.signal, reason: safe04.haltReason ?? 'SAFE04_HALT' });
+      }
       this.onAlert?.({
         title: `Apex v7 SAFE-04 HALT (${config.executionMode}${envScope ? ` · ${envScope}` : ''})`,
         message: safe04.haltReason ?? 'SAFE-04 halted trading',
         priority: 'urgent',
         tags: ['rotating_light'],
       });
-      return {
-        timestampMs: nowMs,
-        scannedSymbols: bars1hBySymbol.size,
-        breadth,
-        macroStandDown,
-        allSignals,
-        freshSignals,
-        rankedCandidates,
-        ordersPlaced,
-        outcomes,
-        warnings,
-      };
+      return finalize();
     }
 
     if (config.executionMode === 'AUTO_LIVE') {
@@ -1248,18 +1229,7 @@ export class ExecutionEngineV7 {
         if (!posMode.oneWayMode) {
           const hedgeMsg = `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode (positionIdx=0).`;
           warnings.push(hedgeMsg);
-          return {
-            timestampMs: nowMs,
-            scannedSymbols: bars1hBySymbol.size,
-            breadth,
-            macroStandDown,
-            allSignals,
-            freshSignals,
-            rankedCandidates,
-            ordersPlaced,
-            outcomes,
-            warnings,
-          };
+          return finalize();
         }
 
         const knownSymbols = new Set([
@@ -1276,35 +1246,13 @@ export class ExecutionEngineV7 {
             priority: 'high',
             tags: ['warning'],
           });
-          return {
-            timestampMs: nowMs,
-            scannedSymbols: bars1hBySymbol.size,
-            breadth,
-            macroStandDown,
-            allSignals,
-            freshSignals,
-            rankedCandidates,
-            ordersPlaced,
-            outcomes,
-            warnings,
-          };
+          return finalize();
         }
       } catch (err) {
         warnings.push(
           `AUTO_LIVE collision pre-check failed: ${err instanceof Error ? err.message : String(err)}`
         );
-        return {
-          timestampMs: nowMs,
-          scannedSymbols: bars1hBySymbol.size,
-          breadth,
-          macroStandDown,
-          allSignals,
-          freshSignals,
-          rankedCandidates,
-          ordersPlaced,
-          outcomes,
-          warnings,
-        };
+        return finalize();
       }
     }
 
@@ -1340,13 +1288,15 @@ export class ExecutionEngineV7 {
         config,
       });
       if (!slotCheck.allowed) {
+        const blockReason = slotCheck.reason ?? 'PORTFOLIO_GUARD: slot blocked';
+        executionBlocked.push({ signal: sig, reason: blockReason });
         outcomes.push({
           signalId: sig.id,
           sleeve,
           symbol: sig.symbol,
           action: sig.action,
           placed: false,
-          reason: slotCheck.reason ?? 'Portfolio slot guard blocked',
+          reason: blockReason,
         });
         continue;
       }
@@ -1391,18 +1341,88 @@ export class ExecutionEngineV7 {
       }
     }
 
-    return {
-      timestampMs: nowMs,
-      scannedSymbols: bars1hBySymbol.size,
-      breadth,
-      macroStandDown,
-      allSignals,
-      freshSignals,
-      rankedCandidates,
-      ordersPlaced,
-      outcomes,
-      warnings,
-    };
+    return finalize();
+  }
+
+  /**
+   * Strictly isolated, read-only counterfactual phantom trade tracker.
+   * Never touches Bybit APIs and never throws into live execution paths.
+   */
+  private updateCounterfactualAttribution(params: {
+    nowMs: number;
+    config: RuntimeConfig;
+    envScope?: BybitEnvironment;
+    bars1hBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>;
+    freshSensorRejected: readonly PureSignalV7[];
+    breadthBlocked: ReadonlyArray<{ signal: PureSignalV7; reason: string }>;
+    executionBlocked: ReadonlyArray<{ signal: PureSignalV7; reason: string }>;
+  }): void {
+    try {
+      const { nowMs, config, envScope, bars1hBySymbol } = params;
+      const toInsert: PhantomTradeRecord[] = [];
+
+      for (const sig of params.freshSensorRejected) {
+        const ph = createPhantomFromSignal({
+          signal: sig,
+          reasons: sig.rejectReasons,
+          mode: config.executionMode,
+          bybitEnv: envScope,
+          config,
+          nowMs,
+        });
+        if (ph) toInsert.push(ph);
+      }
+
+      for (const item of params.breadthBlocked) {
+        const ph = createPhantomFromSignal({
+          signal: item.signal,
+          reasons: [item.reason],
+          mode: config.executionMode,
+          bybitEnv: envScope,
+          config,
+          nowMs,
+        });
+        if (ph) toInsert.push(ph);
+      }
+
+      for (const item of params.executionBlocked) {
+        const ph = createPhantomFromSignal({
+          signal: item.signal,
+          reasons: [item.reason],
+          mode: config.executionMode,
+          bybitEnv: envScope,
+          config,
+          nowMs,
+        });
+        if (ph) toInsert.push(ph);
+      }
+
+      if (toInsert.length > 0) {
+        this.store.insertPhantomTradesBatch(toInsert);
+      }
+
+      const active = this.store.getActivePhantomTrades(config.executionMode, envScope, 400);
+      const changed: PhantomTradeRecord[] = [];
+      for (const phantom of active) {
+        const bars = bars1hBySymbol.get(normalizeBybitSymbol(phantom.symbol));
+        if (!bars || bars.length === 0) continue;
+        const step = stepPhantomTrade(phantom, bars, nowMs);
+        if (step.changed) {
+          changed.push(step.updated);
+        }
+      }
+      if (changed.length > 0) {
+        this.store.updatePhantomTradesBatch(changed);
+      }
+
+      // Prune raw settled phantoms > 180d into phantom_gate_rollups at most once per 24h (1-GB VPS guard)
+      if (nowMs - this.lastPhantomPruneAtMs >= 24 * ONE_HOUR_MS) {
+        this.lastPhantomPruneAtMs = nowMs;
+        this.store.pruneOldPhantomTrades(nowMs - PHANTOM_PRUNE_AGE_MS, nowMs);
+      }
+    } catch {
+      // Counterfactual attribution is strictly observational and must never disrupt scan/trading
+    }
   }
 
   public async placeOneShotPostOnlyEntry(params: {

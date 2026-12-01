@@ -1,5 +1,6 @@
 import express, { type Request, type Response, type Router } from 'express';
 import type {
+  ApiAttributionResponse,
   ApiConfigResponse,
   ApiConfigUpdateRequest,
   ApiPositionsResponse,
@@ -43,6 +44,7 @@ import {
 } from '../execution/ownerPinAuth.ts';
 import type { ReconcilerWatchdog } from '../execution/reconcilerWatchdog.ts';
 import { checkForeignBotCollision, evaluateSafe04 } from '../execution/safetyKernel.ts';
+import { buildGateScorecard, evaluateLiveDrift } from '../quant/attributionEngine.ts';
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
 
 export interface ApiRoutesDeps {
@@ -472,6 +474,47 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       signals: deps.store.getRecentSignals(limit, 'PASSED'),
       rejectedSignals: deps.store.getRecentSignals(limit, 'REJECTED'),
     });
+  });
+
+  router.get('/attribution', (req: Request, res: Response) => {
+    const nowMs = Date.now();
+    const config = deps.getConfig();
+    const rawMode = typeof req.query.mode === 'string' ? req.query.mode.trim().toUpperCase() : '';
+    const modeFilter: ExecutionMode =
+      rawMode === 'SHADOW' || rawMode === 'AUTO_LIVE' ? rawMode : config.executionMode;
+    const envFilter = getEnvScope(modeFilter, config);
+
+    const aggregates = deps.store.getPhantomGateAggregates(modeFilter, envFilter);
+    const gateScorecard = buildGateScorecard(aggregates);
+    const openPhantomsCount = aggregates.reduce((acc, a) => acc + a.pendingOrOpenCount, 0);
+    const recentPhantoms = deps.store.getRecentPhantomTrades(40, modeFilter, envFilter);
+    const closedPositions = deps.store.getClosedPositions(2_000, modeFilter, envFilter);
+    const filledOrders = deps.store.getFilledOrdersForAttribution(500, modeFilter, envFilter);
+    const sleeveStats = deps.store.getSleevePerfStats(modeFilter, envFilter);
+    const diag = deps.watchdog?.getRuntimeDiagnostics();
+
+    const driftReport = evaluateLiveDrift({
+      mode: modeFilter,
+      bybitEnv: envFilter,
+      closedPositions,
+      filledOrders,
+      sleeveStats,
+      accountingMatchedCount: diag?.accountingMatchedCount ?? 0,
+      accountingFallbackCount: diag?.accountingFallbackCount ?? 0,
+      nowMs,
+    });
+
+    const payload: ApiAttributionResponse = {
+      ok: true,
+      timestampMs: nowMs,
+      mode: modeFilter,
+      bybitEnv: envFilter ?? 'ALL',
+      gateScorecard,
+      openPhantomsCount,
+      recentPhantoms,
+      driftReport,
+    };
+    res.json(payload);
   });
 
   router.post('/scan', requireOwnerPin, async (req: Request, res: Response) => {

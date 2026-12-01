@@ -1,11 +1,25 @@
 import { useMemo, useState } from 'react';
-import { ArrowDownUp, ClipboardList, Filter, Maximize2, Radar, RefreshCw, Table2 } from 'lucide-react';
+import {
+  Activity,
+  ArrowDownUp,
+  ClipboardList,
+  Filter,
+  Maximize2,
+  Radar,
+  RefreshCw,
+  ShieldCheck,
+  Table2,
+} from 'lucide-react';
 import type {
+  ApiAttributionResponse,
   ApiPositionsResponse,
   BreadthSnapshot,
+  GateScorecardRow,
+  HealthSeverity,
   OrderRecord,
   PositionRecord,
   PureSignalV7,
+  SleeveDriftReport,
   SleeveId,
 } from '../shared/types.ts';
 import { TradeChartModal, type InspectedTrade } from './TradeChartModal.tsx';
@@ -15,6 +29,7 @@ interface ScannerForensicsTabProps {
   signals: PureSignalV7[];
   rejectedSignals: PureSignalV7[];
   positions: ApiPositionsResponse | null;
+  attribution?: ApiAttributionResponse | null;
   lastScanAtMs: number | null;
   authenticated: boolean;
   onTriggerScan: () => Promise<void>;
@@ -131,11 +146,51 @@ function orderStatusBadge(status: OrderRecord['status']): string {
   }
 }
 
+function severityBadge(severity: HealthSeverity): { label: string; className: string } {
+  switch (severity) {
+    case 'OK':
+      return { label: 'OK', className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' };
+    case 'WARN':
+      return { label: 'BEOBACHTEN', className: 'border-amber-500/40 bg-amber-500/15 text-amber-300' };
+    case 'ALERT':
+      return { label: 'DRIFT-ALARM', className: 'border-rose-500/40 bg-rose-500/15 text-rose-300' };
+    default:
+      return { label: 'KALIBRIERT', className: 'border-slate-700 bg-slate-800/80 text-slate-300' };
+  }
+}
+
+function driftStatusBadge(status: SleeveDriftReport['status']): { label: string; className: string } {
+  switch (status) {
+    case 'IN_BAND':
+      return { label: 'IM 90%-BAND', className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' };
+    case 'WATCH':
+      return { label: 'BEOBACHTEN (N<50)', className: 'border-amber-500/40 bg-amber-500/15 text-amber-300' };
+    case 'DRIFT_ALERT':
+      return { label: 'EDGE-DRIFT!', className: 'border-rose-500/40 bg-rose-500/15 text-rose-300' };
+    default:
+      return { label: 'STICHPROBE <15', className: 'border-slate-700 bg-slate-800/80 text-slate-300' };
+  }
+}
+
+function gateVerdictBadge(verdict: GateScorecardRow['verdict']): { label: string; className: string } {
+  switch (verdict) {
+    case 'PROTECTING':
+      return { label: 'SCHÜTZT KAPITAL', className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' };
+    case 'REVIEW_LEAK':
+      return { label: 'ALPHA-LECK PRÜFEN', className: 'border-amber-500/40 bg-amber-500/15 text-amber-300' };
+    case 'NEUTRAL':
+      return { label: 'NEUTRAL', className: 'border-sky-500/40 bg-sky-500/15 text-sky-300' };
+    default:
+      return { label: 'SAMMELT (N<15)', className: 'border-slate-700 bg-slate-800/80 text-slate-400' };
+  }
+}
+
 export function ScannerForensicsTab({
   breadth,
   signals,
   rejectedSignals,
   positions,
+  attribution,
   lastScanAtMs,
   authenticated,
   onTriggerScan,
@@ -153,6 +208,8 @@ export function ScannerForensicsTab({
   const recentOrders = positions?.recentOrders ?? [];
   const e1Signals = signals.filter((s) => s.passesE1Pure).slice(0, 25);
   const blockedSignals = rejectedSignals.slice(0, 30);
+  const gateScorecard = attribution?.gateScorecard ?? [];
+  const driftReport = attribution?.driftReport ?? null;
 
   const heatmapTiles = useMemo(() => {
     if (!breadth) return [];
@@ -398,6 +455,178 @@ export function ScannerForensicsTab({
                     </td>
                   </tr>
                 ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Feature 3: Live-vs.-Backtest 2-Tier Drift-Monitor */}
+      {driftReport && (
+        <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <Activity className="h-4 w-4 text-cyan-400" />
+                Live-vs.-Backtest Drift-Monitor (2-Stufen · Anti-Fehlalarm)
+              </h3>
+              <p className="mt-0.5 font-mono text-[11px] text-slate-400">
+                Referenz: {driftReport.referenceSource} · Stufe 1 ab N≥10 (Physik), Stufe 2 als N-abhängiger 90%-Korridor
+              </p>
+            </div>
+            {(() => {
+              const b = severityBadge(driftReport.overallStatus);
+              return (
+                <span className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${b.className}`}>
+                  Gesamt: {b.label}
+                </span>
+              );
+            })()}
+          </div>
+
+          {/* Tier 1: Execution Physics */}
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {driftReport.executionPhysics.map((chk) => {
+              const badge = severityBadge(chk.severity);
+              return (
+                <div
+                  key={chk.id}
+                  title={chk.detail}
+                  className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 font-mono text-xs"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[11px] text-slate-400">{chk.label}</span>
+                    <span className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${badge.className}`}>
+                      {badge.label}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex items-baseline justify-between">
+                    <span className="text-sm font-bold text-slate-100">{chk.actualFormatted}</span>
+                    <span className="text-[10px] text-slate-500">Ref {chk.referenceFormatted}</span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-slate-400 leading-snug">{chk.detail}</div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Tier 2: Sleeve Edge Corridors */}
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+            {driftReport.sleeves.map((sl) => {
+              const badge = driftStatusBadge(sl.status);
+              return (
+                <div
+                  key={sl.scope}
+                  className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 font-mono text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-sans text-xs font-semibold text-slate-200">{sl.label}</span>
+                    <span className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${badge.className}`}>
+                      {badge.label}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-400">
+                      N={sl.closedCount} · WR {sl.winRatePct !== null ? `${sl.winRatePct.toFixed(1)}%` : '—'}
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        sl.avgTrueR === null
+                          ? 'text-slate-400'
+                          : sl.avgTrueR >= 0
+                            ? 'text-emerald-400'
+                            : 'text-rose-400'
+                      }`}
+                    >
+                      Ø {sl.avgTrueR !== null ? `${sl.avgTrueR >= 0 ? '+' : ''}${sl.avgTrueR.toFixed(3)}R` : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-slate-500">
+                    <span>Ref: +{sl.referenceAvgR.toFixed(3)}R</span>
+                    <span>
+                      90%-Band:{' '}
+                      {sl.band
+                        ? `[${sl.band.p05AvgR.toFixed(2)}R .. +${sl.band.p90AvgR.toFixed(2)}R]`
+                        : 'ab N=15'}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-400">{sl.summary}</div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Feature 3: Counterfactual Gate-ROI Scorecard (Phantom Ledger) */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+              Counterfactual Gate-ROI-Scorecard (Phantom-Ledger)
+            </h3>
+            <p className="mt-0.5 font-mono text-[11px] text-slate-400">
+              Simuliert geblockte Signale kausal mit exakter SHADOW-Physik (0 Extra-API-Calls) ·{' '}
+              <span className="text-slate-300">{attribution?.openPhantomsCount ?? 0} aktive Phantome</span>
+            </p>
+          </div>
+        </div>
+        {gateScorecard.length === 0 ? (
+          <div className="py-4 text-center text-xs text-slate-500">
+            Noch keine kontrafaktischen Phantom-Trades gesammelt — füllt sich automatisch bei jedem stündlichen Scan.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left font-mono text-xs">
+              <thead className="border-b border-slate-800 text-[11px] text-slate-400">
+                <tr>
+                  <th className="py-2 pr-3">Gate / Filter</th>
+                  <th className="py-2 pr-3 text-right">Geblockt</th>
+                  <th className="py-2 pr-3 text-right">Aktiv</th>
+                  <th className="py-2 pr-3 text-right">Gefüllt</th>
+                  <th className="py-2 pr-3 text-right">Gerettete R</th>
+                  <th className="py-2 pr-3 text-right">Ø Phantom-R</th>
+                  <th className="py-2 pr-3 text-right">Phantom-PF</th>
+                  <th className="py-2 text-right">Urteil</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {gateScorecard.map((row) => {
+                  const badge = gateVerdictBadge(row.verdict);
+                  return (
+                    <tr key={row.gateKey} className="text-slate-200">
+                      <td className="py-2 pr-3 font-sans font-medium">{row.label}</td>
+                      <td className="py-2 pr-3 text-right text-slate-300">{row.totalIntercepted}</td>
+                      <td className="py-2 pr-3 text-right text-slate-400">{row.pendingOrOpenCount}</td>
+                      <td className="py-2 pr-3 text-right text-slate-300">{row.closedCount}</td>
+                      <td
+                        className={`py-2 pr-3 text-right font-bold ${
+                          row.closedCount === 0
+                            ? 'text-slate-500'
+                            : row.savedR >= 0
+                              ? 'text-emerald-400'
+                              : 'text-amber-300'
+                        }`}
+                      >
+                        {row.closedCount > 0 ? `${row.savedR >= 0 ? '+' : ''}${row.savedR.toFixed(2)}R` : '—'}
+                      </td>
+                      <td className="py-2 pr-3 text-right text-slate-300">
+                        {row.avgPhantomR !== null
+                          ? `${row.avgPhantomR >= 0 ? '+' : ''}${row.avgPhantomR.toFixed(3)}R`
+                          : '—'}
+                      </td>
+                      <td className="py-2 pr-3 text-right text-slate-300">
+                        {row.phantomProfitFactor !== null ? row.phantomProfitFactor.toFixed(2) : '—'}
+                      </td>
+                      <td className="py-2 text-right">
+                        <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.className}`}>
+                          {badge.label}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

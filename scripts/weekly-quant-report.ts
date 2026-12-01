@@ -1,0 +1,78 @@
+import 'dotenv/config';
+import { loadRuntimeConfigFromEnv, resolveBybitEnvironment } from '../src/server/config/runtimeConfig.ts';
+import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
+import { sendNtfyNotification } from '../src/server/execution/reconcilerWatchdog.ts';
+import {
+  buildGateScorecard,
+  evaluateLiveDrift,
+  formatWeeklyQuantReportText,
+} from '../src/server/quant/attributionEngine.ts';
+import type { ExecutionMode } from '../src/shared/types.ts';
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  const args = new Set(argv);
+  const getArgVal = (prefix: string): string | undefined => {
+    const match = argv.find((a) => a.startsWith(prefix));
+    return match ? match.slice(prefix.length).trim() : undefined;
+  };
+  const pushNtfy = args.has('--ntfy');
+  const dbPath = getArgVal('--db=') ?? process.env.SQLITE_DB_PATH ?? 'data/apex_v7.sqlite';
+  const envConfig = loadRuntimeConfigFromEnv(process.env);
+  const bybitEnv = resolveBybitEnvironment(process.env);
+
+  const store = new SqliteStoreV7(dbPath);
+  try {
+    const saved = store.getRuntimeConfigOverrides();
+    const explicitMode = getArgVal('--mode=')?.toUpperCase();
+    const mode: ExecutionMode =
+      explicitMode === 'SHADOW' || args.has('--shadow')
+        ? 'SHADOW'
+        : explicitMode === 'AUTO_LIVE' || args.has('--live')
+          ? 'AUTO_LIVE'
+          : saved?.executionMode === 'AUTO_LIVE' || saved?.executionMode === 'SHADOW'
+            ? saved.executionMode
+            : envConfig.executionMode;
+    const explicitEnv = getArgVal('--env=')?.toUpperCase();
+    const resolvedEnv =
+      explicitEnv === 'DEMO' || explicitEnv === 'TESTNET' || explicitEnv === 'MAINNET'
+        ? explicitEnv
+        : explicitEnv === 'ALL'
+          ? undefined
+          : bybitEnv;
+    const envScope = mode === 'AUTO_LIVE' ? resolvedEnv : undefined;
+
+    const aggregates = store.getPhantomGateAggregates(mode, envScope);
+    const gateScorecard = buildGateScorecard(aggregates);
+    const closedPositions = store.getClosedPositions(2_000, mode, envScope);
+    const filledOrders = store.getFilledOrdersForAttribution(500, mode, envScope);
+    const sleeveStats = store.getSleevePerfStats(mode, envScope);
+
+    const driftReport = evaluateLiveDrift({
+      mode,
+      bybitEnv: envScope,
+      closedPositions,
+      filledOrders,
+      sleeveStats,
+      accountingMatchedCount: 0,
+      accountingFallbackCount: 0,
+    });
+
+    const reportText = formatWeeklyQuantReportText({ driftReport, gateScorecard });
+    console.log(reportText);
+
+    if (pushNtfy) {
+      const sent = await sendNtfyNotification({
+        title: `Apex v7.1 Wochen-Quant-Report (${mode}${envScope ? ` · ${envScope}` : ''})`,
+        message: reportText.slice(0, 3500),
+        priority: driftReport.overallStatus === 'ALERT' ? 'high' : 'default',
+        tags: driftReport.overallStatus === 'ALERT' ? ['warning'] : ['bar_chart'],
+      });
+      console.log(`\n[ntfy.sh] Push ${sent ? 'gesendet' : 'übersprungen (kein NTFY_TOPIC oder Fehler)'}.`);
+    }
+  } finally {
+    store.close();
+  }
+}
+
+await main();

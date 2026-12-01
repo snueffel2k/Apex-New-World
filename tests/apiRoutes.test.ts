@@ -858,4 +858,121 @@ test('GET /api/state enriches open AUTO_LIVE positions with live Bybit TrailingS
   }
 });
 
+test('GET /api/attribution returns gateScorecard + 2-tier driftReport with mode/env isolation', async () => {
+  const srv = await createApexV7Server({
+    dbPath: ':memory:',
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+    env: { NODE_ENV: 'production', BYBIT_ENV: 'DEMO', EXECUTION_MODE: 'AUTO_LIVE' },
+  });
+  const nowMs = Date.now();
+  // Seed DEMO phantom (should appear under default AUTO_LIVE DEMO scope)
+  srv.store.insertPhantomTradesBatch([
+    {
+      id: 'ph-demo-1',
+      signalId: 'sig-demo-1',
+      sleeve: 'E1_PURE',
+      symbol: 'ETHUSDT',
+      side: 'LONG',
+      gateKey: 'E1_GUARD2_FUNDING',
+      gateDetail: 'GUARD-2 Funding Veto: +0.025% >= +0.02%',
+      singleGate: true,
+      entryPrice: 3000,
+      slPrice: 2940,
+      trailR: 1.4,
+      activationR: 0.4,
+      limitTtlMs: 2_700_000,
+      timeStopHours: 140,
+      signalTsMs: nowMs - 6 * 3600_000,
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+      status: 'CLOSED',
+      openedAtMs: nowMs - 5 * 3600_000,
+      closedAtMs: nowMs - 3 * 3600_000,
+      lastBarOpenMs: nowMs - 3 * 3600_000,
+      extremePrice: 3010,
+      trailingActive: false,
+      currentStop: 2940,
+      exitPrice: 2940,
+      trueR: -1.0375,
+      closeReason: 'SL_HIT',
+      createdAtMs: nowMs - 6 * 3600_000,
+      updatedAtMs: nowMs - 3 * 3600_000,
+    },
+    // Seed MAINNET phantom (must NOT leak into DEMO scope!)
+    {
+      id: 'ph-mainnet-1',
+      signalId: 'sig-main-1',
+      sleeve: 'E1_PURE',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      gateKey: 'E1_BREADTH_20D',
+      gateDetail: 'Market Breadth below 0.50',
+      singleGate: true,
+      entryPrice: 90000,
+      slPrice: 88200,
+      trailR: 1.4,
+      activationR: 0.4,
+      limitTtlMs: 2_700_000,
+      timeStopHours: 140,
+      signalTsMs: nowMs - 6 * 3600_000,
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'MAINNET',
+      status: 'CLOSED',
+      openedAtMs: nowMs - 5 * 3600_000,
+      closedAtMs: nowMs - 2 * 3600_000,
+      lastBarOpenMs: nowMs - 2 * 3600_000,
+      extremePrice: 95000,
+      trailingActive: true,
+      currentStop: 92480,
+      exitPrice: 92480,
+      trueR: 1.34,
+      closeReason: 'TRAILING_STOP',
+      createdAtMs: nowMs - 6 * 3600_000,
+      updatedAtMs: nowMs - 2 * 3600_000,
+    },
+  ]);
+
+  const httpSrv = await srv.start(0);
+  const baseUrl = `http://127.0.0.1:${(httpSrv.address() as AddressInfo).port}`;
+  try {
+    const res = await fetch(`${baseUrl}/api/attribution`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      ok: boolean;
+      mode: string;
+      bybitEnv: string;
+      gateScorecard: Array<{ gateKey: string; closedCount: number; savedR: number; verdict: string }>;
+      driftReport: {
+        overallStatus: string;
+        sleeves: Array<{ scope: string; closedCount: number; status: string }>;
+        executionPhysics: Array<{ id: string; severity: string }>;
+      };
+    };
+    assert.equal(body.ok, true);
+    assert.equal(body.mode, 'AUTO_LIVE');
+    assert.equal(body.bybitEnv, 'DEMO');
+    assert.equal(body.gateScorecard.length, 1);
+    assert.equal(body.gateScorecard[0].gateKey, 'E1_GUARD2_FUNDING');
+    assert.equal(body.gateScorecard[0].closedCount, 1);
+    assert.ok(body.gateScorecard[0].savedR > 1.0, 'Blocking a -1.04R loser saves > +1.0R');
+    const allSleeve = body.driftReport.sleeves.find((s) => s.scope === 'ALL');
+    assert.ok(allSleeve);
+    assert.equal(allSleeve.closedCount, 0);
+    assert.equal(allSleeve.status, 'CALIBRATING');
+    assert.equal(body.driftReport.executionPhysics.length, 4);
+
+    // Explicit SHADOW mode filter must isolate completely from AUTO_LIVE DEMO
+    const shadowRes = await fetch(`${baseUrl}/api/attribution?mode=SHADOW`);
+    assert.equal(shadowRes.status, 200);
+    const shadowBody = (await shadowRes.json()) as { mode: string; gateScorecard: unknown[] };
+    assert.equal(shadowBody.mode, 'SHADOW');
+    assert.equal(shadowBody.gateScorecard.length, 0);
+  } finally {
+    await srv.shutdown();
+  }
+});
+
+
 

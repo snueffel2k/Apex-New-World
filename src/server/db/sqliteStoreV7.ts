@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AttributionGateKey,
   BreadthSnapshot,
   BybitEnvironment,
   ExecutionMode,
   OrderRecord,
   OrderStatus,
+  PhantomTradeRecord,
+  PhantomTradeStatus,
   PositionRecord,
   PureSignalV7,
   RuntimeConfig,
@@ -155,6 +158,53 @@ export class SqliteStoreV7 {
         value TEXT NOT NULL,
         updated_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS phantom_trades (
+        id TEXT PRIMARY KEY,
+        signal_id TEXT NOT NULL,
+        sleeve TEXT NOT NULL DEFAULT 'E1_PURE',
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL CHECK (side IN ('LONG', 'SHORT')),
+        gate_key TEXT NOT NULL,
+        gate_detail TEXT NOT NULL,
+        single_gate INTEGER NOT NULL DEFAULT 1,
+        entry_price REAL NOT NULL CHECK (entry_price > 0),
+        sl_price REAL NOT NULL CHECK (sl_price > 0),
+        trail_r REAL NOT NULL DEFAULT 1.4,
+        activation_r REAL NOT NULL DEFAULT 0.4,
+        limit_ttl_ms INTEGER NOT NULL DEFAULT 2700000,
+        time_stop_hours INTEGER NOT NULL DEFAULT 140,
+        signal_ts_ms INTEGER NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('SHADOW', 'AUTO_LIVE')),
+        bybit_env TEXT NOT NULL DEFAULT 'ALL',
+        status TEXT NOT NULL CHECK (status IN ('PENDING', 'OPEN', 'CLOSED', 'EXPIRED')),
+        opened_at_ms INTEGER,
+        closed_at_ms INTEGER,
+        last_bar_open_ms INTEGER,
+        extreme_price REAL,
+        trailing_active INTEGER NOT NULL DEFAULT 0,
+        current_stop REAL NOT NULL CHECK (current_stop > 0),
+        exit_price REAL,
+        true_r REAL,
+        close_reason TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS phantom_gate_rollups (
+        mode TEXT NOT NULL CHECK (mode IN ('SHADOW', 'AUTO_LIVE')),
+        bybit_env TEXT NOT NULL DEFAULT 'ALL',
+        gate_key TEXT NOT NULL,
+        total_intercepted INTEGER NOT NULL DEFAULT 0,
+        expired_count INTEGER NOT NULL DEFAULT 0,
+        closed_count INTEGER NOT NULL DEFAULT 0,
+        win_count INTEGER NOT NULL DEFAULT 0,
+        sum_true_r REAL NOT NULL DEFAULT 0,
+        pos_r REAL NOT NULL DEFAULT 0,
+        neg_r REAL NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (mode, bybit_env, gate_key)
+      );
     `);
 
     // Idempotent column migration for existing SQLite databases created prior to bybit_env isolation
@@ -178,6 +228,9 @@ export class SqliteStoreV7 {
       CREATE INDEX IF NOT EXISTS idx_positions_mode_env_status ON positions(mode, bybit_env, status);
       CREATE INDEX IF NOT EXISTS idx_orders_mode_env_sleeve_status ON orders(mode, bybit_env, sleeve, status);
       CREATE INDEX IF NOT EXISTS idx_positions_mode_env_sleeve_status ON positions(mode, bybit_env, sleeve, status);
+      CREATE INDEX IF NOT EXISTS idx_phantom_mode_env_status ON phantom_trades(mode, bybit_env, status);
+      CREATE INDEX IF NOT EXISTS idx_phantom_signal_ts ON phantom_trades(signal_ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_phantom_closed_at ON phantom_trades(closed_at_ms);
     `);
   }
 
@@ -1081,6 +1134,425 @@ export class SqliteStoreV7 {
     }
 
     return stats;
+  }
+
+  private mapPhantomRow(row: Record<string, unknown>): PhantomTradeRecord {
+    return {
+      id: String(row.id),
+      signalId: String(row.signal_id),
+      sleeve: this.normalizeSleeve(row.sleeve),
+      symbol: String(row.symbol),
+      side: row.side === 'SHORT' ? 'SHORT' : 'LONG',
+      gateKey: String(row.gate_key) as AttributionGateKey,
+      gateDetail: String(row.gate_detail ?? ''),
+      singleGate: Number(row.single_gate ?? 1) === 1,
+      entryPrice: Number(row.entry_price),
+      slPrice: Number(row.sl_price),
+      trailR: Number(row.trail_r ?? 1.4),
+      activationR: Number(row.activation_r ?? 0.4),
+      limitTtlMs: Number(row.limit_ttl_ms ?? 2_700_000),
+      timeStopHours: Number(row.time_stop_hours ?? 140),
+      signalTsMs: Number(row.signal_ts_ms),
+      mode: row.mode === 'AUTO_LIVE' ? 'AUTO_LIVE' : 'SHADOW',
+      bybitEnv: (row.bybit_env ? String(row.bybit_env) : 'ALL') as BybitEnvironment | 'ALL',
+      status: String(row.status) as PhantomTradeStatus,
+      openedAtMs: row.opened_at_ms !== null && row.opened_at_ms !== undefined ? Number(row.opened_at_ms) : null,
+      closedAtMs: row.closed_at_ms !== null && row.closed_at_ms !== undefined ? Number(row.closed_at_ms) : null,
+      lastBarOpenMs:
+        row.last_bar_open_ms !== null && row.last_bar_open_ms !== undefined ? Number(row.last_bar_open_ms) : null,
+      extremePrice:
+        row.extreme_price !== null && row.extreme_price !== undefined ? Number(row.extreme_price) : null,
+      trailingActive: Number(row.trailing_active ?? 0) === 1,
+      currentStop: Number(row.current_stop),
+      exitPrice: row.exit_price !== null && row.exit_price !== undefined ? Number(row.exit_price) : null,
+      trueR: row.true_r !== null && row.true_r !== undefined ? Number(row.true_r) : null,
+      closeReason: row.close_reason !== null && row.close_reason !== undefined ? String(row.close_reason) : null,
+      createdAtMs: Number(row.created_at_ms),
+      updatedAtMs: Number(row.updated_at_ms),
+    };
+  }
+
+  public insertPhantomTradesBatch(phantoms: readonly PhantomTradeRecord[]): number {
+    if (phantoms.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO phantom_trades (
+        id, signal_id, sleeve, symbol, side, gate_key, gate_detail, single_gate,
+        entry_price, sl_price, trail_r, activation_r, limit_ttl_ms, time_stop_hours,
+        signal_ts_ms, mode, bybit_env, status, opened_at_ms, closed_at_ms,
+        last_bar_open_ms, extreme_price, trailing_active, current_stop,
+        exit_price, true_r, close_reason, created_at_ms, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    let inserted = 0;
+    this.runInTransaction(() => {
+      for (const p of phantoms) {
+        const res = stmt.run(
+          p.id,
+          p.signalId,
+          p.sleeve,
+          p.symbol,
+          p.side,
+          p.gateKey,
+          p.gateDetail,
+          p.singleGate ? 1 : 0,
+          p.entryPrice,
+          p.slPrice,
+          p.trailR,
+          p.activationR,
+          p.limitTtlMs,
+          p.timeStopHours,
+          p.signalTsMs,
+          p.mode,
+          p.bybitEnv,
+          p.status,
+          p.openedAtMs,
+          p.closedAtMs,
+          p.lastBarOpenMs,
+          p.extremePrice,
+          p.trailingActive ? 1 : 0,
+          p.currentStop,
+          p.exitPrice,
+          p.trueR,
+          p.closeReason,
+          p.createdAtMs,
+          p.updatedAtMs
+        );
+        inserted += Number(res.changes ?? 0);
+      }
+    });
+    return inserted;
+  }
+
+  public getActivePhantomTrades(
+    mode: ExecutionMode,
+    bybitEnv?: BybitEnvironment,
+    limit = 400
+  ): PhantomTradeRecord[] {
+    const envScope = this.normalizeEnvScope(mode, bybitEnv);
+    const rows = envScope
+      ? (this.db
+          .prepare(
+            `SELECT * FROM phantom_trades
+             WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') AND status IN ('PENDING', 'OPEN')
+             ORDER BY signal_ts_ms ASC
+             LIMIT ?`
+          )
+          .all(mode, envScope, limit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM phantom_trades
+             WHERE mode = ? AND status IN ('PENDING', 'OPEN')
+             ORDER BY signal_ts_ms ASC
+             LIMIT ?`
+          )
+          .all(mode, limit) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapPhantomRow(r));
+  }
+
+  public updatePhantomTradesBatch(phantoms: readonly PhantomTradeRecord[]): void {
+    if (phantoms.length === 0) return;
+    const stmt = this.db.prepare(`
+      UPDATE phantom_trades SET
+        status = ?,
+        opened_at_ms = ?,
+        closed_at_ms = ?,
+        last_bar_open_ms = ?,
+        extreme_price = ?,
+        trailing_active = ?,
+        current_stop = ?,
+        exit_price = ?,
+        true_r = ?,
+        close_reason = ?,
+        updated_at_ms = ?
+      WHERE id = ?
+    `);
+    this.runInTransaction(() => {
+      for (const p of phantoms) {
+        stmt.run(
+          p.status,
+          p.openedAtMs,
+          p.closedAtMs,
+          p.lastBarOpenMs,
+          p.extremePrice,
+          p.trailingActive ? 1 : 0,
+          p.currentStop,
+          p.exitPrice,
+          p.trueR,
+          p.closeReason,
+          p.updatedAtMs,
+          p.id
+        );
+      }
+    });
+  }
+
+  public getRecentPhantomTrades(
+    limit = 60,
+    mode?: ExecutionMode,
+    bybitEnv?: BybitEnvironment
+  ): PhantomTradeRecord[] {
+    const envScope = this.normalizeEnvScope(mode, bybitEnv);
+    const rows =
+      mode && envScope
+        ? (this.db
+            .prepare(
+              `SELECT * FROM phantom_trades
+               WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL')
+               ORDER BY signal_ts_ms DESC
+               LIMIT ?`
+            )
+            .all(mode, envScope, limit) as Array<Record<string, unknown>>)
+        : mode
+          ? (this.db
+              .prepare(
+                `SELECT * FROM phantom_trades
+                 WHERE mode = ?
+                 ORDER BY signal_ts_ms DESC
+                 LIMIT ?`
+              )
+              .all(mode, limit) as Array<Record<string, unknown>>)
+          : (this.db
+              .prepare('SELECT * FROM phantom_trades ORDER BY signal_ts_ms DESC LIMIT ?')
+              .all(limit) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapPhantomRow(r));
+  }
+
+  public getPhantomGateAggregates(
+    mode: ExecutionMode,
+    bybitEnv?: BybitEnvironment
+  ): Array<{
+    gateKey: AttributionGateKey;
+    totalIntercepted: number;
+    pendingOrOpenCount: number;
+    expiredCount: number;
+    closedCount: number;
+    winCount: number;
+    sumTrueR: number;
+    posR: number;
+    negR: number;
+  }> {
+    const envScope = this.normalizeEnvScope(mode, bybitEnv);
+    const whereSql = envScope
+      ? "WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL')"
+      : 'WHERE mode = ?';
+    const args: string[] = envScope ? [mode, envScope] : [mode];
+
+    const liveRows = this.db
+      .prepare(
+        `
+        SELECT
+          gate_key,
+          COUNT(*) AS total_intercepted,
+          SUM(CASE WHEN status IN ('PENDING', 'OPEN') THEN 1 ELSE 0 END) AS active_count,
+          SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired_count,
+          SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END) AS closed_count,
+          SUM(CASE WHEN status = 'CLOSED' AND COALESCE(true_r, 0) > 0 THEN 1 ELSE 0 END) AS win_count,
+          SUM(CASE WHEN status = 'CLOSED' THEN COALESCE(true_r, 0) ELSE 0 END) AS sum_true_r,
+          SUM(CASE WHEN status = 'CLOSED' AND COALESCE(true_r, 0) > 0 THEN COALESCE(true_r, 0) ELSE 0 END) AS pos_r,
+          SUM(CASE WHEN status = 'CLOSED' AND COALESCE(true_r, 0) < 0 THEN ABS(COALESCE(true_r, 0)) ELSE 0 END) AS neg_r
+        FROM phantom_trades
+        ${whereSql}
+        GROUP BY gate_key
+        `
+      )
+      .all(...args) as Array<Record<string, unknown>>;
+
+    const rollupRows = this.db
+      .prepare(
+        `
+        SELECT
+          gate_key,
+          SUM(total_intercepted) AS total_intercepted,
+          SUM(expired_count) AS expired_count,
+          SUM(closed_count) AS closed_count,
+          SUM(win_count) AS win_count,
+          SUM(sum_true_r) AS sum_true_r,
+          SUM(pos_r) AS pos_r,
+          SUM(neg_r) AS neg_r
+        FROM phantom_gate_rollups
+        ${whereSql}
+        GROUP BY gate_key
+        `
+      )
+      .all(...args) as Array<Record<string, unknown>>;
+
+    const merged = new Map<
+      AttributionGateKey,
+      {
+        gateKey: AttributionGateKey;
+        totalIntercepted: number;
+        pendingOrOpenCount: number;
+        expiredCount: number;
+        closedCount: number;
+        winCount: number;
+        sumTrueR: number;
+        posR: number;
+        negR: number;
+      }
+    >();
+
+    const ensure = (gateKey: AttributionGateKey) => {
+      let cur = merged.get(gateKey);
+      if (!cur) {
+        cur = {
+          gateKey,
+          totalIntercepted: 0,
+          pendingOrOpenCount: 0,
+          expiredCount: 0,
+          closedCount: 0,
+          winCount: 0,
+          sumTrueR: 0,
+          posR: 0,
+          negR: 0,
+        };
+        merged.set(gateKey, cur);
+      }
+      return cur;
+    };
+
+    for (const r of rollupRows) {
+      const e = ensure(String(r.gate_key) as AttributionGateKey);
+      e.totalIntercepted += Number(r.total_intercepted ?? 0);
+      e.expiredCount += Number(r.expired_count ?? 0);
+      e.closedCount += Number(r.closed_count ?? 0);
+      e.winCount += Number(r.win_count ?? 0);
+      e.sumTrueR += Number(r.sum_true_r ?? 0);
+      e.posR += Number(r.pos_r ?? 0);
+      e.negR += Number(r.neg_r ?? 0);
+    }
+
+    for (const r of liveRows) {
+      const e = ensure(String(r.gate_key) as AttributionGateKey);
+      e.totalIntercepted += Number(r.total_intercepted ?? 0);
+      e.pendingOrOpenCount += Number(r.active_count ?? 0);
+      e.expiredCount += Number(r.expired_count ?? 0);
+      e.closedCount += Number(r.closed_count ?? 0);
+      e.winCount += Number(r.win_count ?? 0);
+      e.sumTrueR += Number(r.sum_true_r ?? 0);
+      e.posR += Number(r.pos_r ?? 0);
+      e.negR += Number(r.neg_r ?? 0);
+    }
+
+    return Array.from(merged.values());
+  }
+
+  /**
+   * 1-GB-VPS protection: atomically folds settled phantom rows older than `cutoffMs` into
+   * `phantom_gate_rollups` and deletes the raw rows so SQLite disk/RAM stay bounded forever.
+   */
+  public pruneOldPhantomTrades(cutoffMs: number, nowMs = Date.now()): number {
+    let pruned = 0;
+    this.runInTransaction(() => {
+      const oldGroups = this.db
+        .prepare(
+          `
+          SELECT
+            mode,
+            bybit_env,
+            gate_key,
+            COUNT(*) AS total_intercepted,
+            SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired_count,
+            SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END) AS closed_count,
+            SUM(CASE WHEN status = 'CLOSED' AND COALESCE(true_r, 0) > 0 THEN 1 ELSE 0 END) AS win_count,
+            SUM(CASE WHEN status = 'CLOSED' THEN COALESCE(true_r, 0) ELSE 0 END) AS sum_true_r,
+            SUM(CASE WHEN status = 'CLOSED' AND COALESCE(true_r, 0) > 0 THEN COALESCE(true_r, 0) ELSE 0 END) AS pos_r,
+            SUM(CASE WHEN status = 'CLOSED' AND COALESCE(true_r, 0) < 0 THEN ABS(COALESCE(true_r, 0)) ELSE 0 END) AS neg_r
+          FROM phantom_trades
+          WHERE status IN ('CLOSED', 'EXPIRED') AND COALESCE(closed_at_ms, updated_at_ms) < ?
+          GROUP BY mode, bybit_env, gate_key
+          `
+        )
+        .all(cutoffMs) as Array<Record<string, unknown>>;
+
+      if (oldGroups.length === 0) return;
+
+      const upsertRollup = this.db.prepare(`
+        INSERT INTO phantom_gate_rollups (
+          mode, bybit_env, gate_key, total_intercepted, expired_count, closed_count,
+          win_count, sum_true_r, pos_r, neg_r, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(mode, bybit_env, gate_key) DO UPDATE SET
+          total_intercepted = phantom_gate_rollups.total_intercepted + excluded.total_intercepted,
+          expired_count = phantom_gate_rollups.expired_count + excluded.expired_count,
+          closed_count = phantom_gate_rollups.closed_count + excluded.closed_count,
+          win_count = phantom_gate_rollups.win_count + excluded.win_count,
+          sum_true_r = phantom_gate_rollups.sum_true_r + excluded.sum_true_r,
+          pos_r = phantom_gate_rollups.pos_r + excluded.pos_r,
+          neg_r = phantom_gate_rollups.neg_r + excluded.neg_r,
+          updated_at_ms = excluded.updated_at_ms
+      `);
+
+      for (const g of oldGroups) {
+        upsertRollup.run(
+          String(g.mode),
+          String(g.bybit_env),
+          String(g.gate_key),
+          Number(g.total_intercepted ?? 0),
+          Number(g.expired_count ?? 0),
+          Number(g.closed_count ?? 0),
+          Number(g.win_count ?? 0),
+          Number(g.sum_true_r ?? 0),
+          Number(g.pos_r ?? 0),
+          Number(g.neg_r ?? 0),
+          nowMs
+        );
+      }
+
+      const del = this.db
+        .prepare(
+          `DELETE FROM phantom_trades WHERE status IN ('CLOSED', 'EXPIRED') AND COALESCE(closed_at_ms, updated_at_ms) < ?`
+        )
+        .run(cutoffMs);
+      pruned = Number(del.changes ?? 0);
+    });
+    return pruned;
+  }
+
+  public getFilledOrdersForAttribution(
+    limit = 500,
+    mode?: ExecutionMode,
+    bybitEnv?: BybitEnvironment
+  ): Array<{ side: 'LONG' | 'SHORT'; sleeve: SleeveId; limitPrice: number; fillPrice: number }> {
+    const envScope = this.normalizeEnvScope(mode, bybitEnv);
+    const rows =
+      mode && envScope
+        ? (this.db
+            .prepare(
+              `SELECT side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
+               FROM orders
+               WHERE status = 'FILLED' AND fill_price IS NOT NULL AND fill_price > 0
+                 AND mode = ? AND (bybit_env = ? OR bybit_env = 'ALL')
+               ORDER BY filled_at_ms DESC
+               LIMIT ?`
+            )
+            .all(mode, envScope, limit) as Array<Record<string, unknown>>)
+        : mode
+          ? (this.db
+              .prepare(
+                `SELECT side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
+                 FROM orders
+                 WHERE status = 'FILLED' AND fill_price IS NOT NULL AND fill_price > 0
+                   AND mode = ?
+                 ORDER BY filled_at_ms DESC
+                 LIMIT ?`
+              )
+              .all(mode, limit) as Array<Record<string, unknown>>)
+          : (this.db
+              .prepare(
+                `SELECT side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
+                 FROM orders
+                 WHERE status = 'FILLED' AND fill_price IS NOT NULL AND fill_price > 0
+                 ORDER BY filled_at_ms DESC
+                 LIMIT ?`
+              )
+              .all(limit) as Array<Record<string, unknown>>);
+
+    return rows.map((r) => ({
+      side: r.side === 'SHORT' ? 'SHORT' : 'LONG',
+      sleeve: this.normalizeSleeve(r.sleeve),
+      limitPrice: Number(r.limit_price),
+      fillPrice: Number(r.fill_price),
+    }));
   }
 
   public getRuntimeConfigOverrides(): Partial<RuntimeConfig> | null {

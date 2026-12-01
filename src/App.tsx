@@ -4,6 +4,7 @@ import { LiveCockpitTab } from './components/LiveCockpitTab.tsx';
 import { SafetySettingsTab } from './components/SafetySettingsTab.tsx';
 import { ScannerForensicsTab } from './components/ScannerForensicsTab.tsx';
 import type {
+  ApiAttributionResponse,
   ApiConfigResponse,
   ApiConfigUpdateRequest,
   ApiPositionsResponse,
@@ -38,6 +39,7 @@ export default function App() {
   const [uiTheme, setUiTheme] = useState<UiTheme>(readInitialTheme);
   const [state, setState] = useState<ApiStateResponse | null>(null);
   const [positions, setPositions] = useState<ApiPositionsResponse | null>(null);
+  const [attribution, setAttribution] = useState<ApiAttributionResponse | null>(null);
   const [signals, setSignals] = useState<PureSignalV7[]>([]);
   const [rejectedSignals, setRejectedSignals] = useState<PureSignalV7[]>([]);
   const [authenticated, setAuthenticated] = useState(false);
@@ -63,11 +65,12 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [stateRes, posRes, sigRes, authRes] = await Promise.all([
+      const [stateRes, posRes, sigRes, authRes, attrRes] = await Promise.all([
         fetch('/api/state', { credentials: 'include' }),
         fetch('/api/positions', { credentials: 'include' }),
         fetch('/api/signals?limit=100', { credentials: 'include' }),
         fetch('/api/auth/status', { credentials: 'include' }),
+        fetch('/api/attribution', { credentials: 'include' }),
       ]);
       if (!stateRes.ok && !posRes.ok) {
         setBackendOffline(true);
@@ -76,6 +79,7 @@ export default function App() {
       }
       if (stateRes.ok) setState((await stateRes.json()) as ApiStateResponse);
       if (posRes.ok) setPositions((await posRes.json()) as ApiPositionsResponse);
+      if (attrRes.ok) setAttribution((await attrRes.json()) as ApiAttributionResponse);
       if (sigRes.ok) {
         const data = (await sigRes.json()) as {
           ok: boolean;
@@ -362,6 +366,7 @@ export default function App() {
             signals={signals}
             rejectedSignals={rejectedSignals}
             positions={positions}
+            attribution={attribution}
             lastScanAtMs={state?.lastScanAtMs ?? null}
             authenticated={authenticated}
             onTriggerScan={handleTriggerScan}

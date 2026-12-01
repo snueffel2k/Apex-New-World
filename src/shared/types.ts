@@ -344,3 +344,132 @@ export interface ApiConfigResponse {
   config: RuntimeConfig;
   error?: string;
 }
+
+export type AttributionGateKey =
+  | 'E1_HTF_TREND'
+  | 'E1_WT1_SAME_SIDE'
+  | 'E1_LONDON_SWEEP'
+  | 'E1_BREADTH_20D'
+  | 'E1_GUARD2_FUNDING'
+  | 'S4B_HTF_TREND'
+  | 'S4B_GUARD2_MAX_SL'
+  | 'PORTFOLIO_SYMBOL_LOCK'
+  | 'PORTFOLIO_SAME_DIR'
+  | 'PORTFOLIO_SLOT_CAP'
+  | 'MACRO_STAND_DOWN'
+  | 'SAFE04_HALT'
+  | 'OTHER_GATE';
+
+export type PhantomTradeStatus = 'PENDING' | 'OPEN' | 'CLOSED' | 'EXPIRED';
+
+export interface PhantomTradeRecord {
+  id: string;
+  signalId: string;
+  sleeve: SleeveId;
+  symbol: string;
+  side: SignalDirection;
+  gateKey: AttributionGateKey;
+  gateDetail: string;
+  singleGate: boolean;
+  entryPrice: number;
+  slPrice: number;
+  trailR: number;
+  activationR: number;
+  limitTtlMs: number;
+  timeStopHours: number;
+  signalTsMs: number;
+  mode: ExecutionMode;
+  bybitEnv: BybitEnvironment | 'ALL';
+  status: PhantomTradeStatus;
+  openedAtMs: number | null;
+  closedAtMs: number | null;
+  lastBarOpenMs: number | null;
+  extremePrice: number | null;
+  trailingActive: boolean;
+  currentStop: number;
+  exitPrice: number | null;
+  trueR: number | null;
+  closeReason: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface GateScorecardRow {
+  gateKey: AttributionGateKey;
+  label: string;
+  totalIntercepted: number;
+  pendingOrOpenCount: number;
+  expiredCount: number;
+  closedCount: number;
+  winCount: number;
+  winRatePct: number | null;
+  phantomTotalR: number;
+  /** Positive savedR means the gate avoided losses (`-phantomTotalR`). Negative means missed alpha. */
+  savedR: number;
+  avgPhantomR: number | null;
+  phantomProfitFactor: number | null;
+  verdict: 'CALIBRATING' | 'PROTECTING' | 'NEUTRAL' | 'REVIEW_LEAK';
+}
+
+export type HealthSeverity = 'CALIBRATING' | 'OK' | 'WARN' | 'ALERT';
+
+export interface ExecutionPhysicsCheck {
+  id: 'fill_rate' | 'entry_slippage' | 'funding_drag' | 'accounting_match';
+  label: string;
+  sampleSize: number;
+  minSample: number;
+  actualValue: number | null;
+  actualFormatted: string;
+  referenceFormatted: string;
+  severity: HealthSeverity;
+  detail: string;
+}
+
+export interface DriftConfidenceBand {
+  sampleN: number;
+  p05AvgR: number;
+  p10AvgR: number;
+  p50AvgR: number;
+  p90AvgR: number;
+  p05WinPct: number;
+  p90WinPct: number;
+}
+
+export interface SleeveDriftReport {
+  scope: SleeveId | 'ALL';
+  label: string;
+  closedCount: number;
+  winRatePct: number | null;
+  avgTrueR: number | null;
+  totalTrueR: number;
+  avgFundingR: number | null;
+  fillRatePct: number | null;
+  referenceAvgR: number;
+  referenceWinRatePct: number;
+  referenceFillRatePct: number;
+  band: DriftConfidenceBand | null;
+  status: 'CALIBRATING' | 'IN_BAND' | 'WATCH' | 'DRIFT_ALERT';
+  summary: string;
+}
+
+export interface DriftAttributionReport {
+  generatedAtMs: number;
+  mode: ExecutionMode;
+  bybitEnv: BybitEnvironment | 'ALL';
+  referenceSource: string;
+  overallStatus: HealthSeverity;
+  executionPhysics: ExecutionPhysicsCheck[];
+  sleeves: SleeveDriftReport[];
+}
+
+export interface ApiAttributionResponse {
+  ok: boolean;
+  timestampMs: number;
+  mode: ExecutionMode;
+  bybitEnv: BybitEnvironment | 'ALL';
+  gateScorecard: GateScorecardRow[];
+  openPhantomsCount: number;
+  recentPhantoms: PhantomTradeRecord[];
+  driftReport: DriftAttributionReport;
+}
+
