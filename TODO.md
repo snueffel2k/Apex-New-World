@@ -17,6 +17,9 @@
   - Konzept aus alter `alphaRadarEngine.ts` sauber als Read-Only-Radar-Tab in v7.1 integrieren (ohne Auto-Orders oder Verfälschung der `E1_PURE`/`S4B_XSEC`-Statistik).
   - Verwendet als harte Filter: **4h SuperTrend + ADX ≥ 20**, **20d Market Breadth (`EMA 480`)**, **`GUARD-2` Funding- & Max-SL-Check (`≤ 4.5%`)** sowie `R`-normierte Vorschau (`Entry`, `SL`, `TRAIL AKTIV`, `1.4R/1.6R` Chandelier).
   - Klick auf Radar-Kandidat öffnet direkt das **`TradeChartModal`** (inkl. `BTC`-Overlay & `TV-Chart`-Link) + optionaler `ntfy.sh`-Radar-Push.
+- [ ] **Externer Dead-Man's-Switch aktivieren (`HEALTHCHECKS_PING_URL`)**
+  - Watchdog-Hook in `/usr/local/bin/apex-watchdog.sh` auf dem VPS ist bereits vorinstalliert (sendet alle 5 Min nur bei `BOT_HEALTHY=1`).
+  - Kostenlosen 5-Minuten-Check (Grace: 10 Min) auf `healthchecks.io` anlegen und Ping-URL in `/opt/apex-v7/.env` bei `HEALTHCHECKS_PING_URL=` eintragen (0 offene Ports).
 - [ ] **Go-Live-Vorbereitung (ca. \$700 Startkapital)**
   - Nach ausreichender Demo-Laufzeit: Mainnet-API-Key (mit IP-Whitelist `65.109.174.175`, Isolated Margin, One-Way Mode) anlegen, `.env` auf `BYBIT_ENV=MAINNET` umstellen, `CPPI` (`OFF` vs. `STD`) und Risk/Slot (`0.75%`–`1.0%`) final festlegen.
 
