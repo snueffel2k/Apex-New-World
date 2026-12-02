@@ -1178,8 +1178,12 @@ export class ReconcilerWatchdog {
     const envScope = config.bybitEnvironment;
     const graceMs = options.closedPnlGraceMs ?? DEFAULT_CLOSED_PNL_GRACE_MS;
 
-    const [openOrders, livePositions, wallet, accountInfo, posMode] = await Promise.all([
+    const openAutoLivePos = this.store.getOpenPositions('AUTO_LIVE', envScope);
+    const [openOrders, stopOrders, livePositions, wallet, accountInfo, posMode] = await Promise.all([
       this.client.getOpenOrders(),
+      openAutoLivePos.length > 0
+        ? this.client.getOpenOrders(undefined, { orderFilter: 'StopOrder' }).catch(() => [])
+        : Promise.resolve([]),
       this.client.getPositions(),
       this.client.getWalletBalance('USDT'),
       this.client.getAccountInfo().catch(() => null),
@@ -1205,7 +1209,7 @@ export class ReconcilerWatchdog {
     }
 
     const knownSymbols = new Set([
-      ...this.store.getOpenPositions('AUTO_LIVE', envScope).map((p) => normalizeBybitSymbol(p.symbol)),
+      ...openAutoLivePos.map((p) => normalizeBybitSymbol(p.symbol)),
       ...this.store.getPendingOrders('AUTO_LIVE', envScope).map((o) => normalizeBybitSymbol(o.symbol)),
     ]);
     const collision = checkForeignBotCollision(openOrders, livePositions, knownSymbols);
@@ -1218,6 +1222,7 @@ export class ReconcilerWatchdog {
     this.cachedLiveSnapshot = {
       fetchedAtMs: nowMs,
       openOrders,
+      stopOrders,
       livePositions,
       totalEquityUsd: wallet.totalEquityUsd,
       availableBalanceUsd: wallet.availableBalanceUsd,

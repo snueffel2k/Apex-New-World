@@ -304,7 +304,17 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           foreignBotDetails = snapshot.foreignBotDetails;
           isolatedMarginVerified = snapshot.isolatedMarginVerified;
           livePositionsForEnrich = snapshot.livePositions;
-          stopOrdersForEnrich = snapshot.stopOrders ?? [];
+          if (
+            snapshot.stopOrders === undefined &&
+            config.executionMode === 'AUTO_LIVE' &&
+            openPositions.length > 0
+          ) {
+            stopOrdersForEnrich = await deps.client
+              .getOpenOrders(undefined, { orderFilter: 'StopOrder' })
+              .catch(() => []);
+          } else {
+            stopOrdersForEnrich = snapshot.stopOrders ?? [];
+          }
         } else {
           const hasOpenLive =
             config.executionMode === 'AUTO_LIVE' && openPositions.length > 0;
