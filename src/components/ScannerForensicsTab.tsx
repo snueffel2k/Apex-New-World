@@ -23,6 +23,7 @@ import type {
   SleeveId,
 } from '../shared/types.ts';
 import { TradeChartModal, type InspectedTrade } from './TradeChartModal.tsx';
+import { InfoTip } from './InfoTip.tsx';
 
 interface ScannerForensicsTabProps {
   breadth: BreadthSnapshot | null;
@@ -326,7 +327,11 @@ export function ScannerForensicsTab({
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
             <Filter className="h-4 w-4 text-emerald-400" />
-            Signal- & Gate-Forensik
+            <span>Signal- & Gate-Forensik</span>
+            <InfoTip
+              text="Freigegeben = Coin-Sensor bestanden (4h ST + WT1 + GUARD-2). Ob danach eine Order platziert wird, hängt zusätzlich von 20d Market Breadth, Symbol-/Slot-Lock und Maker-Fill ab (siehe Order-Protokoll unten)."
+              label="Erklärung Signal-Forensik"
+            />
           </h3>
           <div className="flex items-center gap-1.5">
             <button
@@ -338,7 +343,7 @@ export function ScannerForensicsTab({
                   : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
               }`}
             >
-              Dual-Sleeve Freigegeben ({e1Signals.length})
+              Dual-Sleeve Freigegeben
             </button>
             <button
               type="button"
@@ -349,7 +354,7 @@ export function ScannerForensicsTab({
                   : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
               }`}
             >
-              Abgefangen / Geblockt ({blockedSignals.length})
+              Abgefangen / Geblockt
             </button>
           </div>
         </div>
