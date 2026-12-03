@@ -301,7 +301,7 @@ export function isGeminiConfigured(env: Record<string, string | undefined> = pro
 }
 
 export function getGeminiModelName(env: Record<string, string | undefined> = process.env): string {
-  return env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+  return env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
 }
 
 export function sanitizeGeminiReviewPayload(
@@ -367,7 +367,7 @@ export function sanitizeGeminiReviewPayload(
 }
 
 /**
- * Layer 2 Optional AI "Devil's Advocate" (Gemini Vision).
+ * Layer 2 Optional AI "Devil's Advocate" (Gemini 4 Vision).
  * Strictly forbidden from predicting price probabilities or altering Entry/SL/TP levels.
  * Focuses exclusively on visual cleanliness, nearby 1D support hazards, and 3 counter-arguments.
  */
@@ -382,7 +382,7 @@ export async function analyzeSetupWithGemini(
 
   const model = options.model?.trim() || getGeminiModelName();
   const fetchFn = options.fetchImpl ?? fetch;
-  const timeoutMs = options.timeoutMs ?? 20_000;
+  const timeoutMs = options.timeoutMs ?? 45_000;
 
   const pngBase64 = renderPennantChartPngBase64(setup);
 
@@ -423,20 +423,42 @@ export async function analyzeSetupWithGemini(
     `- Apex v7 Live-Bot Overlap auf ${setup.symbol}: ${setup.factors.apexOverlap ? 'JA (Doppel-Exposure Warnung!)' : 'NEIN'}`,
     `- Nächste 1D-Supports unter Retest-Limit (in R-Abstand): ${supportDistancesR.length > 0 ? JSON.stringify(supportDistancesR) : 'keine im 30d-Fenster'}`,
     '',
-    'Antworte AUSSCHLIESSLICH mit gültigem JSON exakt nach diesem Schema (auf Deutsch):',
-    '{',
-    '  "visualCleanliness": "CLEAN" | "BORDERLINE" | "MESSY",',
-    '  "visualSummary": "Max. 2 Sätze zur visuellen Sauberkeit von Pol, Wimpel-Kompression und Breakdown im Chart.",',
-    '  "nearbySupportHazard": true | false,',
-    '  "supportDetail": "1 Satz, ob ein 1D-Support oder Boden vor TP1 (1.5R-2.0R) im Weg liegt.",',
-    '  "top3Risks": ["Gegenargument 1", "Gegenargument 2", "Gegenargument 3"],',
-    '  "devilVerdict": "1 prägnanter skeptischer Schluss-Satz für die GO / HALF / SKIP Entscheidung."',
-    '}',
+    'Antworte AUSSCHLIESSLICH auf Deutsch gemäß dem vorgegebenen JSON-Schema.',
   ].join('\n');
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const responseSchema = {
+    type: 'OBJECT',
+    properties: {
+      visualCleanliness: { type: 'STRING', enum: ['CLEAN', 'BORDERLINE', 'MESSY'] },
+      visualSummary: { type: 'STRING' },
+      nearbySupportHazard: { type: 'BOOLEAN' },
+      supportDetail: { type: 'STRING' },
+      top3Risks: { type: 'ARRAY', items: { type: 'STRING' } },
+      devilVerdict: { type: 'STRING' },
+    },
+    required: [
+      'visualCleanliness',
+      'visualSummary',
+      'nearbySupportHazard',
+      'supportDetail',
+      'top3Risks',
+      'devilVerdict',
+    ],
+  };
+
+  // Gemini 4 / Gemini 3.6+ best practice: omit deprecated sampling params (temperature/topP/topK)
+  // and omit low maxOutputTokens caps so thinking tokens never truncate the final JSON.
+  const generationConfig: Record<string, unknown> = {
+    responseMimeType: 'application/json',
+    responseSchema,
+  };
+  if (/^gemini-(4|3\.(5|6|8))/.test(model)) {
+    generationConfig.thinkingConfig = { thinkingLevel: 'medium' };
+  }
 
   try {
     const res = await fetchFn(url, {
@@ -458,11 +480,7 @@ export async function analyzeSetupWithGemini(
             ],
           },
         ],
-        generationConfig: {
-          temperature: 0.2,
-          maxOutputTokens: 600,
-          responseMimeType: 'application/json',
-        },
+        generationConfig,
       }),
     });
 
@@ -473,14 +491,15 @@ export async function analyzeSetupWithGemini(
 
     const data = (await res.json()) as {
       candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
       }>;
     };
-    const text =
-      data.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text ?? '')
-        .join('')
-        .trim() ?? '';
+    const parts = data.candidates?.[0]?.content?.parts ?? [];
+    const outputParts = parts.filter((p) => p.thought !== true && typeof p.text === 'string');
+    const text = (outputParts.length > 0 ? outputParts : parts)
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim();
 
     if (!text) {
       throw new Error('Gemini API lieferte eine leere Antwort');

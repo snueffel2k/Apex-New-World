@@ -313,25 +313,29 @@ test('renderPennantChartPngBuffer produces valid PNG and Gemini Devil Advocate s
 
   const sanitized = sanitizeGeminiReviewPayload(
     '```json\n{"visualCleanliness":"CLEAN","visualSummary":"Sauberer Pol und symmetrischer Wimpel.","nearbySupportHazard":true,"supportDetail":"1D-Tief liegt bei 1.2R.","top3Risks":["Naher 1D-Support","BTC könnte drehen","Hohe Volatilität"],"devilVerdict":"Halbe Größe wegen Support."}\n```',
-    'gemini-2.5-flash'
+    'gemini-4-hydrogen'
   );
   assert.equal(sanitized.visualCleanliness, 'CLEAN');
   assert.equal(sanitized.nearbySupportHazard, true);
   assert.equal(sanitized.top3Risks.length, 3);
 
-  // Mocked Gemini API call test
+  // Mocked Gemini 4 Hydrogen API call test (verifies PNG, responseSchema, no deprecated temperature, and skipping thought parts)
   const mockedReview = await analyzeSetupWithGemini(setup, {
     apiKey: 'TEST_GEMINI_KEY_123456',
-    model: 'gemini-2.5-flash',
+    model: 'gemini-4-hydrogen',
     fetchImpl: (async (_url, init) => {
       const bodyStr = String(init?.body ?? '');
       assert.ok(bodyStr.includes('image/png'), 'Request must include PNG chart image');
+      assert.ok(bodyStr.includes('responseSchema'), 'Request must include native responseSchema');
+      assert.ok(!bodyStr.includes('"temperature"'), 'Deprecated temperature must not be sent to Gemini 4');
+      assert.ok(bodyStr.includes('"thinkingLevel":"medium"'), 'Gemini 4 should set thinkingLevel medium');
       return new Response(
         JSON.stringify({
           candidates: [
             {
               content: {
                 parts: [
+                  { text: 'Internal chain of thought...', thought: true },
                   {
                     text: JSON.stringify({
                       visualCleanliness: 'BORDERLINE',
@@ -351,6 +355,7 @@ test('renderPennantChartPngBuffer produces valid PNG and Gemini Devil Advocate s
       );
     }) as typeof fetch,
   });
+  assert.equal(mockedReview.model, 'gemini-4-hydrogen');
   assert.equal(mockedReview.visualCleanliness, 'BORDERLINE');
   assert.equal(mockedReview.nearbySupportHazard, false);
 });
