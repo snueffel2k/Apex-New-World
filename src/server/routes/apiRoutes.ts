@@ -4,6 +4,7 @@ import type {
   ApiConfigResponse,
   ApiConfigUpdateRequest,
   ApiPositionsResponse,
+  ApiRadarResponse,
   ApiScanResponse,
   ApiStateResponse,
   BreadthMode,
@@ -12,6 +13,7 @@ import type {
   CppiMode,
   EntryOrderType,
   ExecutionMode,
+  RadarUserDecision,
   RuntimeConfig,
   SafetyStatus,
   SleeveId,
@@ -46,12 +48,17 @@ import type { ReconcilerWatchdog } from '../execution/reconcilerWatchdog.ts';
 import { checkForeignBotCollision, evaluateSafe04 } from '../execution/safetyKernel.ts';
 import { buildGateScorecard, evaluateLiveDrift } from '../quant/attributionEngine.ts';
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
+import {
+  BearPennantRadarService,
+  computeRadarJournalStats,
+} from '../radar/bearPennantRadar.ts';
 
 export interface ApiRoutesDeps {
   store: SqliteStoreV7;
   client: BybitV5Client;
   engine: ExecutionEngineV7;
   watchdog?: ReconcilerWatchdog;
+  radar?: BearPennantRadarService;
   getConfig: () => RuntimeConfig;
   setConfig: (next: RuntimeConfig) => void;
   getOwnerPin?: () => string | undefined;
@@ -791,6 +798,118 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       ok: true,
       killSwitch: deps.store.getKillSwitchState(config.executionMode, envScope),
     });
+  });
+
+  // --- Standalone Read-Only Bear Pennant Semi-Auto Radar Endpoints (0% Auto-Execution) ---
+  const radarService =
+    deps.radar ??
+    new BearPennantRadarService({
+      store: deps.store,
+      client: deps.client,
+      getConfig: deps.getConfig,
+    });
+
+  router.get('/radar', (req: Request, res: Response) => {
+    const rawLimit = Number(req.query.limit ?? 80);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 80;
+    const setups = deps.store.listRadarSetups(limit);
+    const journalStats = computeRadarJournalStats(setups);
+    const payload: ApiRadarResponse = {
+      ok: true,
+      timestampMs: Date.now(),
+      lastScanAtMs: radarService.getLastScanAtMs(),
+      geminiConfigured: radarService.isGeminiReady(),
+      geminiModel: radarService.getGeminiModel(),
+      btcMacroBear: radarService.getCachedBtcMacroBear(),
+      activeCount: journalStats.activeCount,
+      setups,
+      journalStats,
+    };
+    res.json(payload);
+  });
+
+  router.post('/radar/scan', requireOwnerPin, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as { lookbackDays?: unknown };
+      const rawDays = Number(body.lookbackDays ?? 0);
+      const lookbackDays = Number.isFinite(rawDays)
+        ? Math.max(0, Math.min(30, Math.floor(rawDays)))
+        : 0;
+      const result = await radarService.runScanCycle({
+        force4hScan: true,
+        lookbackDays,
+        notifyFresh: lookbackDays === 0,
+      });
+      res.json({
+        ok: true,
+        scannedSymbols: result.scannedSymbols,
+        newSetupsCount: result.newSetups.length,
+        updatedLifecycleCount: result.updatedLifecycleCount,
+        btcMacroBear: result.btcMacroBear,
+        warnings: result.warnings,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  const ALLOWED_RADAR_DECISIONS = new Set<RadarUserDecision>([
+    'UNDECIDED',
+    'TAKE_FULL',
+    'TAKE_HALF',
+    'SKIP',
+  ]);
+
+  router.post('/radar/:id/decision', requireOwnerPin, (req: Request, res: Response) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!/^[A-Za-z0-9_-]{4,80}$/.test(id)) {
+      res.status(400).json({ ok: false, error: 'Ungültige Setup-ID' });
+      return;
+    }
+    const existing = deps.store.getRadarSetupById(id);
+    if (!existing) {
+      res.status(404).json({ ok: false, error: 'Radar-Setup nicht gefunden' });
+      return;
+    }
+    const body = (req.body ?? {}) as { decision?: unknown; note?: unknown };
+    const decision = String(body.decision ?? '').trim() as RadarUserDecision;
+    if (!ALLOWED_RADAR_DECISIONS.has(decision)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Ungültige Entscheidung (erlaubt: UNDECIDED, TAKE_FULL, TAKE_HALF, SKIP)',
+      });
+      return;
+    }
+    const rawNote = typeof body.note === 'string' ? body.note.trim() : '';
+    const note = rawNote ? rawNote.slice(0, 240) : null;
+    const updated = deps.store.updateRadarUserDecision(id, decision, note, Date.now());
+    res.json({ ok: true, setup: updated });
+  });
+
+  router.post('/radar/:id/ai-review', requireOwnerPin, async (req: Request, res: Response) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!/^[A-Za-z0-9_-]{4,80}$/.test(id)) {
+      res.status(400).json({ ok: false, error: 'Ungültige Setup-ID' });
+      return;
+    }
+    if (!radarService.isGeminiReady()) {
+      res.status(503).json({
+        ok: false,
+        error: 'GEMINI_API_KEY ist nicht in .env konfiguriert (Ebene 2 optional)',
+      });
+      return;
+    }
+    try {
+      const updated = await radarService.runAiReviewForSetup(id);
+      res.json({ ok: true, setup: updated });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes('nicht gefunden') ? 404 : 502;
+      res.status(status).json({ ok: false, error: msg });
+    }
   });
 
   return router;

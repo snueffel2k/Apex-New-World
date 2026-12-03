@@ -473,3 +473,142 @@ export interface ApiAttributionResponse {
   driftReport: DriftAttributionReport;
 }
 
+// --- Standalone Read-Only Bear Pennant Semi-Auto Radar (0% Auto-Execution) ---
+
+export type RadarGrade = 'A' | 'B' | 'C';
+
+export type RadarSetupStatus =
+  | 'ACTIVE'
+  | 'FILLED_SHADOW'
+  | 'CLOSED_SHADOW'
+  | 'EXPIRED_24H'
+  | 'RAN_AWAY_2R'
+  | 'INVALIDATED_UPPER';
+
+export type RadarUserDecision = 'UNDECIDED' | 'TAKE_FULL' | 'TAKE_HALF' | 'SKIP';
+
+export interface RadarCandleLite {
+  openTime: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface RadarPivotPoint {
+  openTime: number;
+  price: number;
+}
+
+export interface RadarGeometrySnapshot {
+  poleHighPrice: number;
+  poleHighTime: number;
+  h1: RadarPivotPoint;
+  h2: RadarPivotPoint;
+  l1: RadarPivotPoint;
+  l2: RadarPivotPoint;
+  breakdownTime: number;
+  breakdownClose: number;
+  upperLineAtBrk: number;
+  lowerLineAtBrk: number;
+  dailySupportLevels: number[];
+  candles4h: RadarCandleLite[];
+}
+
+export interface RadarGradingFactors {
+  btcBear: boolean;
+  coinBelowDailySma20: boolean;
+  tier12: boolean;
+  strongPole: boolean;
+  tightSl: boolean;
+  tier: 1 | 2 | 3;
+  poleAtr: number;
+  convergeRatio: number;
+  rvol: number;
+  clv: number;
+  volDry: number;
+  fundingBp: number;
+  crowdedFundingWarn: boolean;
+  apexOverlap: boolean;
+  strictContained: boolean;
+}
+
+export interface RadarAiReview {
+  generatedAtMs: number;
+  model: string;
+  visualCleanliness: 'CLEAN' | 'BORDERLINE' | 'MESSY';
+  visualSummary: string;
+  nearbySupportHazard: boolean;
+  supportDetail: string;
+  top3Risks: string[];
+  devilVerdict: string;
+}
+
+export interface RadarSetupRecord {
+  id: string;
+  symbol: string;
+  timeframe: '4h';
+  side: 'SHORT';
+  signalTsMs: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  grade: RadarGrade;
+  score: number;
+  retestLimitPrice: number;
+  frontRunLimitPrice: number;
+  slPrice: number;
+  slDistPct: number;
+  tp1Price: number;
+  tp2RefPrice: number;
+  runawayPrice: number;
+  upperInvalidatePrice: number;
+  expiryTsMs: number;
+  atr14: number;
+  status: RadarSetupStatus;
+  statusReason: string | null;
+  shadowEntryPrice: number | null;
+  shadowEntryTsMs: number | null;
+  shadowTp1Hit: boolean;
+  shadowStopPrice: number | null;
+  shadowExitPrice: number | null;
+  shadowExitTsMs: number | null;
+  shadowNetR: number | null;
+  userDecision: RadarUserDecision;
+  userNote: string | null;
+  userDecidedAtMs: number | null;
+  factors: RadarGradingFactors;
+  geometry: RadarGeometrySnapshot;
+  aiReview: RadarAiReview | null;
+}
+
+export interface RadarJournalBucketStats {
+  count: number;
+  closedCount: number;
+  winCount: number;
+  winRatePct: number | null;
+  totalR: number;
+  avgR: number | null;
+}
+
+export interface RadarJournalStats {
+  totalSetups: number;
+  activeCount: number;
+  allClosed: RadarJournalBucketStats;
+  takenClosed: RadarJournalBucketStats;
+  skippedClosed: RadarJournalBucketStats;
+}
+
+export interface ApiRadarResponse {
+  ok: boolean;
+  timestampMs: number;
+  lastScanAtMs: number | null;
+  geminiConfigured: boolean;
+  geminiModel: string;
+  btcMacroBear: boolean | null;
+  activeCount: number;
+  setups: RadarSetupRecord[];
+  journalStats: RadarJournalStats;
+}
+
+

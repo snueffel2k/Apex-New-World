@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Lock, LogOut, Palette, Radar, Shield, Terminal, Unlock } from 'lucide-react';
+import { Crosshair, Lock, LogOut, Palette, Radar, Shield, Terminal, Unlock } from 'lucide-react';
 import { LiveCockpitTab } from './components/LiveCockpitTab.tsx';
+import { PennantRadarTab } from './components/PennantRadarTab.tsx';
 import { SafetySettingsTab } from './components/SafetySettingsTab.tsx';
 import { ScannerForensicsTab } from './components/ScannerForensicsTab.tsx';
 import type {
@@ -8,12 +9,13 @@ import type {
   ApiConfigResponse,
   ApiConfigUpdateRequest,
   ApiPositionsResponse,
+  ApiRadarResponse,
   ApiScanResponse,
   ApiStateResponse,
   PureSignalV7,
 } from './shared/types.ts';
 
-type TabId = 'cockpit' | 'forensics' | 'safety';
+type TabId = 'cockpit' | 'forensics' | 'radar' | 'safety';
 type UiTheme = 'quant' | 'terminal' | 'nordic' | 'monolith' | 'paper';
 
 const UI_THEMES: Array<{ id: UiTheme; label: string }> = [
@@ -40,6 +42,7 @@ export default function App() {
   const [state, setState] = useState<ApiStateResponse | null>(null);
   const [positions, setPositions] = useState<ApiPositionsResponse | null>(null);
   const [attribution, setAttribution] = useState<ApiAttributionResponse | null>(null);
+  const [radar, setRadar] = useState<ApiRadarResponse | null>(null);
   const [signals, setSignals] = useState<PureSignalV7[]>([]);
   const [rejectedSignals, setRejectedSignals] = useState<PureSignalV7[]>([]);
   const [authenticated, setAuthenticated] = useState(false);
@@ -63,14 +66,26 @@ export default function App() {
     }
   }, [uiTheme]);
 
+  const refreshRadar = useCallback(async () => {
+    try {
+      const radarRes = await fetch('/api/radar?limit=80', { credentials: 'include' });
+      if (radarRes.ok) {
+        setRadar((await radarRes.json()) as ApiRadarResponse);
+      }
+    } catch {
+      // ignore non-fatal radar refresh error
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [stateRes, posRes, sigRes, authRes, attrRes] = await Promise.all([
+      const [stateRes, posRes, sigRes, authRes, attrRes, radarRes] = await Promise.all([
         fetch('/api/state', { credentials: 'include' }),
         fetch('/api/positions', { credentials: 'include' }),
         fetch('/api/signals?limit=100', { credentials: 'include' }),
         fetch('/api/auth/status', { credentials: 'include' }),
         fetch('/api/attribution', { credentials: 'include' }),
+        fetch('/api/radar?limit=80', { credentials: 'include' }),
       ]);
       if (!stateRes.ok && !posRes.ok) {
         setBackendOffline(true);
@@ -80,6 +95,7 @@ export default function App() {
       if (stateRes.ok) setState((await stateRes.json()) as ApiStateResponse);
       if (posRes.ok) setPositions((await posRes.json()) as ApiPositionsResponse);
       if (attrRes.ok) setAttribution((await attrRes.json()) as ApiAttributionResponse);
+      if (radarRes.ok) setRadar((await radarRes.json()) as ApiRadarResponse);
       if (sigRes.ok) {
         const data = (await sigRes.json()) as {
           ok: boolean;
@@ -239,9 +255,16 @@ export default function App() {
 
   const mode = state?.config.executionMode ?? 'SHADOW';
   const bybitEnv = state?.config.bybitEnvironment ?? 'TESTNET';
-  const tabs: Array<{ id: TabId; label: string; icon: typeof Terminal }> = [
+  const activeRadarCount = radar?.activeCount ?? 0;
+  const tabs: Array<{ id: TabId; label: string; icon: typeof Terminal; badge?: number }> = [
     { id: 'cockpit', label: 'Live-Cockpit', icon: Terminal },
     { id: 'forensics', label: 'Signal- & Fill-Forensik', icon: Radar },
+    {
+      id: 'radar',
+      label: 'Pennant Radar',
+      icon: Crosshair,
+      badge: activeRadarCount > 0 ? activeRadarCount : undefined,
+    },
     { id: 'safety', label: 'Sicherheits- & Betriebs-Konsole', icon: Shield },
   ];
 
@@ -302,8 +325,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* 3-Tab Bar */}
-        <nav className="mx-auto flex max-w-7xl gap-1 px-4">
+        {/* 4-Tab Bar */}
+        <nav className="mx-auto flex max-w-7xl flex-wrap gap-1 px-4">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -320,6 +343,11 @@ export default function App() {
               >
                 <Icon className="h-3.5 w-3.5" />
                 {tab.label}
+                {tab.badge !== undefined && (
+                  <span className="rounded-full bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-cyan-300 ring-1 ring-cyan-500/40">
+                    {tab.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -375,6 +403,15 @@ export default function App() {
             scanResult={scanResult}
             defaultTrailR={state?.config.trailR}
             defaultActivationR={state?.config.activationR}
+          />
+        )}
+        {activeTab === 'radar' && (
+          <PennantRadarTab
+            radar={radar}
+            referenceEquityUsd={state?.safety.currentEquityUsd ?? state?.config.shadowEquityUsd ?? 1000}
+            authenticated={authenticated}
+            onRefreshRadar={refreshRadar}
+            onOpenPinModal={() => setPinModalOpen(true)}
           />
         )}
         {activeTab === 'safety' && (

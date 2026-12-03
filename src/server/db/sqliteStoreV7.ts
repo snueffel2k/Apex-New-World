@@ -12,6 +12,13 @@ import type {
   PhantomTradeStatus,
   PositionRecord,
   PureSignalV7,
+  RadarAiReview,
+  RadarGeometrySnapshot,
+  RadarGrade,
+  RadarGradingFactors,
+  RadarSetupRecord,
+  RadarSetupStatus,
+  RadarUserDecision,
   RuntimeConfig,
   SleeveId,
   SleevePerfStats,
@@ -205,6 +212,43 @@ export class SqliteStoreV7 {
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (mode, bybit_env, gate_key)
       );
+
+      CREATE TABLE IF NOT EXISTS radar_setups (
+        id TEXT PRIMARY KEY,
+        symbol TEXT NOT NULL,
+        timeframe TEXT NOT NULL DEFAULT '4h',
+        side TEXT NOT NULL DEFAULT 'SHORT' CHECK (side = 'SHORT'),
+        signal_ts_ms INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        grade TEXT NOT NULL CHECK (grade IN ('A', 'B', 'C')),
+        score INTEGER NOT NULL,
+        retest_limit_price REAL NOT NULL,
+        front_run_limit_price REAL NOT NULL,
+        sl_price REAL NOT NULL,
+        sl_dist_pct REAL NOT NULL,
+        tp1_price REAL NOT NULL,
+        tp2_ref_price REAL NOT NULL,
+        runaway_price REAL NOT NULL,
+        upper_invalidate_price REAL NOT NULL,
+        expiry_ts_ms INTEGER NOT NULL,
+        atr14 REAL NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'FILLED_SHADOW', 'CLOSED_SHADOW', 'EXPIRED_24H', 'RAN_AWAY_2R', 'INVALIDATED_UPPER')),
+        status_reason TEXT,
+        shadow_entry_price REAL,
+        shadow_entry_ts_ms INTEGER,
+        shadow_tp1_hit INTEGER NOT NULL DEFAULT 0,
+        shadow_stop_price REAL,
+        shadow_exit_price REAL,
+        shadow_exit_ts_ms INTEGER,
+        shadow_net_r REAL,
+        user_decision TEXT NOT NULL DEFAULT 'UNDECIDED' CHECK (user_decision IN ('UNDECIDED', 'TAKE_FULL', 'TAKE_HALF', 'SKIP')),
+        user_note TEXT,
+        user_decided_at_ms INTEGER,
+        factors_json TEXT NOT NULL,
+        geometry_json TEXT NOT NULL,
+        ai_review_json TEXT
+      );
     `);
 
     // Idempotent column migration for existing SQLite databases created prior to bybit_env isolation
@@ -231,6 +275,8 @@ export class SqliteStoreV7 {
       CREATE INDEX IF NOT EXISTS idx_phantom_mode_env_status ON phantom_trades(mode, bybit_env, status);
       CREATE INDEX IF NOT EXISTS idx_phantom_signal_ts ON phantom_trades(signal_ts_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_phantom_closed_at ON phantom_trades(closed_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_radar_signal_ts ON radar_setups(signal_ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_radar_status ON radar_setups(status);
     `);
   }
 
@@ -1561,6 +1607,192 @@ export class SqliteStoreV7 {
 
   public saveRuntimeConfigOverrides(overrides: Partial<RuntimeConfig>): void {
     this.setKv('runtime_config_overrides', overrides);
+  }
+
+  // --- Standalone Read-Only Bear Pennant Radar Storage (Isolated Table `radar_setups`) ---
+
+  private mapRadarSetupRow(row: Record<string, unknown>): RadarSetupRecord {
+    return {
+      id: String(row.id),
+      symbol: String(row.symbol),
+      timeframe: '4h',
+      side: 'SHORT',
+      signalTsMs: Number(row.signal_ts_ms),
+      createdAtMs: Number(row.created_at_ms),
+      updatedAtMs: Number(row.updated_at_ms),
+      grade: (row.grade === 'A' || row.grade === 'B' ? row.grade : 'C') as RadarGrade,
+      score: Number(row.score),
+      retestLimitPrice: Number(row.retest_limit_price),
+      frontRunLimitPrice: Number(row.front_run_limit_price),
+      slPrice: Number(row.sl_price),
+      slDistPct: Number(row.sl_dist_pct),
+      tp1Price: Number(row.tp1_price),
+      tp2RefPrice: Number(row.tp2_ref_price),
+      runawayPrice: Number(row.runaway_price),
+      upperInvalidatePrice: Number(row.upper_invalidate_price),
+      expiryTsMs: Number(row.expiry_ts_ms),
+      atr14: Number(row.atr14),
+      status: String(row.status) as RadarSetupStatus,
+      statusReason: row.status_reason == null ? null : String(row.status_reason),
+      shadowEntryPrice: row.shadow_entry_price == null ? null : Number(row.shadow_entry_price),
+      shadowEntryTsMs: row.shadow_entry_ts_ms == null ? null : Number(row.shadow_entry_ts_ms),
+      shadowTp1Hit: Number(row.shadow_tp1_hit ?? 0) === 1,
+      shadowStopPrice: row.shadow_stop_price == null ? null : Number(row.shadow_stop_price),
+      shadowExitPrice: row.shadow_exit_price == null ? null : Number(row.shadow_exit_price),
+      shadowExitTsMs: row.shadow_exit_ts_ms == null ? null : Number(row.shadow_exit_ts_ms),
+      shadowNetR: row.shadow_net_r == null ? null : Number(row.shadow_net_r),
+      userDecision: String(row.user_decision ?? 'UNDECIDED') as RadarUserDecision,
+      userNote: row.user_note == null ? null : String(row.user_note),
+      userDecidedAtMs: row.user_decided_at_ms == null ? null : Number(row.user_decided_at_ms),
+      factors: JSON.parse(String(row.factors_json)) as RadarGradingFactors,
+      geometry: JSON.parse(String(row.geometry_json)) as RadarGeometrySnapshot,
+      aiReview: row.ai_review_json ? (JSON.parse(String(row.ai_review_json)) as RadarAiReview) : null,
+    };
+  }
+
+  public insertRadarSetupIfAbsent(setup: RadarSetupRecord): boolean {
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO radar_setups (
+          id, symbol, timeframe, side, signal_ts_ms, created_at_ms, updated_at_ms,
+          grade, score, retest_limit_price, front_run_limit_price, sl_price, sl_dist_pct,
+          tp1_price, tp2_ref_price, runaway_price, upper_invalidate_price, expiry_ts_ms, atr14,
+          status, status_reason, shadow_entry_price, shadow_entry_ts_ms, shadow_tp1_hit,
+          shadow_stop_price, shadow_exit_price, shadow_exit_ts_ms, shadow_net_r,
+          user_decision, user_note, user_decided_at_ms, factors_json, geometry_json, ai_review_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        setup.id,
+        setup.symbol,
+        setup.timeframe,
+        setup.side,
+        setup.signalTsMs,
+        setup.createdAtMs,
+        setup.updatedAtMs,
+        setup.grade,
+        setup.score,
+        setup.retestLimitPrice,
+        setup.frontRunLimitPrice,
+        setup.slPrice,
+        setup.slDistPct,
+        setup.tp1Price,
+        setup.tp2RefPrice,
+        setup.runawayPrice,
+        setup.upperInvalidatePrice,
+        setup.expiryTsMs,
+        setup.atr14,
+        setup.status,
+        setup.statusReason,
+        setup.shadowEntryPrice,
+        setup.shadowEntryTsMs,
+        setup.shadowTp1Hit ? 1 : 0,
+        setup.shadowStopPrice,
+        setup.shadowExitPrice,
+        setup.shadowExitTsMs,
+        setup.shadowNetR,
+        setup.userDecision,
+        setup.userNote,
+        setup.userDecidedAtMs,
+        JSON.stringify(setup.factors),
+        JSON.stringify(setup.geometry),
+        setup.aiReview ? JSON.stringify(setup.aiReview) : null
+      );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  public getRadarSetupById(id: string): RadarSetupRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM radar_setups WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapRadarSetupRow(row) : null;
+  }
+
+  public listRadarSetups(limit = 100): RadarSetupRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM radar_setups ORDER BY signal_ts_ms DESC LIMIT ?`)
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRadarSetupRow(r));
+  }
+
+  public listRadarSetupsByStatuses(statuses: readonly RadarSetupStatus[]): RadarSetupRecord[] {
+    if (statuses.length === 0) return [];
+    const placeholders = statuses.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM radar_setups WHERE status IN (${placeholders}) ORDER BY signal_ts_ms DESC`
+      )
+      .all(...statuses) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRadarSetupRow(r));
+  }
+
+  public updateRadarSetupLifecycle(
+    id: string,
+    patch: {
+      status: RadarSetupStatus;
+      statusReason: string | null;
+      shadowEntryPrice: number | null;
+      shadowEntryTsMs: number | null;
+      shadowTp1Hit: boolean;
+      shadowStopPrice: number | null;
+      shadowExitPrice: number | null;
+      shadowExitTsMs: number | null;
+      shadowNetR: number | null;
+      updatedAtMs?: number;
+    }
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE radar_setups
+         SET status = ?, status_reason = ?, shadow_entry_price = ?, shadow_entry_ts_ms = ?,
+             shadow_tp1_hit = ?, shadow_stop_price = ?, shadow_exit_price = ?, shadow_exit_ts_ms = ?,
+             shadow_net_r = ?, updated_at_ms = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.status,
+        patch.statusReason,
+        patch.shadowEntryPrice,
+        patch.shadowEntryTsMs,
+        patch.shadowTp1Hit ? 1 : 0,
+        patch.shadowStopPrice,
+        patch.shadowExitPrice,
+        patch.shadowExitTsMs,
+        patch.shadowNetR,
+        patch.updatedAtMs ?? Date.now(),
+        id
+      );
+  }
+
+  public updateRadarUserDecision(
+    id: string,
+    decision: RadarUserDecision,
+    note: string | null,
+    nowMs = Date.now()
+  ): RadarSetupRecord | null {
+    this.db
+      .prepare(
+        `UPDATE radar_setups
+         SET user_decision = ?, user_note = ?, user_decided_at_ms = ?, updated_at_ms = ?
+         WHERE id = ?`
+      )
+      .run(decision, note, nowMs, nowMs, id);
+    return this.getRadarSetupById(id);
+  }
+
+  public updateRadarAiReview(
+    id: string,
+    review: RadarAiReview,
+    nowMs = Date.now()
+  ): RadarSetupRecord | null {
+    this.db
+      .prepare(
+        `UPDATE radar_setups
+         SET ai_review_json = ?, updated_at_ms = ?
+         WHERE id = ?`
+      )
+      .run(JSON.stringify(review), nowMs, id);
+    return this.getRadarSetupById(id);
   }
 
   public close(): void {
