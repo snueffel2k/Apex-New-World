@@ -3,7 +3,11 @@ import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { createApexV7Server } from '../server.ts';
 import type { OhlcvBar, RadarSetupRecord } from '../src/shared/types.ts';
+import { loadRuntimeConfigFromEnv } from '../src/server/config/runtimeConfig.ts';
+import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
+import type { BybitV5Client } from '../src/server/execution/bybitV5Client.ts';
 import {
+  BearPennantRadarService,
   computeRadarJournalStats,
   detectBearPennantSetupsOn4h,
   evaluateRadarSetupLifecycle30m,
@@ -460,3 +464,109 @@ test('Radar API routes (/api/radar, decision, ai-review) enforce Owner-PIN auth 
     await srv.shutdown();
   }
 });
+
+test('BearPennantRadarService 30d lookback fetches 120 daily bars, 260 4h bars, and paginates 30m lifecycle past 1000 bars', async () => {
+  const { bars4h: base4h, nowMs: patternNowMs } = makeSynthetic4hPattern({ risingUpper: false });
+  const tail4hCount = 22 * 6; // Signal lies 22 days in the past (beyond old 14d/200-bar cap)
+  const bars4h: OhlcvBar[] = [...base4h];
+  for (let k = 0; k < tail4hCount; k++) {
+    bars4h.push({
+      open_time: patternNowMs + k * FOUR_H_MS,
+      open: 90,
+      high: 90.2,
+      low: 89.8,
+      close: 90,
+      volume: 1000,
+    });
+  }
+  const scanNowMs = patternNowMs + tail4hCount * FOUR_H_MS;
+  const dailyStart = scanNowMs - 120 * DAY_MS;
+  const btcDaily = makeDailyBars(120, dailyStart, 'BEAR');
+  const solDaily = makeDailyBars(120, dailyStart, 'BEAR');
+
+  // 22 days of 30m bars (> 1000 limit -> 1056 bars). Early bars fill & hit TP1 (2R -> BE), then hit BE stop!
+  const bars30m: OhlcvBar[] = [];
+  const total30m = 22 * 48;
+  for (let k = 0; k < total30m; k++) {
+    const t = patternNowMs + k * HALF_H_MS;
+    if (k === 0) {
+      bars30m.push({ open_time: t, open: 94.5, high: 95.5, low: 94.2, close: 95.0, volume: 500 });
+    } else if (k === 1) {
+      bars30m.push({ open_time: t, open: 95.0, high: 95.1, low: 80.0, close: 81.0, volume: 800 });
+    } else if (k === 2) {
+      bars30m.push({ open_time: t, open: 81.0, high: 96.0, low: 80.8, close: 95.5, volume: 600 });
+    } else {
+      bars30m.push({ open_time: t, open: 90.0, high: 90.2, low: 89.8, close: 90.0, volume: 200 });
+    }
+  }
+
+  const calls: Array<{ sym: string; interval: string; limit: number; end?: number }> = [];
+  const mockClient = {
+    getKlines: async (
+      symbol: string,
+      interval: string,
+      limit = 200,
+      _start?: number,
+      end?: number
+    ): Promise<OhlcvBar[]> => {
+      calls.push({ sym: symbol, interval, limit, end });
+      if (interval === 'D') {
+        if (symbol === 'BTCUSDT') return btcDaily.slice(-limit);
+        if (symbol === 'SOLUSDT') return solDaily.slice(-limit);
+        return [];
+      }
+      if (interval === '240') {
+        return symbol === 'SOLUSDT' ? bars4h.slice(-limit) : [];
+      }
+      if (interval === '30' && symbol === 'SOLUSDT') {
+        const eligible = end !== undefined ? bars30m.filter((b) => b.open_time <= end) : bars30m;
+        return eligible.slice(-limit);
+      }
+      return [];
+    },
+  } as unknown as BybitV5Client;
+
+  const store = new SqliteStoreV7(':memory:');
+  try {
+    const cfg = loadRuntimeConfigFromEnv({
+      NODE_ENV: 'test',
+      BYBIT_ENV: 'DEMO',
+      EXECUTION_MODE: 'SHADOW',
+    });
+    const service = new BearPennantRadarService({
+      store,
+      client: mockClient,
+      getConfig: () => cfg,
+      nowFn: () => scanNowMs,
+      env: {},
+    });
+
+    const result = await service.runScanCycle({
+      force4hScan: true,
+      lookbackDays: 30,
+      notifyFresh: false,
+    });
+
+    assert.equal(result.newSetups.length, 1, 'Expected 22-day-old SOLUSDT setup to be discovered');
+    const dailyCall = calls.find((c) => c.sym === 'BTCUSDT' && c.interval === 'D');
+    assert.equal(dailyCall?.limit, 120, 'Daily cache must warm up with 120 bars for 30d macro checks');
+    const scan4hCall = calls.find((c) => c.sym === 'SOLUSDT' && c.interval === '240');
+    assert.equal(scan4hCall?.limit, 260, '4h 30d lookback must request 260 bars (not capped at 200)');
+
+    const sol30mCalls = calls.filter((c) => c.sym === 'SOLUSDT' && c.interval === '30');
+    assert.equal(sol30mCalls.length, 2, '30m lifecycle must paginate backwards beyond 1000 bars');
+    assert.equal(sol30mCalls[0].limit, 1000);
+    assert.equal(sol30mCalls[0].end, undefined);
+    assert.ok(sol30mCalls[1].end !== undefined && sol30mCalls[1].end < scanNowMs - 15 * DAY_MS);
+
+    const persisted = store.getRadarSetupById(result.newSetups[0].id);
+    assert.ok(persisted);
+    assert.equal(persisted.factors.btcBear, true, 'BTC macro bear must be accurate 22d back');
+    assert.equal(persisted.status, 'CLOSED_SHADOW', 'Paginated 30m lifecycle must evaluate historical fill+TP1');
+    assert.equal(persisted.shadowTp1Hit, true);
+    assert.ok((persisted.shadowNetR ?? 0) > 0.5);
+  } finally {
+    store.close();
+  }
+});
+

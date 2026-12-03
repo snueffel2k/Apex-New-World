@@ -571,7 +571,7 @@ export function PennantRadarTab({
           type: 'ok',
           text:
             lookbackDays > 0
-              ? `14d-Rückblick abgeschlossen: ${data.scannedSymbols ?? 0} Coins · ${data.newSetupsCount ?? 0} neue Bear Pennants gefunden · ${data.updatedLifecycleCount ?? 0} Lifecycle-Updates`
+              ? `${lookbackDays}d-Rückblick abgeschlossen: ${data.scannedSymbols ?? 0} Coins · ${data.newSetupsCount ?? 0} neue Bear Pennants gefunden · ${data.updatedLifecycleCount ?? 0} Lifecycle-Updates`
               : `4h Live-Scan abgeschlossen: ${data.scannedSymbols ?? 0} Coins · ${data.newSetupsCount ?? 0} neue Setups · ${data.updatedLifecycleCount ?? 0} Lifecycle-Updates`,
         });
         await onRefreshRadar();
@@ -731,13 +731,13 @@ export function PennantRadarTab({
 
             <button
               type="button"
-              onClick={() => void triggerRadarScan(14)}
+              onClick={() => void triggerRadarScan(30)}
               disabled={busy !== null}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-              title="Scannt die letzten 14 Tage auf 4h-Daten (ohne Push-Spam) zum sofortigen Prüfen realer Setups"
+              title="Scannt die letzten 30 Tage auf 4h-Daten (ohne Push-Spam) zum sofortigen Prüfen realer Setups"
             >
               <History className={`h-3.5 w-3.5 ${busy === 'seed' ? 'animate-spin' : ''}`} />
-              <span>{busy === 'seed' ? 'Lade 14d...' : '14d Rückblick'}</span>
+              <span>{busy === 'seed' ? 'Lade 30d...' : '30d Rückblick'}</span>
             </button>
           </div>
         </div>
@@ -833,8 +833,8 @@ export function PennantRadarTab({
           </h3>
           <p className="mx-auto mt-1 max-w-lg text-xs text-slate-400">
             Der Radar scannt automatisch zu jedem 4h-Kerzenschluss alle 40 Bybit Perpetuals (~5 Alerts/Monat).
-            Klicke oben auf <strong className="text-slate-200">„14d Rückblick“</strong>, um sofort echte
-            Bear Pennants der letzten 2 Wochen inkl. Chart, Ampel und 30m-Shadow-Ausgang zu prüfen.
+            Klicke oben auf <strong className="text-slate-200">„30d Rückblick“</strong>, um sofort echte
+            Bear Pennants der letzten 30 Tage inkl. Chart, Ampel und 30m-Shadow-Ausgang zu prüfen.
           </p>
         </section>
       ) : (

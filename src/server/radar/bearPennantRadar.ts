@@ -800,7 +800,7 @@ export class BearPennantRadarService {
       const batch = APEX_V7_UNIVERSE.slice(i, i + batchSize);
       const settled = await Promise.allSettled(
         batch.map(async (sym) => {
-          const bars = await this.client.getKlines(sym, 'D', 70);
+          const bars = await this.client.getKlines(sym, 'D', 120);
           return { sym, bars };
         })
       );
@@ -811,6 +811,25 @@ export class BearPennantRadarService {
       }
     }
     this.dailyCacheFetchedAtMs = nowMs;
+  }
+
+  private async fetch30mBarsSince(
+    sym: string,
+    earliestSignalTsMs: number,
+    nowMs: number
+  ): Promise<OhlcvBar[]> {
+    const neededBars = Math.max(200, Math.ceil((nowMs - earliestSignalTsMs) / HALF_H_MS) + 4);
+    const firstLimit = Math.min(1000, neededBars);
+    const page1 = await this.client.getKlines(sym, '30', firstLimit);
+    if (neededBars <= 1000 || page1.length === 0 || page1[0].open_time <= earliestSignalTsMs) {
+      return page1;
+    }
+    const remLimit = Math.min(1000, neededBars - page1.length + 10);
+    const page2 = await this.client.getKlines(sym, '30', remLimit, undefined, page1[0].open_time - 1);
+    const byTime = new Map<number, OhlcvBar>();
+    for (const b of page2) byTime.set(b.open_time, b);
+    for (const b of page1) byTime.set(b.open_time, b);
+    return [...byTime.values()].sort((a, b) => a.open_time - b.open_time);
   }
 
   private getApexOverlapSymbols(): Set<string> {
@@ -882,7 +901,7 @@ export class BearPennantRadarService {
         const overlapSet = this.getApexOverlapSymbols();
         const lookbackDays = Math.max(0, Math.min(30, options.lookbackDays ?? 0));
         const lookbackBars = lookbackDays > 0 ? lookbackDays * 6 : 2;
-        const klineLimit = Math.min(200, Math.max(120, lookbackBars + 80));
+        const klineLimit = Math.min(1000, Math.max(120, lookbackBars + 80));
 
         const batchSize = 8;
         for (let i = 0; i < APEX_V7_UNIVERSE.length; i += batchSize) {
@@ -948,12 +967,18 @@ export class BearPennantRadarService {
 
       // Advance 30m lifecycle for ALL ACTIVE and FILLED_SHADOW setups (including newly seeded history)
       const openSetups = this.store.listRadarSetupsByStatuses(['ACTIVE', 'FILLED_SHADOW']);
-      const symbolsNeeding30m = [...new Set(openSetups.map((s) => s.symbol))];
+      const earliestSignalTsBySym = new Map<string, number>();
+      for (const s of openSetups) {
+        const prev = earliestSignalTsBySym.get(s.symbol);
+        if (prev === undefined || s.signalTsMs < prev) {
+          earliestSignalTsBySym.set(s.symbol, s.signalTsMs);
+        }
+      }
       const bars30mBySym = new Map<string, OhlcvBar[]>();
 
-      for (const sym of symbolsNeeding30m) {
+      for (const [sym, earliestTs] of earliestSignalTsBySym.entries()) {
         try {
-          const b30 = await this.client.getKlines(sym, '30', 200);
+          const b30 = await this.fetch30mBarsSince(sym, earliestTs, nowMs);
           bars30mBySym.set(sym, b30);
         } catch (err) {
           warnings.push(`30m Lifecycle ${sym}: ${err instanceof Error ? err.message : String(err)}`);
