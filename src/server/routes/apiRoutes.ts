@@ -167,7 +167,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
     const rawLimit = Number(req.query.limit ?? 200);
     const limit = Number.isFinite(rawLimit)
-      ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+      ? Math.max(1, Math.min(1000, Math.floor(rawLimit)))
       : 200;
 
     try {

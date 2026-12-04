@@ -43,6 +43,24 @@ export interface ChartMarkerSpec {
   text: string;
 }
 
+export interface ChartTrendLinePoint {
+  timestamp: number;
+  price: number;
+}
+
+export interface ChartTrendLineSpec {
+  points: ChartTrendLinePoint[];
+  color: string;
+  lineWidth?: 1 | 2 | 3 | 4;
+  lineStyle?: 'solid' | 'dashed' | 'dotted' | 'largeDashed';
+  title?: string;
+}
+
+export interface ChartFocusWindow {
+  fromTimestamp: number;
+  toTimestamp?: number;
+}
+
 export interface CandlestickChartProps {
   symbol: string;
   initialTimeframe?: string;
@@ -50,8 +68,10 @@ export interface CandlestickChartProps {
   timeframeOptions?: Array<{ value: string; label: string }>;
   referencePrice?: number;
   priceLines: ChartPriceLineSpec[];
+  trendLines?: ChartTrendLineSpec[];
   marker?: ChartMarkerSpec | null;
   markers?: ChartMarkerSpec[];
+  focusWindow?: ChartFocusWindow | null;
   candleLimit?: number;
   defaultVisibleBars?: number;
   outerClassName?: string;
@@ -84,6 +104,52 @@ function resolveLineStyle(style?: ChartPriceLineSpec['lineStyle']): LineStyle {
   return LineStyle.Dashed;
 }
 
+function findNearestCandleIdx(candles: readonly CandleBar[], targetTsSec: number): number {
+  let best = 0;
+  let minDiff = Infinity;
+  for (let i = 0; i < candles.length; i++) {
+    const diff = Math.abs(candles[i].time - targetTsSec);
+    if (diff < minDiff) {
+      minDiff = diff;
+      best = i;
+    }
+  }
+  return best;
+}
+
+function applyFocusRange(
+  chart: IChartApi,
+  candles: readonly CandleBar[],
+  defaultVisibleBars: number,
+  focusWindow?: ChartFocusWindow | null
+): void {
+  const totalBars = candles.length;
+  if (totalBars === 0) return;
+
+  if (focusWindow && Number.isFinite(focusWindow.fromTimestamp)) {
+    const barStep =
+      totalBars >= 2 ? Math.max(60, candles[totalBars - 1].time - candles[totalBars - 2].time) : 3600;
+    if (focusWindow.fromTimestamp >= candles[0].time - barStep * 2) {
+      const fromIdx = findNearestCandleIdx(candles, focusWindow.fromTimestamp);
+      const from = Math.max(0, fromIdx - 6);
+      let to: number;
+      if (focusWindow.toTimestamp && Number.isFinite(focusWindow.toTimestamp)) {
+        const toIdx = findNearestCandleIdx(candles, focusWindow.toTimestamp);
+        to = Math.min(totalBars + 12, Math.max(from + 36, toIdx + 18));
+      } else {
+        to = Math.min(totalBars + 12, Math.max(from + 40, from + defaultVisibleBars));
+      }
+      chart.timeScale().setVisibleLogicalRange({ from, to });
+      return;
+    }
+  }
+
+  chart.timeScale().setVisibleLogicalRange({
+    from: Math.max(0, totalBars - defaultVisibleBars),
+    to: totalBars + 14,
+  });
+}
+
 export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   symbol,
   initialTimeframe = '1h',
@@ -91,8 +157,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   timeframeOptions = DEFAULT_TIMEFRAME_OPTIONS,
   referencePrice,
   priceLines,
+  trendLines,
   marker,
   markers,
+  focusWindow,
   candleLimit = 220,
   defaultVisibleBars = 75,
   outerClassName,
@@ -111,6 +179,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const chartInstanceRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const btcShadowSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const trendLineSeriesRef = useRef<Array<ISeriesApi<'Line'>>>([]);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const isDisposedRef = useRef<boolean>(false);
@@ -296,6 +365,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       observer.disconnect();
       priceLinesRef.current = [];
       markersPluginRef.current = null;
+      trendLineSeriesRef.current = [];
       btcShadowSeriesRef.current = null;
       seriesRef.current = null;
       const chartToDispose = chartInstanceRef.current;
@@ -412,13 +482,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         }));
         series.setData(formattedCandles);
 
-        const totalBars = formattedCandles.length;
-        if (totalBars > 0) {
-          chart.timeScale().setVisibleLogicalRange({
-            from: Math.max(0, totalBars - defaultVisibleBars),
-            to: totalBars + 14,
-          });
-        }
+        applyFocusRange(chart, candles, defaultVisibleBars, focusWindowRef.current);
 
         setCandlesVersion((v) => v + 1);
         setLoading(false);
@@ -437,8 +501,27 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     };
   }, [cleanSymbol, activeTf, candleLimit, defaultVisibleBars, retryCount, referencePrice]);
 
-  // 3. Price-Lines, Marker & optional BTC-Shadow flackerfrei in-place aktualisieren
+  const serializedFocusWindow = JSON.stringify(focusWindow ?? null);
+  const focusWindowRef = useRef<ChartFocusWindow | null | undefined>(focusWindow);
+  focusWindowRef.current = focusWindow;
+
+  useEffect(() => {
+    const candles = candlesDataRef.current;
+    if (
+      candlesVersion === 0 ||
+      candles.length === 0 ||
+      isDisposedRef.current ||
+      !chartInstanceRef.current
+    ) {
+      return;
+    }
+    const parsedFocus = JSON.parse(serializedFocusWindow) as ChartFocusWindow | null;
+    applyFocusRange(chartInstanceRef.current, candles, defaultVisibleBars, parsedFocus);
+  }, [candlesVersion, serializedFocusWindow, defaultVisibleBars]);
+
+  // 3. Price-Lines, Trendlinien, Marker & optional BTC-Shadow flackerfrei in-place aktualisieren
   const serializedPriceLines = JSON.stringify(priceLines);
+  const serializedTrendLines = JSON.stringify(trendLines ?? []);
   const serializedMarkers = JSON.stringify(
     markers && markers.length > 0 ? markers : marker ? [marker] : []
   );
@@ -496,23 +579,81 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
     }
 
+    for (const oldTrendSeries of trendLineSeriesRef.current) {
+      try {
+        chart.removeSeries(oldTrendSeries);
+      } catch {
+        // ignore
+      }
+    }
+    trendLineSeriesRef.current = [];
+
+    const barStep =
+      candles.length >= 2
+        ? Math.max(60, candles[candles.length - 1].time - candles[candles.length - 2].time)
+        : 3600;
+    const minAllowedTs = candles[0].time - barStep * 2;
+    const maxAllowedTs = candles[candles.length - 1].time + barStep * 2;
+
+    const parsedTrendLines = JSON.parse(serializedTrendLines) as ChartTrendLineSpec[];
+    for (const tl of parsedTrendLines) {
+      const validPts = (tl.points ?? []).filter(
+        (pt) =>
+          typeof pt.timestamp === 'number' &&
+          Number.isFinite(pt.timestamp) &&
+          pt.timestamp > 0 &&
+          typeof pt.price === 'number' &&
+          Number.isFinite(pt.price) &&
+          pt.price > 0
+      );
+      if (validPts.length < 2) continue;
+      if (validPts.some((pt) => pt.timestamp < minAllowedTs || pt.timestamp > maxAllowedTs)) {
+        continue;
+      }
+
+      const bySnappedTime = new Map<number, number>();
+      for (const pt of validPts) {
+        const snappedTime = candles[findNearestCandleIdx(candles, pt.timestamp)].time;
+        bySnappedTime.set(snappedTime, pt.price);
+      }
+      const linePoints = [...bySnappedTime.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
+
+      if (linePoints.length < 2) continue;
+
+      const lineSeries = chart.addSeries(LineSeries, {
+        color: tl.color,
+        lineWidth: tl.lineWidth ?? 2,
+        lineStyle: resolveLineStyle(tl.lineStyle ?? 'solid'),
+        crosshairMarkerVisible: false,
+        lastValueVisible: false,
+        priceLineVisible: false,
+        title: tl.title ?? '',
+        priceFormat: {
+          type: 'price',
+          precision: chartDecimals,
+          minMove,
+        },
+      });
+      lineSeries.setData(linePoints);
+      trendLineSeriesRef.current.push(lineSeries);
+    }
+
     const parsedMarkers = JSON.parse(serializedMarkers) as ChartMarkerSpec[];
     if (markersPluginRef.current) {
       if (parsedMarkers.length === 0) {
         markersPluginRef.current.setMarkers([]);
       } else {
         const resolved = parsedMarkers
-          .filter((m) => Number.isFinite(m.timestamp) && m.timestamp > 0)
+          .filter(
+            (m) =>
+              Number.isFinite(m.timestamp) &&
+              m.timestamp > 0 &&
+              m.timestamp >= minAllowedTs
+          )
           .map((m) => {
-            let targetCandle = candles[0];
-            let minDiff = Infinity;
-            for (const c of candles) {
-              const diff = Math.abs(c.time - m.timestamp);
-              if (diff < minDiff) {
-                minDiff = diff;
-                targetCandle = c;
-              }
-            }
+            const targetCandle = candles[findNearestCandleIdx(candles, m.timestamp)];
             return {
               time: targetCandle.time as UTCTimestamp,
               position: m.position,
@@ -622,6 +763,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     candleLimit,
     referencePrice,
     serializedPriceLines,
+    serializedTrendLines,
     serializedMarkers,
     enableBtcShadow,
   ]);
@@ -659,14 +801,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   }, [cleanSymbol, activeTf, loading, error]);
 
   const handleResetFocus = () => {
-    if (!chartInstanceRef.current || !seriesRef.current) return;
-    const count = seriesRef.current.data().length;
-    if (count > 0) {
-      chartInstanceRef.current.timeScale().setVisibleLogicalRange({
-        from: Math.max(0, count - defaultVisibleBars),
-        to: count + 14,
-      });
-    }
+    if (!chartInstanceRef.current || candlesDataRef.current.length === 0) return;
+    applyFocusRange(
+      chartInstanceRef.current,
+      candlesDataRef.current,
+      defaultVisibleBars,
+      focusWindowRef.current
+    );
   };
 
   const handleFitContent = () => {

@@ -26,6 +26,13 @@ import type {
 import { getInstrumentMinSpec } from '../server/config/universe.ts';
 import { formatDynamicPrice } from '../utils/pricePrecision.ts';
 import { TradingViewLinkControls } from '../utils/tradingviewLinks.tsx';
+import {
+  CandlestickChart,
+  type ChartFocusWindow,
+  type ChartMarkerSpec,
+  type ChartPriceLineSpec,
+  type ChartTrendLineSpec,
+} from './CandlestickChart.tsx';
 import { InfoTip } from './InfoTip.tsx';
 
 interface PennantRadarTabProps {
@@ -489,6 +496,241 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
   );
 }
 
+function PennantLiveChart({
+  setup,
+  showBtcShadow,
+  onToggleBtc,
+}: {
+  setup: RadarSetupRecord;
+  showBtcShadow: boolean;
+  onToggleBtc: () => void;
+}) {
+  const isWin = (setup.shadowNetR ?? 0) >= 0;
+
+  const priceLines = useMemo<ChartPriceLineSpec[]>(() => {
+    const lines: ChartPriceLineSpec[] = [
+      {
+        price: setup.retestLimitPrice,
+        color: '#22D3EE',
+        lineWidth: 2,
+        lineStyle: 'solid',
+        title: 'RETEST LIMIT',
+      },
+      {
+        price: setup.slPrice,
+        color: '#F43F5E',
+        lineWidth: 2,
+        lineStyle: 'dashed',
+        title: 'SL',
+      },
+      {
+        price: setup.tp1Price,
+        color: '#10B981',
+        lineWidth: 2,
+        lineStyle: 'dashed',
+        title: 'TP1 2.0R',
+      },
+      {
+        price: setup.tp2RefPrice,
+        color: '#34D399',
+        lineWidth: 1,
+        lineStyle: 'dotted',
+        title: 'TP2 3.0R',
+      },
+    ];
+
+    const nearestSupports = setup.geometry.dailySupportLevels
+      .filter((s) => Number.isFinite(s) && s > 0 && s < setup.retestLimitPrice)
+      .sort((a, b) => b - a)
+      .slice(0, 2);
+
+    for (const sup of nearestSupports) {
+      lines.push({
+        price: sup,
+        color: '#A855F7',
+        lineWidth: 1,
+        lineStyle: 'dotted',
+        title: '1D SUP',
+      });
+    }
+
+    if (setup.shadowExitPrice !== null && Number.isFinite(setup.shadowExitPrice)) {
+      lines.push({
+        price: setup.shadowExitPrice,
+        color: isWin ? '#10B981' : '#FB7185',
+        lineWidth: 2,
+        lineStyle: 'solid',
+        title: 'SHADOW EXIT',
+      });
+    }
+
+    return lines;
+  }, [setup, isWin]);
+
+  const trendLines = useMemo<ChartTrendLineSpec[]>(
+    () => [
+      {
+        points: [
+          {
+            timestamp: Math.floor(setup.geometry.h1.openTime / 1000),
+            price: setup.geometry.h1.price,
+          },
+          {
+            timestamp: Math.floor(setup.geometry.h2.openTime / 1000),
+            price: setup.geometry.h2.price,
+          },
+          {
+            timestamp: Math.floor(setup.geometry.breakdownTime / 1000),
+            price: setup.geometry.upperLineAtBrk,
+          },
+        ],
+        color: '#FBBF24',
+        lineWidth: 2,
+        lineStyle: 'solid',
+      },
+      {
+        points: [
+          {
+            timestamp: Math.floor(setup.geometry.l1.openTime / 1000),
+            price: setup.geometry.l1.price,
+          },
+          {
+            timestamp: Math.floor(setup.geometry.l2.openTime / 1000),
+            price: setup.geometry.l2.price,
+          },
+          {
+            timestamp: Math.floor(setup.geometry.breakdownTime / 1000),
+            price: setup.geometry.lowerLineAtBrk,
+          },
+        ],
+        color: '#38BDF8',
+        lineWidth: 2,
+        lineStyle: 'solid',
+      },
+    ],
+    [setup]
+  );
+
+  const markers = useMemo<ChartMarkerSpec[]>(() => {
+    const list: ChartMarkerSpec[] = [
+      {
+        timestamp: Math.floor(setup.geometry.breakdownTime / 1000),
+        position: 'aboveBar',
+        color: '#FB7185',
+        shape: 'arrowDown',
+        text: 'BREAKDOWN',
+      },
+    ];
+    if (setup.shadowEntryTsMs) {
+      list.push({
+        timestamp: Math.floor(setup.shadowEntryTsMs / 1000),
+        position: 'aboveBar',
+        color: '#22D3EE',
+        shape: 'arrowDown',
+        text: 'FILL',
+      });
+    }
+    if (setup.shadowExitTsMs) {
+      list.push({
+        timestamp: Math.floor(setup.shadowExitTsMs / 1000),
+        position: 'belowBar',
+        color: isWin ? '#10B981' : '#F43F5E',
+        shape: 'arrowUp',
+        text:
+          setup.shadowNetR !== null
+            ? `${setup.shadowNetR >= 0 ? '+' : ''}${setup.shadowNetR.toFixed(2)}R`
+            : 'EXIT',
+      });
+    }
+    return list;
+  }, [setup, isWin]);
+
+  const focusWindow = useMemo<ChartFocusWindow>(
+    () => ({
+      fromTimestamp: Math.floor(setup.geometry.poleHighTime / 1000),
+      toTimestamp: Math.floor((setup.shadowExitTsMs ?? setup.expiryTsMs) / 1000),
+    }),
+    [setup]
+  );
+
+  const btcButton = (
+    <button
+      type="button"
+      onClick={onToggleBtc}
+      className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px] font-bold transition-colors ${
+        showBtcShadow
+          ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+          : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+      }`}
+      title="Normalisierten BTC-Kontext im Chart ein-/ausblenden"
+    >
+      BTC
+    </button>
+  );
+
+  const legend = (
+    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+      <span className="inline-flex items-center gap-1">
+        <span className="h-0.5 w-3 bg-amber-400" /> Obere Wimpel-Linie
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <span className="h-0.5 w-3 bg-sky-400" /> Untere Wimpel-Linie
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <span className="h-0.5 w-3 bg-cyan-400" /> Retest-Limit
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <span className="h-0.5 w-3 bg-rose-500" /> SL
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <span className="h-0.5 w-3 bg-emerald-400" /> TP1 (2.0R)
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <span className="h-0.5 w-3 border-t border-dashed border-purple-400" /> 1D Support
+      </span>
+      {showBtcShadow && (
+        <span className="inline-flex items-center gap-1">
+          <span className="h-0.5 w-3 border-t border-dashed border-slate-400" /> BTC (norm.)
+        </span>
+      )}
+    </div>
+  );
+
+  return (
+    <CandlestickChart
+      symbol={setup.symbol}
+      syncKey={setup.id}
+      initialTimeframe="4h"
+      candleLimit={1000}
+      defaultVisibleBars={90}
+      referencePrice={setup.retestLimitPrice}
+      timeframeOptions={[
+        { value: '30m', label: '30m' },
+        { value: '1h', label: '1h' },
+        { value: '4h', label: '4h' },
+        { value: '12h', label: '12h' },
+        { value: '1d', label: 'Daily' },
+      ]}
+      priceLines={priceLines}
+      trendLines={trendLines}
+      markers={markers}
+      focusWindow={focusWindow}
+      canvasContainerClassName="h-[360px] sm:h-[420px]"
+      showTradingViewLink={true}
+      enableBtcShadow={showBtcShadow && setup.symbol !== 'BTCUSDT'}
+      focusLabel="Setup-Fokus"
+      badgeContent={
+        <div className="hidden items-center gap-1.5 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-bold text-cyan-300 sm:flex">
+          <TrendingDown className="h-3 w-3 text-rose-400" />
+          <span>{setup.symbol} · 4H PENNANT</span>
+        </div>
+      }
+      hudRightExtra={setup.symbol !== 'BTCUSDT' ? btcButton : undefined}
+      bottomLegend={legend}
+    />
+  );
+}
+
 export function PennantRadarTab({
   radar,
   referenceEquityUsd,
@@ -499,6 +741,8 @@ export function PennantRadarTab({
   const setups = radar?.setups ?? [];
   const [filter, setFilter] = useState<'ALL' | 'ACTIVE' | 'GRADE_A' | 'TAKEN'>('ALL');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [chartView, setChartView] = useState<'live' | 'snapshot'>('live');
+  const [showBtcShadow, setShowBtcShadow] = useState<boolean>(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [riskUsdInput, setRiskUsdInput] = useState<string>(() =>
@@ -1006,9 +1250,49 @@ export function PennantRadarTab({
                   </p>
                 )}
 
-                {/* Annotated Interactive SVG Chart */}
-                <div className="mt-3">
-                  <PennantSvgChart setup={selected} />
+                {/* Interactive Live Chart (Default) / Frozen Signal Snapshot Toggle */}
+                <div className="mt-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setChartView('live')}
+                        className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors ${
+                          chartView === 'live'
+                            ? 'bg-cyan-500/20 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Live-Chart (Outcome)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setChartView('snapshot')}
+                        className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors ${
+                          chartView === 'snapshot'
+                            ? 'bg-cyan-500/20 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Signal-Snapshot (Gemini-Sicht)
+                      </button>
+                    </div>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {chartView === 'live'
+                        ? 'Interaktiv · inkl. Retest, Fill & echtem Ausgang (auf 30m ~20 Tage Historie)'
+                        : 'Eingefrorener 4h-Snapshot bis Breakdown (identisch zur KI-Prüfung)'}
+                    </span>
+                  </div>
+
+                  {chartView === 'live' ? (
+                    <PennantLiveChart
+                      setup={selected}
+                      showBtcShadow={showBtcShadow}
+                      onToggleBtc={() => setShowBtcShadow((v) => !v)}
+                    />
+                  ) : (
+                    <PennantSvgChart setup={selected} />
+                  )}
                 </div>
               </section>
 
