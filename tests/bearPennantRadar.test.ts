@@ -212,17 +212,19 @@ test('evaluateRadarSetupLifecycle30m enforces 24h TTL, Upper-Line Fakeout, 2R Ru
   const expiredRes = evaluateRadarSetupLifecycle30m(setup, [], setup.expiryTsMs + 1000);
   assert.equal(expiredRes.status, 'EXPIRED_24H');
 
-  // 2) INVALIDATED_UPPER: 30m candle closes above upperInvalidatePrice before fill
+  // 2) FILL BEFORE POST-CLOSE UPPER: if 30m bar trades through reqFillPrice and closes above upperInvalidatePrice (below SL),
+  // a resting Limit order at retestLimitPrice IS FILLED intrabar and must NOT be falsely canceled as INVALIDATED_UPPER!
   const upperBar: OhlcvBar = {
     open_time: setup.signalTsMs,
     open: setup.retestLimitPrice * 0.99,
-    high: setup.upperInvalidatePrice * 1.01,
+    high: Math.min(setup.slPrice * 0.995, setup.upperInvalidatePrice * 1.005),
     low: setup.retestLimitPrice * 0.985,
-    close: setup.upperInvalidatePrice * 1.005,
+    close: Math.min(setup.slPrice * 0.99, setup.upperInvalidatePrice * 1.002),
     volume: 100,
   };
   const invRes = evaluateRadarSetupLifecycle30m(setup, [upperBar], setup.signalTsMs + HOUR_MS);
-  assert.equal(invRes.status, 'INVALIDATED_UPPER');
+  assert.equal(invRes.status, 'FILLED_SHADOW');
+  assert.equal(invRes.shadowEntryPrice, setup.retestLimitPrice);
 
   // 3) RAN_AWAY_2R: price plunges <= runawayPrice without touching retestLimitPrice
   const runBar: OhlcvBar = {

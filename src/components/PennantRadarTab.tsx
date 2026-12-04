@@ -536,6 +536,7 @@ function PennantLiveChart({
         lineWidth: 1,
         lineStyle: 'dotted',
         title: 'TP2 3.0R',
+        axisLabelVisible: false,
       },
     ];
 
@@ -551,6 +552,7 @@ function PennantLiveChart({
         lineWidth: 1,
         lineStyle: 'dotted',
         title: '1D SUP',
+        axisLabelVisible: false,
       });
     }
 

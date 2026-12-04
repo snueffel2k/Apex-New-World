@@ -106,6 +106,14 @@
   --color-cyan-200: #164e63;
   --color-cyan-300: #155e75;
   --color-cyan-400: #0e7490;
+
+  --color-indigo-200: #312e81;
+  --color-indigo-300: #3730a3;
+  --color-indigo-400: #4338ca;
+
+  --color-purple-200: #581c87;
+  --color-purple-300: #6b21a8;
+  --color-purple-400: #7e22ce;
 }
 
 html[data-theme='paper'] body {

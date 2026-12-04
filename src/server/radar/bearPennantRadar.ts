@@ -532,6 +532,13 @@ export function evaluateRadarSetupLifecycle30m(
         shadowNetR: null,
       };
     }
+    if (b.high >= reqFillPrice) {
+      fillIdx = i;
+      if (b.high >= setup.slPrice) {
+        immediateStop = true;
+      }
+      break;
+    }
     if (b.close > setup.upperInvalidatePrice) {
       return {
         status: 'INVALIDATED_UPPER',
@@ -544,13 +551,6 @@ export function evaluateRadarSetupLifecycle30m(
         shadowExitTsMs: null,
         shadowNetR: null,
       };
-    }
-    if (b.high >= reqFillPrice) {
-      fillIdx = i;
-      if (b.high >= setup.slPrice) {
-        immediateStop = true;
-      }
-      break;
     }
     if (b.low <= setup.runawayPrice) {
       return {

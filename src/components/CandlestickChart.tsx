@@ -33,6 +33,7 @@ export interface ChartPriceLineSpec {
   lineWidth?: 1 | 2 | 3 | 4;
   lineStyle?: 'solid' | 'dashed' | 'dotted' | 'largeDashed';
   title: string;
+  axisLabelVisible?: boolean;
 }
 
 export interface ChartMarkerSpec {
@@ -420,6 +421,41 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     if (isDisposedRef.current || !chartInstanceRef.current || !seriesRef.current) return;
     let isCancelled = false;
 
+    const chartOnStart = chartInstanceRef.current;
+    const seriesOnStart = seriesRef.current;
+    candlesDataRef.current = [];
+    try {
+      seriesOnStart.setData([]);
+      for (const oldLine of priceLinesRef.current) {
+        try {
+          seriesOnStart.removePriceLine(oldLine);
+        } catch {
+          // ignore
+        }
+      }
+      priceLinesRef.current = [];
+      for (const oldTrend of trendLineSeriesRef.current) {
+        try {
+          chartOnStart.removeSeries(oldTrend);
+        } catch {
+          // ignore
+        }
+      }
+      trendLineSeriesRef.current = [];
+      if (btcShadowSeriesRef.current) {
+        try {
+          chartOnStart.removeSeries(btcShadowSeriesRef.current);
+        } catch {
+          // ignore
+        }
+        btcShadowSeriesRef.current = null;
+      }
+      markersPluginRef.current?.setMarkers([]);
+      chartOnStart.priceScale('right').applyOptions({ autoScale: true });
+    } catch {
+      // ignore disposal race
+    }
+
     setLoading(true);
     setError(null);
 
@@ -481,6 +517,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           close: c.close,
         }));
         series.setData(formattedCandles);
+        chart.priceScale('right').applyOptions({ autoScale: true });
 
         applyFocusRange(chart, candles, defaultVisibleBars, focusWindowRef.current);
 
@@ -572,7 +609,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             color: pl.color,
             lineWidth: pl.lineWidth ?? 2,
             lineStyle: resolveLineStyle(pl.lineStyle),
-            axisLabelVisible: true,
+            axisLabelVisible: pl.axisLabelVisible ?? true,
             title: pl.title,
           })
         );
@@ -802,6 +839,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   const handleResetFocus = () => {
     if (!chartInstanceRef.current || candlesDataRef.current.length === 0) return;
+    chartInstanceRef.current.priceScale('right').applyOptions({ autoScale: true });
     applyFocusRange(
       chartInstanceRef.current,
       candlesDataRef.current,
@@ -812,6 +850,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   const handleFitContent = () => {
     if (!chartInstanceRef.current || !seriesRef.current) return;
+    chartInstanceRef.current.priceScale('right').applyOptions({ autoScale: true });
     const count = seriesRef.current.data().length;
     if (count > 0) {
       chartInstanceRef.current.timeScale().setVisibleLogicalRange({
