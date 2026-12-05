@@ -2,12 +2,13 @@
 set -euo pipefail
 
 # Zero-Upsie VPS Deployment Script for Apex v7.1 Pure Quant
-# 1. Creates pre-deploy SQLite backup (keeps last 20 backups)
-# 2. Records current HEAD for automatic rollback
-# 3. Fast-forward pulls origin/main and rebuilds Docker container
-# 4. Verifies http://127.0.0.1:3000/api/health; auto-rolls back on failure
+# 1. Fails closed if working tree has uncommitted local changes
+# 2. Creates a WAL-safe pre-deploy SQLite snapshot via node:sqlite VACUUM INTO (keeps last 20)
+# 3. Records current HEAD, fast-forward pulls origin/main, rebuilds Docker container
+# 4. Verifies http://127.0.0.1:3000/api/health; prints logs and auto-rolls back on failure
 
 APP_DIR="${APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SERVICE_NAME="${SERVICE_NAME:-apex-v7}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:3000/api/health}"
 BACKUP_DIR="${APP_DIR}/data/backups"
 DB_FILE="${APP_DIR}/data/apex_v7.sqlite"
@@ -16,21 +17,47 @@ HEALTH_SLEEP_SEC="${HEALTH_SLEEP_SEC:-2}"
 
 cd "$APP_DIR"
 
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "[deploy] ERROR: Working tree has uncommitted changes — aborting fail-closed." >&2
+  git status -s >&2
+  exit 1
+fi
+
 PREV_SHA="$(git rev-parse HEAD)"
 echo "[deploy] Starting deploy in ${APP_DIR} (current HEAD: ${PREV_SHA:0:7})"
 
 if [[ -f "$DB_FILE" ]]; then
   mkdir -p "$BACKUP_DIR"
   STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-  BACKUP_PATH="${BACKUP_DIR}/apex_v7_${STAMP}_${PREV_SHA:0:7}.sqlite"
-  if command -v sqlite3 >/dev/null 2>&1; then
+  BACKUP_NAME="apex_v7_${STAMP}_${PREV_SHA:0:7}.sqlite"
+  BACKUP_PATH="${BACKUP_DIR}/${BACKUP_NAME}"
+  TMP_IN_DATA="${APP_DIR}/data/.predeploy_${BACKUP_NAME}"
+
+  if docker compose ps --status running --services 2>/dev/null | grep -qx "$SERVICE_NAME"; then
+    rm -f "$TMP_IN_DATA"
+    # WAL-safe transactional snapshot via Node 22 built-in node:sqlite inside container (UID 1000)
+    docker compose exec -T "$SERVICE_NAME" node --no-warnings -e "
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync('/app/data/apex_v7.sqlite', { readOnly: true });
+      db.exec(\"VACUUM INTO '/app/data/.predeploy_${BACKUP_NAME}';\");
+      db.close();
+    "
+    mv "$TMP_IN_DATA" "$BACKUP_PATH"
+    echo "[deploy] Saved WAL-safe SQLite VACUUM INTO backup: ${BACKUP_PATH}"
+  elif command -v sqlite3 >/dev/null 2>&1; then
     sqlite3 "$DB_FILE" ".backup '${BACKUP_PATH}'"
+    echo "[deploy] Saved sqlite3 .backup snapshot: ${BACKUP_PATH}"
   else
     cp -p "$DB_FILE" "$BACKUP_PATH"
+    [[ -f "${DB_FILE}-wal" ]] && cp -p "${DB_FILE}-wal" "${BACKUP_PATH}-wal"
+    [[ -f "${DB_FILE}-shm" ]] && cp -p "${DB_FILE}-shm" "${BACKUP_PATH}-shm"
+    echo "[deploy] Saved offline file copy backup (+WAL/SHM if present): ${BACKUP_PATH}"
   fi
   chmod 600 "$BACKUP_PATH" || true
-  echo "[deploy] Saved pre-deploy SQLite backup: ${BACKUP_PATH}"
-  ls -1t "${BACKUP_DIR}"/apex_v7_*.sqlite 2>/dev/null | tail -n +21 | xargs -r rm -f
+  mapfile -t old_backups < <(ls -1t "${BACKUP_DIR}"/apex_v7_*.sqlite 2>/dev/null | tail -n +21 || true)
+  for f in "${old_backups[@]}"; do
+    rm -f "$f" "${f}-wal" "${f}-shm"
+  done
 fi
 
 wait_for_health() {
@@ -45,13 +72,15 @@ wait_for_health() {
 }
 
 rollback() {
-  echo "[deploy] ERROR: Deployment health check failed! Rolling back to ${PREV_SHA:0:7}..." >&2
-  git reset --hard "$PREV_SHA"
-  docker compose up -d --build
+  echo "[deploy] ERROR: Deployment failed! Recent container logs:" >&2
+  docker compose logs --tail 30 "$SERVICE_NAME" >&2 || true
+  echo "[deploy] Rolling back to ${PREV_SHA:0:7}..." >&2
+  git reset --hard "$PREV_SHA" || true
+  docker compose up -d --build || true
   if wait_for_health; then
     echo "[deploy] Rollback to ${PREV_SHA:0:7} succeeded and service is healthy." >&2
   else
-    echo "[deploy] CRITICAL: Rollback health check also failed — inspect 'docker compose logs apex-v7'!" >&2
+    echo "[deploy] CRITICAL: Rollback health check also failed — inspect 'docker compose logs ${SERVICE_NAME}'!" >&2
   fi
   exit 1
 }

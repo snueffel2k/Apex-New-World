@@ -13,9 +13,10 @@
   - [`src/server/quant/breadthEngine.ts`](src/server/quant/breadthEngine.ts): 20d Market Breadth (`EMA 480`, `ALL40_40PCT`), Inverse-Vol-Skalierung (`0.60x..1.30x`).
   - [`src/server/quant/attributionEngine.ts`](src/server/quant/attributionEngine.ts): Counterfactual Phantom-Ledger & 2-Stufen Drift-Monitor.
 - **Execution, Safety & Persistenz:**
-  - [`src/server/execution/safetyKernel.ts`](src/server/execution/safetyKernel.ts): Zero-Liq-Leverage, 1-Shot-Sizing, `INV-02` (SL niemals weiten), `SAFE-04` (`-4.0R` 24h-Cap & `25%` DD Kill-Switch), `GUARD-2` Vetos (`E1` Adverse Funding `>= +2.0bp`, `S4B` Max-SL `<= 4.5%`), Foreign-Bot-Kollisionsschutz.
+  - [`src/server/execution/safetyKernel.ts`](src/server/execution/safetyKernel.ts): Zero-Liq-Leverage, 1-Shot-Sizing, `assertNeverWidenSl` (`INV-02` / Oracle `INV_04`), `SAFE-04` (`-4.0R` 24h-Cap & `25%` DD Kill-Switch), `GUARD-2` Vetos (`E1` Adverse Funding `>= +2.0bp`, `S4B` Max-SL `<= 4.5%`), Foreign-Bot-Kollisionsschutz.
   - [`src/server/execution/executionEngineV7.ts`](src/server/execution/executionEngineV7.ts) & [`src/server/execution/reconcilerWatchdog.ts`](src/server/execution/reconcilerWatchdog.ts): BBO-Maker-Clamp (`POST_ONLY`), Per-Symbol-Mutex, Hardware-SL + Chandelier-Self-Heal, `closed-pnl`-Accounting.
-  - [`src/server/db/sqliteStoreV7.ts`](src/server/db/sqliteStoreV7.ts): SQLite (`node:sqlite`), strikte Modus-/Env-Isolation (`SHADOW` / `AUTO_LIVE` × `DEMO` / `TESTNET` / `MAINNET`).
+  - [`src/server/db/sqliteStoreV7.ts`](src/server/db/sqliteStoreV7.ts): SQLite (`node:sqlite`, WAL-Modus), strikte Modus-/Env-Isolation (`SHADOW` / `AUTO_LIVE` × `DEMO` / `TESTNET` / `MAINNET`).
+  - [`src/server/verification/invariantOracle.ts`](src/server/verification/invariantOracle.ts): Formales Invarianten-Orakel (`INV_01`..`INV_10`).
 - **Isoliertes Sidecar (0 % Auto-Execution):**
   - [`src/server/radar/bearPennantRadar.ts`](src/server/radar/bearPennantRadar.ts) & [`src/server/radar/geminiDevilsAdvocate.ts`](src/server/radar/geminiDevilsAdvocate.ts): Read-Only 4h Bear-Pennant Semi-Auto Radar + optionaler Gemini Vision „Devil's Advocate“. Eigene Tabelle `radar_setups`, **darf niemals Bybit-Orders platzieren, ändern oder stornieren**.
 - **Frontend & API:**
@@ -25,13 +26,23 @@
 
 ## 2. Eiserne Invarianten (Fail-Closed — niemals verletzen!)
 
-1. **Zero Lookahead (`INV-01`):** Sensoren, Breadth, Funding-Check und Radar dürfen ausschließlich strikt geschlossene Kerzen (`open_time + tfMs <= nowMs`) verarbeiten.
-2. **Stop-Loss niemals weiten (`INV-02`):** `assertNeverWidenSl` schützt bestehende Hardware-SLs; Trailing bewegt Stops strikt nur in Profit-Richtung.
-3. **Slot- & Richtungs-Caps (`INV-03`):** `globalMaxSlots = 5`, `globalMaxSameDir = 3`, `E1: 3/2`, `S4B: 2/2`, Cross-Sleeve Symbol-Lock (maximal 1 Position/Pending pro Symbol).
-4. **Fail-Closed Safety (`SAFE-04` & `BYBIT_ENV`):** Unbekannte Env-Werte, fehlende Isolated-Margin-Bestätigung oder erkannte Fremd-Bots blockieren `AUTO_LIVE` sofort.
-5. **Sidecar-Isolation:** Der `BearPennantRadarService` ruft ausschließlich öffentliche Read-Only-Endpunkte (`getKlines`, `getTickerBbo`) auf.
-6. **Bug-zu-Test-Gesetz:** Jeder gefundene Bug (z. B. `LTCUSDT` Limit-Fill vor Post-Close-Invalidation) erhält sofort einen deterministischen Regressionstest in `tests/`.
-7. **Multi-Theme UI-Parität:** Neue UI-Elemente müssen sowohl in allen Dark-Themes als auch im hellen **`Paper`-Theme** (`src/styles/themes.css`) kontraststark lesbar sein; Chart-Wechsel setzen `rightPriceScale.autoScale = true` zurück.
+### Formales Orakel (`src/server/verification/invariantOracle.ts`, `INV_01`..`INV_10`)
+- **`INV_01_NAKED_EXCHANGE_POSITION`:** Keine offene Börsen-Position ohne verifizierten Hardware-Stop-Loss.
+- **`INV_02_SELF_LOCKING_FOREIGN_BOT`:** Eigene `v7-`-Orders dürfen den Bot niemals fälschlich selbst als Fremd-Bot aussperren; fremde Orders/Positionen blockieren `AUTO_LIVE` fail-closed.
+- **`INV_03_SLOT_OR_DIRECTION_OVERFLOW`:** `globalMaxSlots = 5`, `globalMaxSameDir = 3`, `E1: 3/2`, `S4B: 2/2`, Cross-Sleeve Symbol-Lock (max. 1 Position/Pending pro Symbol).
+- **`INV_04_SL_WIDENED` (`safetyKernel.ts`: `INV-02` `assertNeverWidenSl`):** Hardware-SL niemals weiten; Trailing bewegt Stops strikt nur in Profit-Richtung (+ `3 * tickSize` MarkPrice-Abstand).
+- **`INV_05_ORPHAN_RESTING_PARTIAL_AFTER_STOPOUT`:** Partial-Fill-Stop-Out storniert ruhende Rest-Limit-Orders sofort.
+- **`INV_06_STALE_ZOMBIE_ORDER_PLACED`:** Keine veralteten Zombie-Orders außerhalb der TTL.
+- **`INV_07_INVALID_FINITE_ACCOUNTING` & `INV_08_PNL_CONSERVATION_DRIFT`:** Nur endliche Werte, `risk_usd > 0`, `$0,00` Accounting-Drift.
+- **`INV_09_ENV_STATE_CONTAMINATION`:** Strikte Isolation von `SHADOW`/`AUTO_LIVE` × `DEMO`/`TESTNET`/`MAINNET`; unbekannte `BYBIT_ENV`-Werte blockieren fail-closed.
+- **`INV_10_ALERT_STORM`:** Cooldown verhindert Alert-Spam bei wiederholten Fehlern.
+
+### Weitere Pflicht-Invarianten
+- **Zero Lookahead:** Sensoren, Breadth, Funding-Check und Radar verarbeiten ausschließlich strikt geschlossene Kerzen (`open_time + tfMs <= nowMs`).
+- **Fail-Closed Safety (`SAFE-04`):** `-4,0R` Rolling-24h-Cap & `25 %` Equity-DD-Kill-Switch; fehlende Isolated-Margin-Bestätigung blockiert `AUTO_LIVE`.
+- **Sidecar-Isolation:** Der `BearPennantRadarService` ruft ausschließlich öffentliche Read-Only-Endpunkte (`getKlines`, `getTickerBbo`) auf.
+- **Bug-zu-Test-Gesetz:** Jeder gefundene Bug (z. B. `LTCUSDT` Limit-Fill vor Post-Close-Invalidation) erhält sofort einen deterministischen Regressionstest in `tests/`.
+- **Multi-Theme UI-Parität:** Neue UI-Elemente müssen in allen Dark-Themes und im hellen **`Paper`-Theme** (`src/styles/themes.css`) kontraststark lesbar sein; Chart-Wechsel setzen `rightPriceScale.autoScale = true` zurück.
 
 ---
 
@@ -43,7 +54,7 @@ npm test         # komplette Zero-Upsie & Radar Test-Suite (alle Tests grün)
 npm run build    # Vite Produktions-Build (0 Fehler)
 ```
 
-Für das Deployment auf dem Hetzner-VPS (`/opt/apex-v7`) das abgesicherte Skript mit automatischem SQLite-Backup, Health-Check und Rollback nutzen:
+Für das Deployment auf dem Hetzner-VPS (`/opt/apex-v7`) das abgesicherte Skript mit WAL-sicherem SQLite-`VACUUM INTO`-Backup, Health-Check und Rollback nutzen:
 
 ```bash
 ./scripts/deploy.sh
