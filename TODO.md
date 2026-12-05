@@ -27,12 +27,15 @@
 
 ## 3. Quant Research (Pflicht: echter 22,3M `runFullStackReplay` + Paired Decomposition!)
 
-- *(Aktuell keine offenen Quant-Research-Hypothesen — Time-Decay & E1-Pyramiding empirisch widerlegt & verworfen.)*
+- *(Aktuell keine offenen Quant-Research-Hypothesen — Time-Decay, E1-Pyramiding & bedingter Time-Stop empirisch widerlegt & im ADR-Log in `AGENTS.md` dokumentiert.)*
 
 ---
 
 ## 4. Erledigt (Verlauf)
 
+- [x] **2026-12-05** — **Clean-Engineering-Infrastruktur (`AGENTS.md`, GitHub Actions CI & Zero-Upsie `scripts/deploy.sh`)**: Repo-internes `AGENTS.md` (Architektur, Invarianten `INV-01..04`, ADR-Log verworfener Ideen), automatische CI-Pipeline (`.github/workflows/ci.yml` für Typecheck, Test-Suite & Build auf Node 22) sowie `scripts/deploy.sh` (automatisches SQLite-Backup + Health-Check + Auto-Rollback) eingerichtet.
+- [x] **2026-12-04** — **Bear-Pennant Radar Live-Chart, 30d-Rückblick & Lifecycle-Fix (`2420ad0`, `1339ffc`, `ff6ebd3`)**: Interaktiver `lightweight-charts` Live-Chart (inkl. Wimpel-Trendlinien, Outcome-Marker, `Setup-Fokus`, `autoScale`-Reset & Signal-Snapshot-Toggle), 30d-Rückblick mit 120d-Daily-Warmup & paginierter 30m-Historie, Fix für Limit-Fill-vor-Upper-Invalidation (`LTCUSDT` `+2,93R`) sowie `Paper`-Theme-Kontrast-Feinschliff.
+- [x] **2026-12-04** — **Quant Research abgeschlossen & verworfen („Bedingter Time-Stop >120h/140h“)**: 23M Full-Stack-Vergleich (`$700`, `TOUGH`, `GUARD-2`, 10 Varianten) — fixer `V0_HARD` (`$2.119`, `+78,2 %/y`, DD `12,4 %`, Calmar `6,32`) schlägt alle freien Varianten (`$1.728–$2.006`); bewusste Beibehaltung in `AGENTS.md` dokumentiert.
 - [x] **2026-12-03** — **Standalone Read-Only „Bear-Pennant Semi-Auto Radar“ (4h, 0% Auto-Execution)**: Empirisch auf 2J / 1,40 Mio. 30m-Kerzen kalibriert (`4h` Bear Pennant · harte `24h`-TTL · `50% TP @ 2.0R → Breakeven + Runner` · WR `54%–60%`, PF `2.52–2.98`, `JK-3` `+0.42R–+0.54R`). Strikt isolierte SQLite-Tabelle `radar_setups`, `BearPennantRadarService` + reiner PNG-Rasterizer + optionaler Gemini Vision „Devil’s Advocate“ (`GEMINI_API_KEY`), 4 API-Routen (`/api/radar*`), eigener 4. Tab `Pennant Radar` inkl. SVG-Chart, 5-Faktoren-Ampel, Bybit-Order-Spickzettel & Decision-Journal-Scorecard (`53/53` Tests grün).
 - [x] **2026-12-01** — **Counterfactual Gate- & Drift-Attribution Engine + Wöchentlicher Quant-Report (`Feature 3`)**: Phantom-Ledger (`phantom_trades` + `phantom_gate_rollups` inkl. 180d-Pruning, 0 Extra-API-Calls), 2-Stufen Anti-False-Alarm Drift-Monitor kalibriert auf dem echten 22,3M Full-Stack-Replay (`N=600`, `+44,03%`, PF `1,20`, `0` Violations), `GET /api/attribution`, Forensik-UI in `ScannerForensicsTab.tsx` und `npm run report:weekly` (`scripts/weekly-quant-report.ts` inkl. `--ntfy`).
 - [x] **2026-12-01** — **Quant Research abgeschlossen & verworfen („Time Decay“ & „E1 One-Way Pyramiding“)**: Im echten 22,3M `runFullStackReplay` + gepaarter Trade-Level-Zerlegung empirisch widerlegt — harter `STALE_36H` zerstört `-16,8R` unconstrained; passiver SL-Decay `-1.0R → -0.5R` zeigt bei `48h` **negativen Direkteffekt** (`-0,51R`, `t = -0,14`, Y2026 OOS `-0,12R`) und bei `36h` reines Rauschen (`+1,59R`, `t = +0,37`, `E1_PURE = -1,37R`; scheinbarer Portfolio-Boost war zu 86 % Slot-Timing-Lotterie auf 10 Draws). Bewusst **nicht** eingebaut; eiserne 22,3M Full-Stack-Abnahme-Regel dauerhaft verankert.

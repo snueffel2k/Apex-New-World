@@ -1,0 +1,63 @@
+# AGENTS.md — Apex v7.1 Pure Quant (`snueffel2k/Apex-New-World`)
+
+> **Single Source of Truth** für Architektur, unumstößliche Sicherheits-Invarianten, Verifikations-Gates und verworfene Ideen (ADRs).
+> Jede Änderung an diesem Repository muss diese Regeln einhalten.
+
+---
+
+## 1. System-Überblick & Modul-Landkarte
+
+- **Strategie-Kern (Dual-Sleeve, 40 Bybit Linear Perpetuals):**
+  - [`src/server/quant/pureSensorV7.ts`](src/server/quant/pureSensorV7.ts): `E1_PURE` 1h-Sensor (4h SuperTrend + ADX, London-Sweep-Filter, Swing-16-SL, `0.4R / 1.4R` Chandelier, `45m` TTL, `140h` Time-Stop).
+  - [`src/server/quant/xsecLeaderSensor.ts`](src/server/quant/xsecLeaderSensor.ts): `S4B_XSEC` 00:00-UTC Cross-Sectional-Leader (`24h/72h/168h` vol-normiert, Top-2 Long / Bottom-2 Short, `0.6R / 1.6R` Chandelier, `120m` TTL, `120h` Time-Stop).
+  - [`src/server/quant/breadthEngine.ts`](src/server/quant/breadthEngine.ts): 20d Market Breadth (`EMA 480`, `ALL40_40PCT`), Inverse-Vol-Skalierung (`0.60x..1.30x`).
+  - [`src/server/quant/attributionEngine.ts`](src/server/quant/attributionEngine.ts): Counterfactual Phantom-Ledger & 2-Stufen Drift-Monitor.
+- **Execution, Safety & Persistenz:**
+  - [`src/server/execution/safetyKernel.ts`](src/server/execution/safetyKernel.ts): Zero-Liq-Leverage, 1-Shot-Sizing, `INV-02` (SL niemals weiten), `SAFE-04` (`-4.0R` 24h-Cap & `25%` DD Kill-Switch), `GUARD-2` Vetos (`E1` Adverse Funding `>= +2.0bp`, `S4B` Max-SL `<= 4.5%`), Foreign-Bot-Kollisionsschutz.
+  - [`src/server/execution/executionEngineV7.ts`](src/server/execution/executionEngineV7.ts) & [`src/server/execution/reconcilerWatchdog.ts`](src/server/execution/reconcilerWatchdog.ts): BBO-Maker-Clamp (`POST_ONLY`), Per-Symbol-Mutex, Hardware-SL + Chandelier-Self-Heal, `closed-pnl`-Accounting.
+  - [`src/server/db/sqliteStoreV7.ts`](src/server/db/sqliteStoreV7.ts): SQLite (`node:sqlite`), strikte Modus-/Env-Isolation (`SHADOW` / `AUTO_LIVE` × `DEMO` / `TESTNET` / `MAINNET`).
+- **Isoliertes Sidecar (0 % Auto-Execution):**
+  - [`src/server/radar/bearPennantRadar.ts`](src/server/radar/bearPennantRadar.ts) & [`src/server/radar/geminiDevilsAdvocate.ts`](src/server/radar/geminiDevilsAdvocate.ts): Read-Only 4h Bear-Pennant Semi-Auto Radar + optionaler Gemini Vision „Devil's Advocate“. Eigene Tabelle `radar_setups`, **darf niemals Bybit-Orders platzieren, ändern oder stornieren**.
+- **Frontend & API:**
+  - [`server.ts`](server.ts), [`src/server/routes/apiRoutes.ts`](src/server/routes/apiRoutes.ts), [`src/App.tsx`](src/App.tsx), [`src/components/CandlestickChart.tsx`](src/components/CandlestickChart.tsx), [`src/components/TradeChartModal.tsx`](src/components/TradeChartModal.tsx), [`src/components/PennantRadarTab.tsx`](src/components/PennantRadarTab.tsx).
+
+---
+
+## 2. Eiserne Invarianten (Fail-Closed — niemals verletzen!)
+
+1. **Zero Lookahead (`INV-01`):** Sensoren, Breadth, Funding-Check und Radar dürfen ausschließlich strikt geschlossene Kerzen (`open_time + tfMs <= nowMs`) verarbeiten.
+2. **Stop-Loss niemals weiten (`INV-02`):** `assertNeverWidenSl` schützt bestehende Hardware-SLs; Trailing bewegt Stops strikt nur in Profit-Richtung.
+3. **Slot- & Richtungs-Caps (`INV-03`):** `globalMaxSlots = 5`, `globalMaxSameDir = 3`, `E1: 3/2`, `S4B: 2/2`, Cross-Sleeve Symbol-Lock (maximal 1 Position/Pending pro Symbol).
+4. **Fail-Closed Safety (`SAFE-04` & `BYBIT_ENV`):** Unbekannte Env-Werte, fehlende Isolated-Margin-Bestätigung oder erkannte Fremd-Bots blockieren `AUTO_LIVE` sofort.
+5. **Sidecar-Isolation:** Der `BearPennantRadarService` ruft ausschließlich öffentliche Read-Only-Endpunkte (`getKlines`, `getTickerBbo`) auf.
+6. **Bug-zu-Test-Gesetz:** Jeder gefundene Bug (z. B. `LTCUSDT` Limit-Fill vor Post-Close-Invalidation) erhält sofort einen deterministischen Regressionstest in `tests/`.
+7. **Multi-Theme UI-Parität:** Neue UI-Elemente müssen sowohl in allen Dark-Themes als auch im hellen **`Paper`-Theme** (`src/styles/themes.css`) kontraststark lesbar sein; Chart-Wechsel setzen `rightPriceScale.autoScale = true` zurück.
+
+---
+
+## 3. Pflicht-Verifikation vor jedem Push & Deploy
+
+```bash
+npm run lint     # tsc --noEmit (0 Fehler)
+npm test         # komplette Zero-Upsie & Radar Test-Suite (alle Tests grün)
+npm run build    # Vite Produktions-Build (0 Fehler)
+```
+
+Für das Deployment auf dem Hetzner-VPS (`/opt/apex-v7`) das abgesicherte Skript mit automatischem SQLite-Backup, Health-Check und Rollback nutzen:
+
+```bash
+./scripts/deploy.sh
+```
+
+---
+
+## 4. ADR-Log: Verworfene Ideen & „Warum NICHT?“ (Anti-Overfitting-Gedächtnis)
+
+Neue Strategie- oder Exit-Ideen dürfen **erst nach positivem Nachweis im echten 23-Monats-Full-Stack-Backtest (Train + Out-of-Sample, echte 15m-Kerzen & 8h-Funding, `TOUGH`-Slippage)** eingebaut werden.
+
+| Datum | Geprüfte Idee | Empirisches Ergebnis | Entscheidung |
+| :--- | :--- | :--- | :--- |
+| **2026-12-01** | **Time-Decay / `STALE_36H` & passiver SL-Decay (`-1.0R → -0.5R`)** | `STALE_36H` zerstört `-16,8R` unconstrained; SL-Decay bei `48h` negativ (`-0,51R`, `t = -0,14`, OOS `-0,12R`); bei `36h` Rauschen (`t = +0,37`, 86 % Slot-Timing-Lotterie). | **Verworfen** — unverändert lassen. |
+| **2026-12-01** | **E1 One-Way Pyramiding** | Erhöht Korrelations-/Drawdown-Risiko ohne stabilen OOS-Mehrwert. | **Verworfen** — 1 Position pro Symbol bleibt hart. |
+| **2026-12-04** | **Bedingter Time-Stop („Gewinner nach `120h`/`140h` weiterlaufen lassen“)** | 23M Full-Stack (`$700`, `TOUGH`, `GUARD-2`): `V0_HARD` (`$2.119`, `+78,2 %/y`, DD `12,4 %`, Calmar `6,32`) schlägt alle freien Varianten (`V1_TRAIL_BE`: `$1.920`, `V3_UPNL>0`: `$1.829`, `V7_NO_TS`: `$1.728`). Nur `V5_TIGHTEN_0.8R` minimal drüber (`$2.175`, `+2,5R` auf 23M, aber in Train 2025 schwächer, kein Plateau bei `1.0R`, bricht 7d-Bybit-Fenster). | **Verworfen** — fixer `120h`/`140h` Time-Stop (`V0_HARD`) bleibt Standard. |
+| **2026-12-04** | **Pre-Entry `INVALIDATED_UPPER` vor Limit-Fill-Prüfung im Radar** | Fälschliches Verwerfen bereits intrabar gefüllter Retest-Limits (z. B. `LTCUSDT` `+2,93R`). | **Gefixt (`ff6ebd3`)** — Limit-Fill-Check immer vor Post-Close-Invalidation. |
