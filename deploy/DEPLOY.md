@@ -133,3 +133,23 @@ sqlite3 /opt/apex-v7/data/apex_v7.sqlite ".backup '/opt/apex-v7/data/apex_v7_bac
 ```
 
 *(Falls du lieber ohne Docker direkt mit Node.js `>= 22.18` (natives Type-Stripping) + `systemd` laufen willst, liegt eine fertige Unit-Datei unter `deploy/apex-v7.service` — stelle sicher, dass `npm run build` vorher gelaufen ist und der User `apex` Schreibrechte auf `/opt/apex-v7/data` besitzt.)*
+
+---
+
+## 6. Externes Uptime-Monitoring (UptimeRobot / Healthchecks.io)
+
+Da Apex v7 bewusst nur an `127.0.0.1:3000` bindet (kein offener Internet-Port), nutzt der Server einen eingebauten **Outbound-Heartbeat-Pinger** (IPv4-HTTPS):
+
+1. Bei **UptimeRobot** (Monitor-Typ **Heartbeat**, ab Solo/Pro) oder kostenlos bei **Healthchecks.io** einen neuen Check anlegen (Intervall z. B. `5 Min`, Grace `2 Min`) und die generierte Ping-URL kopieren.
+2. In `/opt/apex-v7/.env` eintragen:
+   ```dotenv
+   HEARTBEAT_URL="https://heartbeat.uptimerobot.com/DEIN_TOKEN"
+   HEARTBEAT_INTERVAL_SEC="60"
+   ```
+   *(Für Healthchecks.io entsprechend `HEARTBEAT_URL="https://hc-ping.com/DEINE_UUID"`.)*
+3. Container neu starten:
+   ```bash
+   cd /opt/apex-v7 && docker compose up -d
+   ```
+4. Im Log prüfen: `docker compose logs apex-v7 | grep Heartbeat` → sollte `Heartbeat pinger enabled` anzeigen (der geheime Token-Pfad wird nie geloggt).
+

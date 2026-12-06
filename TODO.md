@@ -17,9 +17,9 @@
   - Konzept aus alter `alphaRadarEngine.ts` sauber als Read-Only-Radar-Tab in v7.1 integrieren (ohne Auto-Orders oder Verfälschung der `E1_PURE`/`S4B_XSEC`-Statistik).
   - Verwendet als harte Filter: **4h SuperTrend + ADX ≥ 20**, **20d Market Breadth (`EMA 480`)**, **`GUARD-2` Funding- & Max-SL-Check (`≤ 4.5%`)** sowie `R`-normierte Vorschau (`Entry`, `SL`, `TRAIL AKTIV`, `1.4R/1.6R` Chandelier).
   - Klick auf Radar-Kandidat öffnet direkt das **`TradeChartModal`** (inkl. `BTC`-Overlay & `TV-Chart`-Link) + optionaler `ntfy.sh`-Radar-Push.
-- [ ] **Externer Dead-Man's-Switch aktivieren (`HEALTHCHECKS_PING_URL`)**
-  - Watchdog-Hook in `/usr/local/bin/apex-watchdog.sh` auf dem VPS ist bereits vorinstalliert (sendet alle 5 Min nur bei `BOT_HEALTHY=1`).
-  - Kostenlosen 5-Minuten-Check (Grace: 10 Min) auf `healthchecks.io` anlegen und Ping-URL in `/opt/apex-v7/.env` bei `HEALTHCHECKS_PING_URL=` eintragen (0 offene Ports).
+- [ ] **Externer Dead-Man's-Switch aktivieren (`HEALTHCHECKS_PING_URL` oder `HEARTBEAT_URL`)**
+  - Zwei Optionen ohne offene Ports: entweder den Watchdog-Hook `/usr/local/bin/apex-watchdog.sh` (`HEALTHCHECKS_PING_URL=`) oder den eingebauten Node-Pinger (`HEARTBEAT_URL=` + `HEARTBEAT_INTERVAL_SEC=60`) in `/opt/apex-v7/.env` nutzen.
+  - Kostenlosen 5-Minuten-Check (Grace: 10 Min) auf `healthchecks.io` (oder UptimeRobot Heartbeat) anlegen und Ping-URL in `/opt/apex-v7/.env` eintragen.
 - [ ] **Go-Live-Vorbereitung (ca. \$700 Startkapital)**
   - Nach ausreichender Demo-Laufzeit: Mainnet-API-Key (mit IP-Whitelist `65.109.174.175`, Isolated Margin, One-Way Mode) anlegen, `.env` auf `BYBIT_ENV=MAINNET` umstellen, `CPPI` (`OFF` vs. `STD`) und Risk/Slot (`0.75%`–`1.0%`) final festlegen.
 
@@ -33,6 +33,7 @@
 
 ## 4. Erledigt (Verlauf)
 
+- [x] **2026-12-06** — **Outbound Heartbeat-Pinger (`HEARTBEAT_URL`, UptimeRobot / Healthchecks.io)**: Eingebauter IPv4-HTTPS-Pinger (`src/server/execution/heartbeatPinger.ts`, verdrahtet in `server.ts`, `.env.example`, `deploy/DEPLOY.md` + 4 Unit-Tests in `tests/heartbeatPinger.test.ts`), token-sicher im Log und ohne offenen Inbound-Port.
 - [x] **2026-12-05** — **Clean-Engineering-Infrastruktur (`AGENTS.md`, GitHub Actions CI & Zero-Upsie `scripts/deploy.sh`)**: Repo-internes `AGENTS.md` (Architektur, Orakel-Invarianten `INV_01..INV_10`, ADR-Log verworfener Ideen), automatische CI-Pipeline (`.github/workflows/ci.yml` für Typecheck, Test-Suite & Build auf Node 22) sowie `scripts/deploy.sh` (WAL-sicheres `VACUUM INTO`-SQLite-Backup + Health-Check + Auto-Rollback) eingerichtet.
 - [x] **2026-12-04** — **Bear-Pennant Radar Live-Chart, 30d-Rückblick & Lifecycle-Fix (`2420ad0`, `1339ffc`, `ff6ebd3`)**: Interaktiver `lightweight-charts` Live-Chart (inkl. Wimpel-Trendlinien, Outcome-Marker, `Setup-Fokus`, `autoScale`-Reset & Signal-Snapshot-Toggle), 30d-Rückblick mit 120d-Daily-Warmup & paginierter 30m-Historie, Fix für Limit-Fill-vor-Upper-Invalidation (`LTCUSDT` `+2,93R`) sowie `Paper`-Theme-Kontrast-Feinschliff.
 - [x] **2026-12-04** — **Quant Research abgeschlossen & verworfen („Bedingter Time-Stop >120h/140h“)**: 23M Full-Stack-Vergleich (`$700`, `TOUGH`, `GUARD-2`, 10 Varianten) — fixer `V0_HARD` (`$2.119`, `+78,2 %/y`, DD `12,4 %`, Calmar `6,32`) schlägt alle freien Varianten (`$1.728–$2.006`); bewusste Beibehaltung in `AGENTS.md` dokumentiert.

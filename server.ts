@@ -23,6 +23,7 @@ import {
 import { SqliteStoreV7 } from './src/server/db/sqliteStoreV7.ts';
 import { BybitV5Client } from './src/server/execution/bybitV5Client.ts';
 import { ExecutionEngineV7 } from './src/server/execution/executionEngineV7.ts';
+import { HeartbeatPinger } from './src/server/execution/heartbeatPinger.ts';
 import { hasPathTraversal } from './src/server/execution/ownerPinAuth.ts';
 import { ReconcilerWatchdog, sendNtfyNotification } from './src/server/execution/reconcilerWatchdog.ts';
 import { BearPennantRadarService } from './src/server/radar/bearPennantRadar.ts';
@@ -47,6 +48,7 @@ export interface ApexV7ServerInstance {
   engine: ExecutionEngineV7;
   watchdog: ReconcilerWatchdog;
   radar: BearPennantRadarService;
+  heartbeat: HeartbeatPinger;
   getConfig: () => RuntimeConfig;
   setConfig: (next: RuntimeConfig) => void;
   start: (port?: number) => Promise<Server>;
@@ -160,6 +162,10 @@ export async function createApexV7Server(
     env,
     onAlert: sendNtfyNotification,
   });
+  const heartbeat = new HeartbeatPinger({
+    url: env.HEARTBEAT_URL,
+    intervalSec: env.HEARTBEAT_INTERVAL_SEC,
+  });
 
   const app = express();
   app.disable('x-powered-by');
@@ -259,6 +265,7 @@ export async function createApexV7Server(
           });
         },
       });
+      heartbeat.start();
     }
 
     if (options.runInitialScan ?? env.RUN_INITIAL_SCAN === 'true') {
@@ -281,6 +288,7 @@ export async function createApexV7Server(
   };
 
   const shutdown = async (): Promise<void> => {
+    heartbeat.stop();
     watchdog.stop();
     if (viteCloser) {
       await viteCloser();
@@ -294,7 +302,7 @@ export async function createApexV7Server(
     store.close();
   };
 
-  return { app, store, client, engine, watchdog, radar, getConfig, setConfig, start, shutdown };
+  return { app, store, client, engine, watchdog, radar, heartbeat, getConfig, setConfig, start, shutdown };
 }
 
 const isDirectExecution =
