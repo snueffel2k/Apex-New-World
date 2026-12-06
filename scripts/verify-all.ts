@@ -1,13 +1,21 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { assertOpsecHygiene } from '../src/server/verification/opsecHygiene.ts';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 
 function collectTsFiles(dir: string, acc: string[] = []): string[] {
   if (!fs.existsSync(dir)) return acc;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.git') continue;
+    if (
+      entry.name === 'node_modules' ||
+      entry.name === 'dist' ||
+      entry.name === '.git' ||
+      entry.name === '.agents'
+    ) {
+      continue;
+    }
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       collectTsFiles(full, acc);
@@ -64,9 +72,12 @@ function main(): void {
   console.log(' APEX v7.0 ZERO-UPSIE 5-GATE VERIFICATION SUITE (`verify:all`)');
   console.log('====================================================================');
 
-  console.log('\n▶ [0/5] Portability & Standalone Repository Check (0 external paths)');
+  console.log('\n▶ [0/5] Portability, Standalone & OpSec Hygiene Check (0 external paths, 0 secrets)');
   assertPortableRepoNoExternalPaths();
-  console.log('  ✓ Clean (100% standalone & portable)');
+  const opsec = assertOpsecHygiene(ROOT_DIR);
+  console.log(
+    `  ✓ Clean (100% standalone, portable & OpSec-safe across ${opsec.scannedFiles} files via ${opsec.source})`
+  );
 
   runStep('[1/5] Strict TypeScript Contract Check (`tsc --noEmit`)', 'npm', ['run', 'lint']);
   runStep(
