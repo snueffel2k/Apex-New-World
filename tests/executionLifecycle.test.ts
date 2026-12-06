@@ -19,6 +19,8 @@ import {
   sendNtfyNotification,
 } from '../src/server/execution/reconcilerWatchdog.ts';
 import { ONE_HOUR_MS } from '../src/server/quant/pureSensorV7.ts';
+import { BybitV5DigitalTwin } from '../src/server/verification/bybitV5DigitalTwin.ts';
+import { FormalInvariantOracle } from '../src/server/verification/invariantOracle.ts';
 import type {
   BreadthSnapshot,
   BybitInstrumentSpec,
@@ -948,3 +950,497 @@ test('BBO Maker-Clamp improves entry without chasing, enforces Drift Guard, and 
   assert.equal(dup.placed, false);
   store.close();
 });
+
+test('P0-01 Regression: Concurrent reconcileAutoLive + placeOneShotPostOnlyEntry prevents stale-snapshot CANCELLED and reverse instant-fill false foreignBotDetected', async () => {
+  const t0 = Date.UTC(2026, 10, 27, 14, 0, 5);
+  const twin = new BybitV5DigitalTwin({
+    initialEquityUsd: 10_000,
+    nowMs: t0,
+    postOnlyQueueCrossBps: 3,
+  });
+  twin.setPriceQuote('BTCUSDT', 90_000, 90_000);
+  twin.setPriceQuote('ETHUSDT', 3_000, 3_000);
+
+  const store = new SqliteStoreV7(':memory:');
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
+    bybitEnvironment: 'DEMO',
+    entryOrderType: 'POST_ONLY',
+    riskPct: 1.0,
+  };
+
+  // Instrument transport with controllable barriers to deterministically trigger BOTH race directions!
+  const baseTransport = twin.createTransport();
+  const gates: {
+    holdBulkOpenOrders?: () => void;
+    bulkOpenOrdersStarted?: () => void;
+    holdPostIocVerify?: () => void;
+    postIocCreateDone?: () => void;
+  } = {};
+  let interceptBulkOpenOrdersOnce = false;
+  let interceptIocVerifyOnce = false;
+
+  const racingTransport: BybitTransport = async (req: BybitHttpRequest) => {
+    const url = new URL(req.url);
+    // Barrier A (Forward race): pause reconcileAutoLive's bulk GET /v5/order/realtime AFTER fetching []
+    if (
+      interceptBulkOpenOrdersOnce &&
+      url.pathname === '/v5/order/realtime' &&
+      !url.searchParams.get('orderLinkId') &&
+      url.searchParams.get('orderFilter') === 'Order'
+    ) {
+      interceptBulkOpenOrdersOnce = false;
+      const res = await baseTransport(req); // Returns [] BEFORE placeOneShotPostOnlyEntry runs!
+      gates.bulkOpenOrdersStarted?.();
+      await new Promise<void>((resolve) => {
+        gates.holdBulkOpenOrders = resolve;
+      });
+      return res;
+    }
+
+    // Barrier B (Reverse race): pause placeOneShotEntry(IOC_LIMIT) AFTER /v5/order/create filled on Twin,
+    // right before insertOrderAndClearIntent commits to SQLite!
+    if (
+      interceptIocVerifyOnce &&
+      url.pathname === '/v5/order/realtime' &&
+      url.searchParams.get('openOnly') === '1' &&
+      url.searchParams.get('symbol') === 'ETHUSDT'
+    ) {
+      interceptIocVerifyOnce = false;
+      gates.postIocCreateDone?.();
+      await new Promise<void>((resolve) => {
+        gates.holdPostIocVerify = resolve;
+      });
+    }
+
+    return baseTransport(req);
+  };
+
+  const client = new BybitV5Client({
+    apiKey: twin.apiKey,
+    apiSecret: twin.apiSecret,
+    environment: 'DEMO',
+    transport: racingTransport,
+    nowFn: () => twin.nowMs,
+    retryDelayMs: 0,
+  });
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+  const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+  const oracle = new FormalInvariantOracle();
+
+  try {
+    // --- Direction A: Forward stale-snapshot race ---
+    interceptBulkOpenOrdersOnce = true;
+    const bulkStarted = new Promise<void>((resolve) => {
+      gates.bulkOpenOrdersStarted = resolve;
+    });
+    const reconcilePromise = watchdog.reconcileOnce({ nowMs: t0 });
+    await bulkStarted;
+
+    // While reconcileAutoLive is mid-flight with a stale [] openOrders snapshot, place BTCUSDT POST_ONLY!
+    const placedBtc = await engine.placeOneShotPostOnlyEntry({
+      signal: makeSignal({
+        id: `BTCUSDT_${t0 - 5_000}_H-BULL`,
+        symbol: 'BTCUSDT',
+        entryPrice: 90_000,
+        swing16SlPrice: 88_200,
+        slDistPct: 2.0,
+        entryTsMs: t0 - 5_000,
+      }),
+      equityUsd: 10_000,
+      nowMs: t0,
+      postOnlyVerifyDelayMs: 0,
+    });
+    assert.equal(placedBtc.placed, true);
+    assert.equal(store.getPendingOrders('AUTO_LIVE', 'DEMO').length, 1);
+
+    // Release reconcileAutoLive with its stale [] bulk snapshot -> MUST NOT cancel the live BTC order!
+    gates.holdBulkOpenOrders?.();
+    await reconcilePromise;
+
+    assert.equal(
+      store.getOrderByLinkId(placedBtc.order!.orderLinkId)?.status,
+      'PENDING_LIMIT',
+      'Stale bulk snapshot must NEVER cancel a concurrently placed live POST_ONLY order!'
+    );
+    assert.equal(watchdog.getCachedLiveSnapshot(60_000, t0)?.foreignBotDetected, false);
+    assert.deepEqual(
+      oracle.assertPostReconcileInvariants({ twin, store, watchdog, config, initialEquityUsd: 10_000 }),
+      []
+    );
+
+    // --- Direction B: Reverse instant-fill placement-intent barrier race ---
+    interceptIocVerifyOnce = true;
+    const iocFilledOnTwin = new Promise<void>((resolve) => {
+      gates.postIocCreateDone = resolve;
+    });
+    const ethPlacePromise = engine.placeOneShotEntry({
+      signal: makeSignal({
+        id: `ETHUSDT_${t0 - 5_000}_H-BULL`,
+        symbol: 'ETHUSDT',
+        entryPrice: 3_000,
+        swing16SlPrice: 2_940,
+        slDistPct: 2.0,
+        entryTsMs: t0 - 5_000,
+      }),
+      equityUsd: 10_000,
+      nowMs: t0 + 1_000,
+      entryOrderType: 'IOC_LIMIT',
+      postOnlyVerifyDelayMs: 0,
+    });
+
+    await iocFilledOnTwin;
+    // At this exact instant: ETHUSDT is ALREADY OPEN on Bybit Twin, but NOT YET in SQLite `orders`!
+    assert.equal(twin.positions.has('ETHUSDT'), true, 'ETHUSDT filled immediately on Twin');
+    assert.equal(
+      store.getPlacementIntents('AUTO_LIVE', 'DEMO').some((i) => i.symbol === 'ETHUSDT'),
+      true,
+      'Placement intent barrier must be persisted in SQLite prior to insertOrder'
+    );
+
+    // Run reconcileAutoLive right inside this race window -> MUST NOT false-flag foreignBotDetected!
+    twin.nowMs = t0 + 2_000;
+    await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+    assert.equal(
+      watchdog.getCachedLiveSnapshot(60_000, twin.nowMs)?.foreignBotDetected,
+      false,
+      'Instant-fill reverse race must NOT self-lock AUTO_LIVE with foreignBotDetected=true!'
+    );
+
+    // Release placeOneShotEntry -> commits order & clears intent atomically
+    gates.holdPostIocVerify?.();
+    const placedEth = await ethPlacePromise;
+    assert.equal(placedEth.placed, true);
+    assert.equal(store.getPlacementIntents('AUTO_LIVE', 'DEMO').length, 0);
+
+    // Subsequent reconcile cleanly adopts ETHUSDT position with hardware stop and 0 violations
+    twin.nowMs = t0 + 5_000;
+    await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+    assert.equal(store.getOpenPositions('AUTO_LIVE', 'DEMO').length, 1);
+    assert.equal(store.getOpenPositions('AUTO_LIVE', 'DEMO')[0].symbol, 'ETHUSDT');
+    assert.deepEqual(
+      oracle.assertPostReconcileInvariants({ twin, store, watchdog, config, initialEquityUsd: 10_000 }),
+      []
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('P0-02 Regression: Filled+closed order with 120s closed-pnl lag books fallback accounting (never CANCELLED), and HTTP 500 keeps PENDING_LIMIT safely', async () => {
+  // --- Path A: closedPnlSettlementDelayMs = 120_000 (> 65s grace) ---
+  {
+    const t0 = Date.UTC(2026, 10, 27, 16, 0, 5);
+    const twin = new BybitV5DigitalTwin({
+      initialEquityUsd: 10_000,
+      nowMs: t0,
+      closedPnlSettlementDelayMs: 120_000,
+      postOnlyQueueCrossBps: 2,
+    });
+    twin.setPriceQuote('BTCUSDT', 90_000, 90_000);
+
+    const store = new SqliteStoreV7(':memory:');
+    const config: RuntimeConfig = {
+      ...DEFAULT_RUNTIME_CONFIG,
+      executionMode: 'AUTO_LIVE',
+      allowDevLiveTrading: true,
+      bybitEnvironment: 'DEMO',
+      entryOrderType: 'POST_ONLY',
+      riskPct: 1.0,
+    };
+    const client = new BybitV5Client({
+      apiKey: twin.apiKey,
+      apiSecret: twin.apiSecret,
+      environment: 'DEMO',
+      transport: twin.createTransport(),
+      nowFn: () => twin.nowMs,
+      retryDelayMs: 0,
+    });
+    const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+    const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+
+    try {
+      const placed = await engine.placeOneShotPostOnlyEntry({
+        signal: makeSignal({
+          id: `BTCUSDT_${t0 - 5_000}_H-BULL`,
+          symbol: 'BTCUSDT',
+          entryPrice: 90_000,
+          swing16SlPrice: 88_200,
+          slDistPct: 2.0,
+          entryTsMs: t0 - 5_000,
+        }),
+        equityUsd: 10_000,
+        nowMs: t0,
+        postOnlyVerifyDelayMs: 0,
+      });
+      assert.equal(placed.placed, true);
+
+      // Order fills at +5s AND immediately stops out at SL 88,200 at +10s BEFORE reconciler sees livePos!
+      twin.nowMs = t0 + 5_000;
+      twin.stepPriceTick('BTCUSDT', 89_950, 89_950);
+      assert.equal(twin.positions.has('BTCUSDT'), true);
+      twin.nowMs = t0 + 10_000;
+      twin.stepPriceTick('BTCUSDT', 88_150, 88_150);
+      assert.equal(twin.positions.has('BTCUSDT'), false, 'Position stopped out before reconcile');
+
+      // Reconcile 1 (+15s): inside 65s grace -> waits, stays PENDING_LIMIT (NOT CANCELLED!)
+      twin.nowMs = t0 + 15_000;
+      await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+      assert.equal(store.getOrderByLinkId(placed.order!.orderLinkId)?.status, 'PENDING_LIMIT');
+
+      // Reconcile 2 (+85s, > 65s grace, while closed-pnl is still delayed until +130s):
+      // MUST book filled+closed position with conservative fallback accounting (NEVER CANCELLED)!
+      twin.nowMs = t0 + 85_000;
+      const recFallback = await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+      assert.equal(recFallback.filledOrderIds.length, 1);
+      assert.equal(recFallback.closedPositionIds.length, 1);
+      assert.equal(store.getOrderByLinkId(placed.order!.orderLinkId)?.status, 'FILLED');
+
+      const closed = store.getClosedPositions(10, 'AUTO_LIVE', 'DEMO');
+      assert.equal(closed.length, 1);
+      assert.equal(closed[0].closeReason, 'BYBIT_HARDWARE_EXIT_FALLBACK');
+      assert.ok(
+        (closed[0].trueR ?? 0) <= -0.95,
+        `Expected conservative loss counted for SAFE-04 (-1R), got ${closed[0].trueR}R`
+      );
+      assert.equal(watchdog.getRuntimeDiagnostics().accountingFallbackCount, 1);
+    } finally {
+      store.close();
+    }
+  }
+
+  // --- Path B: Transient HTTP 500 on /v5/order/realtime (history) and /v5/position/closed-pnl ---
+  {
+    const t0 = Date.UTC(2026, 10, 27, 17, 0, 5);
+    const twin = new BybitV5DigitalTwin({
+      initialEquityUsd: 10_000,
+      nowMs: t0,
+      closedPnlSettlementDelayMs: 0,
+      postOnlyQueueCrossBps: 2,
+    });
+    twin.setPriceQuote('ETHUSDT', 3_000, 3_000);
+
+    const store = new SqliteStoreV7(':memory:');
+    const config: RuntimeConfig = {
+      ...DEFAULT_RUNTIME_CONFIG,
+      executionMode: 'AUTO_LIVE',
+      allowDevLiveTrading: true,
+      bybitEnvironment: 'DEMO',
+      entryOrderType: 'POST_ONLY',
+      riskPct: 1.0,
+    };
+
+    // Inject targeted HTTP 500 ONLY on openOnly=1 history call, then on /v5/position/closed-pnl
+    const baseTransport = twin.createTransport();
+    let failHistory500 = false;
+    let failClosedPnl500 = false;
+    const faultTransport: BybitTransport = async (req: BybitHttpRequest) => {
+      const url = new URL(req.url);
+      if (failHistory500 && url.pathname === '/v5/order/realtime' && url.searchParams.get('openOnly') === '1') {
+        failHistory500 = false;
+        return { statusCode: 500, body: 'Internal Server Error' };
+      }
+      if (failClosedPnl500 && url.pathname === '/v5/position/closed-pnl') {
+        failClosedPnl500 = false;
+        return { statusCode: 500, body: 'Internal Server Error' };
+      }
+      return baseTransport(req);
+    };
+
+    const client = new BybitV5Client({
+      apiKey: twin.apiKey,
+      apiSecret: twin.apiSecret,
+      environment: 'DEMO',
+      transport: faultTransport,
+      nowFn: () => twin.nowMs,
+      maxRetries: 1,
+      retryDelayMs: 0,
+    });
+    const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+    const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+    const oracle = new FormalInvariantOracle();
+
+    try {
+      const placed = await engine.placeOneShotPostOnlyEntry({
+        signal: makeSignal({
+          id: `ETHUSDT_${t0 - 5_000}_H-BULL`,
+          symbol: 'ETHUSDT',
+          entryPrice: 3_000,
+          swing16SlPrice: 2_940,
+          slDistPct: 2.0,
+          entryTsMs: t0 - 5_000,
+        }),
+        equityUsd: 10_000,
+        nowMs: t0,
+        postOnlyVerifyDelayMs: 0,
+      });
+      assert.equal(placed.placed, true);
+
+      // Fill and immediately stop out before reconcile
+      twin.nowMs = t0 + 5_000;
+      twin.stepPriceTick('ETHUSDT', 2_998, 2_998);
+      twin.nowMs = t0 + 10_000;
+      twin.stepPriceTick('ETHUSDT', 2_935, 2_935);
+      assert.equal(twin.positions.has('ETHUSDT'), false);
+
+      // Tick 1: HTTP 500 on openOnly=1 history fetch -> MUST keep PENDING_LIMIT (never CANCELLED!)
+      failHistory500 = true;
+      twin.nowMs = t0 + 15_000;
+      await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+      assert.equal(store.getOrderByLinkId(placed.order!.orderLinkId)?.status, 'PENDING_LIMIT');
+
+      // Tick 2: HTTP 500 on closed-pnl fetch -> MUST keep PENDING_LIMIT (never CANCELLED!)
+      failClosedPnl500 = true;
+      twin.nowMs = t0 + 20_000;
+      await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+      assert.equal(store.getOrderByLinkId(placed.order!.orderLinkId)?.status, 'PENDING_LIMIT');
+
+      // Tick 3: API recovers -> exact exchange closed-pnl booked with $0.00 drift!
+      twin.nowMs = t0 + 25_000;
+      const recOk = await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+      assert.equal(recOk.closedPositionIds.length, 1);
+      assert.equal(store.getOrderByLinkId(placed.order!.orderLinkId)?.status, 'FILLED');
+      assert.equal(watchdog.getRuntimeDiagnostics().accountingMatchedCount, 1);
+      assert.deepEqual(
+        oracle.assertPostReconcileInvariants({
+          twin,
+          store,
+          watchdog,
+          config,
+          initialEquityUsd: 10_000,
+          checkExactPnlConservation: true,
+        }),
+        []
+      );
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test('P0-03 Regression: 50%/50% Partial ReduceOnly Close keeps SQLite OPEN, retries after >=15s with unique attempt suffix, and settles exact PnL ($0 drift)', async () => {
+  const bar0Open = Date.UTC(2026, 10, 27, 13, 0, 0);
+  const t0 = Date.UTC(2026, 10, 27, 14, 0, 5);
+
+  for (const scenario of ['TIME_STOP', 'BAR_1H_CHANDELIER'] as const) {
+    const twin = new BybitV5DigitalTwin({
+      initialEquityUsd: 10_000,
+      nowMs: t0,
+      closedPnlSettlementDelayMs: 0,
+    });
+    twin.setPriceQuote('BTCUSDT', 90_000, 90_000);
+    // First Market reduceOnly closes only 50%; retry closes the remaining 100%!
+    twin.setReduceOnlyPartialFill(0.5, 1);
+
+    const store = new SqliteStoreV7(':memory:');
+    const config: RuntimeConfig = {
+      ...DEFAULT_RUNTIME_CONFIG,
+      executionMode: 'AUTO_LIVE',
+      allowDevLiveTrading: true,
+      bybitEnvironment: 'DEMO',
+      entryOrderType: 'IOC_LIMIT',
+      chandelierMode: scenario === 'BAR_1H_CHANDELIER' ? 'BAR_1H_MARK' : 'BYBIT_LASTPRICE_TICK',
+      riskPct: 1.0,
+    };
+    const client = new BybitV5Client({
+      apiKey: twin.apiKey,
+      apiSecret: twin.apiSecret,
+      environment: 'DEMO',
+      transport: twin.createTransport(),
+      nowFn: () => twin.nowMs,
+      retryDelayMs: 0,
+    });
+    const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+    const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+    const oracle = new FormalInvariantOracle();
+
+    try {
+      const placed = await engine.placeOneShotEntry({
+        signal: makeSignal({
+          id: `BTCUSDT_${bar0Open + ONE_HOUR_MS}_H-BULL`,
+          symbol: 'BTCUSDT',
+          entryPrice: 90_000,
+          swing16SlPrice: 88_200,
+          slDistPct: 2.0,
+          entryTsMs: bar0Open + ONE_HOUR_MS,
+        }),
+        equityUsd: 10_000,
+        nowMs: t0,
+        postOnlyVerifyDelayMs: 0,
+      });
+      assert.equal(placed.placed, true);
+
+      twin.nowMs = t0 + 10_000;
+      await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+      const initialSize = twin.positions.get('BTCUSDT')!.size;
+      assert.ok(initialSize > 0);
+
+      let bars1hMap: Map<string, readonly OhlcvBar[]> | undefined;
+      if (scenario === 'BAR_1H_CHANDELIER') {
+        const closedBars: OhlcvBar[] = [
+          { open_time: bar0Open, open: 89_900, high: 90_100, low: 89_800, close: 90_000, volume: 100 },
+          { open_time: bar0Open + ONE_HOUR_MS, open: 90_000, high: 95_400, low: 90_000, close: 92_000, volume: 300 },
+        ];
+        twin.setKlines('BTCUSDT', '60', closedBars);
+        twin.setPriceQuote('BTCUSDT', 92_000, 92_000);
+        twin.nowMs = bar0Open + 2 * ONE_HOUR_MS + 5_000;
+        bars1hMap = new Map([['BTCUSDT', closedBars]]);
+      } else {
+        twin.setPriceQuote('BTCUSDT', 91_500, 91_500);
+        twin.nowMs = t0 + 10_000 + 140 * ONE_HOUR_MS + 5_000;
+      }
+
+      // Tick 1: Attempt 1 closes 50% -> residual 50% remains OPEN on Bybit -> SQLite MUST STAY OPEN!
+      const rec1 = await watchdog.reconcileOnce({ nowMs: twin.nowMs, bars1hBySymbol: bars1hMap });
+      assert.equal(rec1.closedPositionIds.length, 0, `${scenario}: must NOT close SQLite on 50% partial fill!`);
+      assert.equal(store.getOpenPositions('AUTO_LIVE', 'DEMO').length, 1);
+      const residualSize = twin.positions.get('BTCUSDT')?.size ?? 0;
+      assert.ok(
+        residualSize > 0 && residualSize < initialSize,
+        `${scenario}: expected ~50% residual open on Twin, got ${residualSize}/${initialSize}`
+      );
+      assert.equal(watchdog.getRuntimeDiagnostics().pendingExitAccountingCount, 1);
+      assert.equal(watchdog.getCachedLiveSnapshot(60_000, twin.nowMs)?.foreignBotDetected, false);
+      assert.deepEqual(
+        oracle.assertPostReconcileInvariants({ twin, store, watchdog, config, initialEquityUsd: 10_000 }),
+        []
+      );
+
+      // Tick 2 (+5s, within 15s cooldown): must NOT clear pendingExitSinceByPos or false-flag foreignBot!
+      twin.nowMs += 5_000;
+      await watchdog.reconcileOnce({ nowMs: twin.nowMs, bars1hBySymbol: bars1hMap });
+      assert.equal(store.getOpenPositions('AUTO_LIVE', 'DEMO').length, 1);
+      assert.equal(watchdog.getRuntimeDiagnostics().pendingExitAccountingCount, 1);
+      assert.equal(watchdog.getCachedLiveSnapshot(60_000, twin.nowMs)?.foreignBotDetected, false);
+
+      // Tick 3 (+15s since Attempt 1): Attempt 2 sends unique _a2 reduceOnly for remaining 50% -> flat & exact PnL!
+      twin.nowMs += 11_000;
+      const rec3 = await watchdog.reconcileOnce({ nowMs: twin.nowMs, bars1hBySymbol: bars1hMap });
+      assert.equal(rec3.closedPositionIds.length, 1, `${scenario}: retry must close remaining 50% and settle SQLite`);
+      assert.equal(twin.positions.has('BTCUSDT'), false);
+      assert.equal(store.getOpenPositions('AUTO_LIVE', 'DEMO').length, 0);
+
+      // Verify two distinct reduceOnly orders were placed (unique attempt suffixes, no 110072 duplicate no-op!)
+      const reduceOnlyOrders = Array.from(twin.orders.values()).filter((o) => o.reduceOnly && o.stopOrderType === '');
+      assert.equal(reduceOnlyOrders.length, 2, `${scenario}: expected 2 distinct reduceOnly close orders`);
+      assert.notEqual(reduceOnlyOrders[0].orderLinkId, reduceOnlyOrders[1].orderLinkId);
+
+      assert.deepEqual(
+        oracle.assertPostReconcileInvariants({
+          twin,
+          store,
+          watchdog,
+          config,
+          initialEquityUsd: 10_000,
+          checkExactPnlConservation: true,
+        }),
+        []
+      );
+    } finally {
+      store.close();
+    }
+  }
+});
+

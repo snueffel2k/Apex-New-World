@@ -718,3 +718,52 @@ test('TOTP 2FA matches RFC 6238 SHA-1 test vectors, builds Google Authenticator 
   // Wrong code rejected
   assert.equal(verifyTotpCode('000000', generated, { nowMs }).valid, false);
 });
+
+test('P0-04 Regression: SqliteStoreV7 scoped kill-switch unlock NEVER wipes other environments or global emergency halt (INV_09)', () => {
+  const store = new SqliteStoreV7(':memory:');
+  try {
+    const t0 = 1_764_000_000_000;
+    store.setKillSwitchState(true, 'MAINNET DD breach', t0, {
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'MAINNET',
+    });
+    store.setKillSwitchState(true, 'DEMO DD breach', t0, {
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+    });
+    store.setKillSwitchState(true, 'SHADOW halt', t0, { mode: 'SHADOW' });
+
+    // Unlocking DEMO clears ONLY DEMO
+    store.setKillSwitchState(false, null, t0 + 1000, {
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+    });
+    assert.equal(store.getKillSwitchState('AUTO_LIVE', 'DEMO').halted, false);
+    assert.equal(store.getKillSwitchState('AUTO_LIVE', 'MAINNET').halted, true);
+    assert.equal(store.getKillSwitchState('SHADOW').halted, true);
+
+    // Setting global emergency kill-switch -> scoped SHADOW unlock must NOT clear global emergency halt!
+    store.setKillSwitchState(true, 'GLOBAL emergency halt', t0 + 2000);
+    store.setKillSwitchState(false, null, t0 + 3000, { mode: 'SHADOW' });
+    assert.equal(
+      store.getKillSwitchState().halted,
+      true,
+      'Non-global SHADOW unlock must NEVER clear global emergency kill_switch!'
+    );
+    assert.equal(
+      store.getKillSwitchState('SHADOW').halted,
+      true,
+      'SHADOW must remain halted while global emergency kill_switch is active'
+    );
+    assert.equal(store.getKillSwitchState('AUTO_LIVE', 'MAINNET').halted, true);
+
+    // Explicit global unlock (undefined scope) clears global + scoped halts cleanly
+    store.setKillSwitchState(false, null, t0 + 4000);
+    assert.equal(store.getKillSwitchState().halted, false);
+    assert.equal(store.getKillSwitchState('AUTO_LIVE', 'MAINNET').halted, false);
+    assert.equal(store.getKillSwitchState('SHADOW').halted, false);
+  } finally {
+    store.close();
+  }
+});
+

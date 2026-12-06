@@ -757,13 +757,19 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     }
 
     if (typeof body.safeModeHalted === 'boolean') {
+      const isGlobalScope = body.scope === 'GLOBAL';
+      const ksScope = isGlobalScope
+        ? undefined
+        : { mode: nextConfig.executionMode, bybitEnv: nextEnvScope };
       if (!body.safeModeHalted) {
         deps.store.resetPeakEquityUsd(null, nextConfig.executionMode, nextEnvScope);
         deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);
       }
       deps.store.setKillSwitchState(
         body.safeModeHalted,
-        body.safeModeHalted ? 'Halted via Owner Config' : null
+        body.safeModeHalted ? 'Halted via Owner Config' : null,
+        Date.now(),
+        ksScope
       );
     }
 
@@ -779,7 +785,12 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       halted?: unknown;
       reason?: unknown;
       resetCircuitBreaker?: unknown;
+      scope?: unknown;
     };
+    const isGlobalScope = body.scope === 'GLOBAL';
+    const ksScope = isGlobalScope
+      ? undefined
+      : { mode: config.executionMode, bybitEnv: envScope };
     const nextHalted = typeof body.halted === 'boolean' ? body.halted : !current.halted;
     const reason = nextHalted
       ? typeof body.reason === 'string' && body.reason.trim()
@@ -793,7 +804,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         deps.store.setCircuitBreakerResetAtMs(Date.now(), config.executionMode, envScope);
       }
     }
-    deps.store.setKillSwitchState(nextHalted, reason, Date.now());
+    deps.store.setKillSwitchState(nextHalted, reason, Date.now(), ksScope);
     res.json({
       ok: true,
       killSwitch: deps.store.getKillSwitchState(config.executionMode, envScope),

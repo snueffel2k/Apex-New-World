@@ -249,6 +249,15 @@ export class SqliteStoreV7 {
         geometry_json TEXT NOT NULL,
         ai_review_json TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS placement_intents (
+        symbol TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        bybit_env TEXT NOT NULL,
+        order_link_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (symbol, mode, bybit_env)
+      );
     `);
 
     // Idempotent column migration for existing SQLite databases created prior to bybit_env isolation
@@ -443,6 +452,89 @@ export class SqliteStoreV7 {
       order.fillPrice,
       order.cancelReason
     );
+  }
+
+  public upsertPlacementIntent(intent: {
+    symbol: string;
+    mode: ExecutionMode;
+    bybitEnv?: BybitEnvironment | 'ALL';
+    orderLinkId: string;
+    createdAtMs: number;
+  }): void {
+    const envCol = intent.mode === 'SHADOW' ? 'ALL' : (intent.bybitEnv ?? 'ALL');
+    const sym = intent.symbol.trim().toUpperCase();
+    this.db
+      .prepare(`
+        INSERT INTO placement_intents (symbol, mode, bybit_env, order_link_id, created_at_ms)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(symbol, mode, bybit_env) DO UPDATE SET
+          order_link_id = excluded.order_link_id,
+          created_at_ms = excluded.created_at_ms
+      `)
+      .run(sym, intent.mode, envCol, intent.orderLinkId, intent.createdAtMs);
+  }
+
+  public deletePlacementIntent(
+    symbol: string,
+    mode: ExecutionMode,
+    bybitEnv?: BybitEnvironment | 'ALL'
+  ): void {
+    const envCol = mode === 'SHADOW' ? 'ALL' : (bybitEnv ?? 'ALL');
+    const sym = symbol.trim().toUpperCase();
+    this.db
+      .prepare('DELETE FROM placement_intents WHERE symbol = ? AND mode = ? AND bybit_env = ?')
+      .run(sym, mode, envCol);
+  }
+
+  public getPlacementIntents(
+    mode?: ExecutionMode,
+    bybitEnv?: BybitEnvironment
+  ): Array<{
+    symbol: string;
+    mode: ExecutionMode;
+    bybitEnv: BybitEnvironment | 'ALL';
+    orderLinkId: string;
+    createdAtMs: number;
+  }> {
+    const envScope = this.normalizeEnvScope(mode, bybitEnv);
+    const rows =
+      mode && envScope
+        ? (this.db
+            .prepare(
+              'SELECT symbol, mode, bybit_env, order_link_id, created_at_ms FROM placement_intents WHERE mode = ? AND bybit_env = ? ORDER BY created_at_ms DESC'
+            )
+            .all(mode, envScope) as Array<Record<string, unknown>>)
+        : mode
+          ? (this.db
+              .prepare(
+                'SELECT symbol, mode, bybit_env, order_link_id, created_at_ms FROM placement_intents WHERE mode = ? ORDER BY created_at_ms DESC'
+              )
+              .all(mode) as Array<Record<string, unknown>>)
+          : (this.db
+              .prepare(
+                'SELECT symbol, mode, bybit_env, order_link_id, created_at_ms FROM placement_intents ORDER BY created_at_ms DESC'
+              )
+              .all() as Array<Record<string, unknown>>);
+
+    return rows.map((row) => {
+      const rawEnv = typeof row.bybit_env === 'string' ? row.bybit_env : 'ALL';
+      const parsedEnv: BybitEnvironment | 'ALL' =
+        rawEnv === 'DEMO' || rawEnv === 'TESTNET' || rawEnv === 'MAINNET' ? rawEnv : 'ALL';
+      return {
+        symbol: String(row.symbol),
+        mode: row.mode === 'AUTO_LIVE' ? 'AUTO_LIVE' : 'SHADOW',
+        bybitEnv: parsedEnv,
+        orderLinkId: String(row.order_link_id),
+        createdAtMs: Number(row.created_at_ms),
+      };
+    });
+  }
+
+  public insertOrderAndClearIntent(order: OrderRecord): void {
+    this.runInTransaction(() => {
+      this.insertOrder(order);
+      this.deletePlacementIntent(order.symbol, order.mode, order.bybitEnv);
+    });
   }
 
   public updateOrderStatus(params: {
@@ -1015,18 +1107,11 @@ export class SqliteStoreV7 {
     const state: KillSwitchState = { halted, reason, updatedAtMs };
     if (scope?.mode) {
       this.setKv(this.killSwitchKey(scope.mode, scope.bybitEnv), state, updatedAtMs);
-      if (!halted) {
-        // Also clear global manual halt when explicitly unlocking
-        const globalKs = this.getKv<KillSwitchState>('kill_switch');
-        if (globalKs?.halted) {
-          this.setKv('kill_switch', state, updatedAtMs);
-        }
-      }
       return;
     }
     this.setKv('kill_switch', state, updatedAtMs);
     if (!halted) {
-      // Unlocking manual global kill-switch also clears scoped halts cleanly
+      // Explicit global unlock clears global emergency halt and scoped halts cleanly
       for (const env of ['DEMO', 'TESTNET', 'MAINNET'] as const) {
         const k = `kill_switch_live_${env}`;
         if (this.getKv<KillSwitchState>(k)?.halted) {

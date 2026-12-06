@@ -55,55 +55,120 @@ export class FormalInvariantOracle {
     const pendingDbOrders = store.getPendingOrders('AUTO_LIVE', envScope);
     const closedDbPositions = store.getClosedPositions(10_000, 'AUTO_LIVE', envScope);
 
-    // INV-09: Verify zero cross-environment rows leaked into current envScope
+    // INV-09: Verify zero cross-environment rows (including unscoped 'ALL') leaked into AUTO_LIVE envScope
     for (const p of [...openDbPositions, ...closedDbPositions]) {
-      if (p.bybitEnv && p.bybitEnv !== 'ALL' && p.bybitEnv !== envScope) {
+      if (!p.bybitEnv || p.bybitEnv === 'ALL' || p.bybitEnv !== envScope) {
         push(
           'INV_09_ENV_STATE_CONTAMINATION',
-          `Position ${p.id} from env=${p.bybitEnv} leaked into active env=${envScope}!`
+          `AUTO_LIVE position ${p.id} has invalid/unscoped bybitEnv=${String(p.bybitEnv)} in active env=${envScope}!`
         );
       }
     }
     for (const o of pendingDbOrders) {
-      if (o.bybitEnv && o.bybitEnv !== 'ALL' && o.bybitEnv !== envScope) {
+      if (!o.bybitEnv || o.bybitEnv === 'ALL' || o.bybitEnv !== envScope) {
         push(
           'INV_09_ENV_STATE_CONTAMINATION',
-          `Order ${o.orderLinkId} from env=${o.bybitEnv} leaked into active env=${envScope}!`
+          `AUTO_LIVE order ${o.orderLinkId} has invalid/unscoped bybitEnv=${String(o.bybitEnv)} in active env=${envScope}!`
         );
       }
     }
 
-    // INV-01: Every live exchange position must have server-side stopLoss > 0 and be tracked in DB (OPEN pos or PENDING_LIMIT partial)
+    // INV-01: Every live exchange position must have server-side stopLoss > 0 and match tracked SQLite side/qty/slPrice parity
     for (const [sym, exPos] of twin.positions.entries()) {
       if (exPos.size <= 0) continue;
+      const spec = twin.instruments.get(sym);
+      const tickSize = spec?.tickSize && spec.tickSize > 0 ? spec.tickSize : 1e-8;
+      const qtyStep = spec?.qtyStep && spec.qtyStep > 0 ? spec.qtyStep : 1e-6;
+      const qtyTol = Math.max(qtyStep * 0.5, 1e-6);
+      const slParityTol = Math.max(2 * tickSize, 1e-6);
+      const expectedDbSide = exPos.side === 'Buy' ? 'LONG' : 'SHORT';
+
       if (exPos.stopLoss <= 0) {
         push(
           'INV_01_NAKED_EXCHANGE_POSITION',
           `Live position ${sym} (${exPos.side} ${exPos.size}) has NO server-side stopLoss on Bybit!`
         );
       }
-      const trackedOpen = openDbPositions.some((p) => p.symbol === sym);
-      const trackedPending = pendingDbOrders.some((o) => o.symbol === sym);
-      if (!trackedOpen && !trackedPending) {
+      const trackedOpenPos = openDbPositions.find((p) => p.symbol === sym);
+      const trackedPendingOrder = pendingDbOrders.find((o) => o.symbol === sym);
+      if (!trackedOpenPos && !trackedPendingOrder) {
         push(
           'INV_01_NAKED_EXCHANGE_POSITION',
           `Live position ${sym} (${exPos.side} ${exPos.size}) exists on Bybit but is UNTRACKED in SQLite!`
         );
+      } else if (trackedOpenPos) {
+        if (trackedOpenPos.side !== expectedDbSide) {
+          push(
+            'INV_01_NAKED_EXCHANGE_POSITION',
+            `Side mismatch on ${sym}: Bybit=${exPos.side} vs SQLite=${trackedOpenPos.side}!`
+          );
+        }
+        const activeForcedExit = watchdog.hasActiveForcedExit(trackedOpenPos.id);
+        if (exPos.size > trackedOpenPos.qty + qtyTol) {
+          push(
+            'INV_01_NAKED_EXCHANGE_POSITION',
+            `Qty overflow on ${sym}: Bybit size=${exPos.size} exceeds SQLite qty=${trackedOpenPos.qty}!`
+          );
+        } else if (!activeForcedExit && Math.abs(exPos.size - trackedOpenPos.qty) > qtyTol) {
+          push(
+            'INV_01_NAKED_EXCHANGE_POSITION',
+            `Qty drift on ${sym}: Bybit size=${exPos.size} vs SQLite qty=${trackedOpenPos.qty}!`
+          );
+        }
+        if (exPos.stopLoss > 0) {
+          const slWiderThanDb =
+            exPos.side === 'Buy'
+              ? exPos.stopLoss < trackedOpenPos.slPrice - slParityTol
+              : exPos.stopLoss > trackedOpenPos.slPrice + slParityTol;
+          if (
+            slWiderThanDb ||
+            (trackedOpenPos.hardwareStopVerified &&
+              Math.abs(exPos.stopLoss - trackedOpenPos.slPrice) > slParityTol)
+          ) {
+            push(
+              'INV_01_NAKED_EXCHANGE_POSITION',
+              `SL parity mismatch on ${sym}: Bybit stopLoss=${exPos.stopLoss} vs SQLite slPrice=${trackedOpenPos.slPrice}!`
+            );
+          }
+        }
+      } else if (trackedPendingOrder) {
+        if (trackedPendingOrder.side !== expectedDbSide) {
+          push(
+            'INV_01_NAKED_EXCHANGE_POSITION',
+            `Partial-fill side mismatch on ${sym}: Bybit=${exPos.side} vs pending order=${trackedPendingOrder.side}!`
+          );
+        }
+        if (exPos.size > trackedPendingOrder.qty + qtyTol) {
+          push(
+            'INV_01_NAKED_EXCHANGE_POSITION',
+            `Partial-fill qty overflow on ${sym}: Bybit size=${exPos.size} exceeds pending order qty=${trackedPendingOrder.qty}!`
+          );
+        }
+        if (
+          exPos.stopLoss > 0 &&
+          Math.abs(exPos.stopLoss - trackedPendingOrder.slPrice) > slParityTol
+        ) {
+          push(
+            'INV_01_NAKED_EXCHANGE_POSITION',
+            `Partial-fill SL parity mismatch on ${sym}: Bybit stopLoss=${exPos.stopLoss} vs pending order slPrice=${trackedPendingOrder.slPrice}!`
+          );
+        }
       }
 
-      // INV-04: Never widen stop-loss over a position's lifetime
+      // INV-04: Never widen stop-loss over a position's lifetime (tickSize-aware epsilon for low-priced coins like 1000PEPEUSDT!)
+      const slEps = Math.max(1e-12, Math.min(1e-6, tickSize * 0.25));
       const posKey = `${sym}_${exPos.openedAtMs}`;
       const prev = this.tightestSlByPosKey.get(posKey);
       if (exPos.stopLoss > 0) {
         if (prev && prev.side === exPos.side) {
           const widened =
             exPos.side === 'Buy'
-              ? exPos.stopLoss < prev.stopLoss - 1e-6
-              : exPos.stopLoss > prev.stopLoss + 1e-6;
+              ? exPos.stopLoss < prev.stopLoss - slEps
+              : exPos.stopLoss > prev.stopLoss + slEps;
           if (widened) {
             push(
               'INV_04_SL_WIDENED',
-              `Position ${sym} (${exPos.side}) widened SL from ${prev.stopLoss} to ${exPos.stopLoss}!`
+              `Position ${sym} (${exPos.side}) widened SL from ${prev.stopLoss} to ${exPos.stopLoss} (tickSize=${tickSize})!`
             );
           }
           const tighter =
@@ -134,7 +199,7 @@ export class FormalInvariantOracle {
       }
     }
 
-    // INV-03: Portfolio slot & directional bounds (global exchange + per-sleeve DB caps)
+    // INV-03: Portfolio slot, directional bounds & cross-sleeve symbol uniqueness
     const liveExPositions = Array.from(twin.positions.values()).filter((p) => p.size > 0);
     const livePosSymbols = new Set(liveExPositions.map((p) => p.symbol));
     const activeExEntryOrders = Array.from(twin.orders.values()).filter(
@@ -177,6 +242,24 @@ export class FormalInvariantOracle {
         'INV_03_SLOT_OR_DIRECTION_OVERFLOW',
         `Exchange active SHORT slots (${liveShortSlots}) exceeded effectiveMaxSameDir (${effectiveMaxSameDir})!`
       );
+    }
+
+    const activeSymbolCounts = new Map<string, number>();
+    for (const p of openDbPositions) {
+      const symKey = p.symbol.trim().toUpperCase();
+      activeSymbolCounts.set(symKey, (activeSymbolCounts.get(symKey) ?? 0) + 1);
+    }
+    for (const o of pendingDbOrders) {
+      const symKey = o.symbol.trim().toUpperCase();
+      activeSymbolCounts.set(symKey, (activeSymbolCounts.get(symKey) ?? 0) + 1);
+    }
+    for (const [symKey, count] of activeSymbolCounts.entries()) {
+      if (count > 1) {
+        push(
+          'INV_03_SLOT_OR_DIRECTION_OVERFLOW',
+          `Cross-sleeve symbol lock violated on ${symKey}: ${count} concurrent active DB positions/pending orders!`
+        );
+      }
     }
 
     const normalizeSleeve = (sleeve?: SleeveId): SleeveId =>

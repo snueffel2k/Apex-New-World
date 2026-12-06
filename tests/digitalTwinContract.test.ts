@@ -593,3 +593,213 @@ test('Gate 2 Regression: BAR_1H_MARK executes immediate reduceOnly Market close 
   );
   store.close();
 });
+
+test('P1-GAP-05 Regression: DigitalTwin openOnly=1 excludes active New orders, and FormalInvariantOracle catches INV_01 parity, INV_03 cross-sleeve symbol lock, INV_04 1000PEPEUSDT 1-tick widen, and INV_09 ALL on AUTO_LIVE', async () => {
+  const t0 = Date.UTC(2026, 10, 28, 12, 0, 5);
+  const pepeSpec = {
+    symbol: '1000PEPEUSDT',
+    minQty: 100,
+    qtyStep: 100,
+    tickSize: 0.000001,
+    minNotionalUsd: 5.5,
+    maxLeverage: 10,
+  };
+  const twin = new BybitV5DigitalTwin({
+    initialEquityUsd: 10_000,
+    nowMs: t0,
+    instruments: new Map([['1000PEPEUSDT', pepeSpec]]),
+  });
+  twin.setPriceQuote('1000PEPEUSDT', 0.01, 0.01);
+  twin.setPriceQuote('BTCUSDT', 90_000, 90_000);
+
+  const store = new SqliteStoreV7(':memory:');
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
+    bybitEnvironment: 'DEMO',
+    entryOrderType: 'POST_ONLY',
+    riskPct: 1.0,
+  };
+  const client = new BybitV5Client({
+    apiKey: twin.apiKey,
+    apiSecret: twin.apiSecret,
+    environment: 'DEMO',
+    transport: twin.createTransport(),
+    nowFn: () => twin.nowMs,
+    retryDelayMs: 0,
+  });
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+  const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+
+  try {
+    // 1. DigitalTwin openOnly=1 spec fidelity: active New order MUST be returned by openOnly=0 and NOT by openOnly=1!
+    const placed = await engine.placeOneShotPostOnlyEntry({
+      signal: makeTwinSignal({
+        symbol: '1000PEPEUSDT',
+        entryPrice: 0.01,
+        slPrice: 0.0098,
+        entryTsMs: t0 - 5_000,
+      }),
+      equityUsd: 10_000,
+      nowMs: t0,
+      postOnlyVerifyDelayMs: 0,
+    });
+    assert.equal(placed.placed, true);
+    const linkId = placed.order!.orderLinkId;
+
+    const activeRes = await client.getOpenOrders('1000PEPEUSDT', { openOnly: 0, orderLinkId: linkId });
+    assert.equal(activeRes.length, 1);
+    assert.equal(activeRes[0].orderStatus, 'New');
+
+    const histRes = await client.getOpenOrders('1000PEPEUSDT', { openOnly: 1, orderLinkId: linkId });
+    assert.equal(
+      histRes.length,
+      0,
+      'Bybit V5 DigitalTwin openOnly=1 must NEVER return active New orders!'
+    );
+
+    // Fill 1000PEPEUSDT and reconcile cleanly
+    twin.nowMs = t0 + 10_000;
+    twin.stepPriceTick('1000PEPEUSDT', 0.00999, 0.00999);
+    twin.nowMs = t0 + 20_000;
+    await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+
+    const oracle = new FormalInvariantOracle();
+    assert.deepEqual(
+      oracle.assertPostReconcileInvariants({ twin, store, watchdog, config, initialEquityUsd: 10_000 }),
+      []
+    );
+
+    // 2. INV_04 tickSize-aware detection: widen 1000PEPEUSDT SL by exact 1 tick (1e-6) -> MUST trigger INV_04_SL_WIDENED!
+    const pepePos = twin.positions.get('1000PEPEUSDT')!;
+    const origSl = pepePos.stopLoss;
+    pepePos.stopLoss = Number((origSl - 0.000001).toFixed(8));
+    const vInv04 = oracle.assertPostReconcileInvariants({
+      twin,
+      store,
+      watchdog,
+      config,
+      initialEquityUsd: 10_000,
+    });
+    assert.ok(
+      vInv04.some((v) => v.code === 'INV_04_SL_WIDENED'),
+      `Expected INV_04_SL_WIDENED on 1-tick (1e-6) 1000PEPEUSDT widen, got: ${JSON.stringify(vInv04)}`
+    );
+    pepePos.stopLoss = origSl; // restore
+
+    // 3. INV_01 parity checks: side mismatch, qty drift, and slPrice mismatch must all fire INV_01!
+    const origQty = pepePos.size;
+    pepePos.size = origQty + 200; // qty overflow
+    const vQty = new FormalInvariantOracle().assertPostReconcileInvariants({
+      twin,
+      store,
+      watchdog,
+      config,
+      initialEquityUsd: 10_000,
+    });
+    assert.ok(vQty.some((v) => v.code === 'INV_01_NAKED_EXCHANGE_POSITION' && /Qty overflow/.test(v.message)));
+    pepePos.size = origQty;
+
+    pepePos.side = 'Sell'; // side mismatch vs LONG in SQLite
+    const vSide = new FormalInvariantOracle().assertPostReconcileInvariants({
+      twin,
+      store,
+      watchdog,
+      config,
+      initialEquityUsd: 10_000,
+    });
+    assert.ok(vSide.some((v) => v.code === 'INV_01_NAKED_EXCHANGE_POSITION' && /Side mismatch/.test(v.message)));
+    pepePos.side = 'Buy';
+
+    pepePos.stopLoss = Number((origSl - 0.00001).toFixed(8)); // slPrice divergence
+    const vSlParity = new FormalInvariantOracle().assertPostReconcileInvariants({
+      twin,
+      store,
+      watchdog,
+      config,
+      initialEquityUsd: 10_000,
+    });
+    assert.ok(
+      vSlParity.some((v) => v.code === 'INV_01_NAKED_EXCHANGE_POSITION' && /SL parity mismatch/.test(v.message))
+    );
+    pepePos.stopLoss = origSl;
+
+    // 4. INV_03 cross-sleeve symbol lock: inserting an S4B_XSEC pending order on 1000PEPEUSDT while E1_PURE is OPEN must fire INV_03!
+    store.insertOrder({
+      id: 'ord_cross_sleeve_dup',
+      orderLinkId: 'v7-dup-s4b-pepe',
+      bybitOrderId: null,
+      signalId: 'sig_dup_pepe',
+      sleeve: 'S4B_XSEC',
+      symbol: '1000PEPEUSDT',
+      side: 'LONG',
+      qty: 1000,
+      limitPrice: 0.01,
+      slPrice: 0.0098,
+      trailingStopDist: 0.0003,
+      activationPrice: 0.0101,
+      riskUsd: 50,
+      slDistPct: 2.0,
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+      status: 'PENDING_LIMIT',
+      createdAtMs: twin.nowMs,
+      updatedAtMs: twin.nowMs,
+      filledAtMs: null,
+      fillPrice: null,
+      cancelReason: null,
+    });
+    const vInv03 = new FormalInvariantOracle().assertPostReconcileInvariants({
+      twin,
+      store,
+      watchdog,
+      config,
+      initialEquityUsd: 10_000,
+    });
+    assert.ok(
+      vInv03.some((v) => v.code === 'INV_03_SLOT_OR_DIRECTION_OVERFLOW' && /Cross-sleeve symbol lock/.test(v.message)),
+      `Expected INV_03 cross-sleeve symbol lock violation, got: ${JSON.stringify(vInv03)}`
+    );
+
+    // 5. INV_09 unscoped 'ALL' on AUTO_LIVE row must fire INV_09_ENV_STATE_CONTAMINATION!
+    store.insertOrder({
+      id: 'ord_unscoped_all',
+      orderLinkId: 'v7-unscoped-all-btc',
+      bybitOrderId: null,
+      signalId: 'sig_unscoped_btc',
+      sleeve: 'E1_PURE',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      qty: 0.01,
+      limitPrice: 90_000,
+      slPrice: 88_200,
+      trailingStopDist: 2520,
+      activationPrice: 90_720,
+      riskUsd: 18,
+      slDistPct: 2.0,
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'ALL',
+      status: 'PENDING_LIMIT',
+      createdAtMs: twin.nowMs,
+      updatedAtMs: twin.nowMs,
+      filledAtMs: null,
+      fillPrice: null,
+      cancelReason: null,
+    });
+    const vInv09 = new FormalInvariantOracle().assertPostReconcileInvariants({
+      twin,
+      store,
+      watchdog,
+      config,
+      initialEquityUsd: 10_000,
+    });
+    assert.ok(
+      vInv09.some((v) => v.code === 'INV_09_ENV_STATE_CONTAMINATION' && /bybitEnv=ALL/.test(v.message)),
+      `Expected INV_09_ENV_STATE_CONTAMINATION for AUTO_LIVE bybitEnv=ALL, got: ${JSON.stringify(vInv09)}`
+    );
+  } finally {
+    store.close();
+  }
+});
+

@@ -452,7 +452,11 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
       },
       body: JSON.stringify({ executionMode: 'SHADOW' }),
     });
-    assert.equal(srv.store.getKillSwitchState().halted, true, 'Mode switch must NOT clear active kill-switch');
+    assert.equal(
+      srv.store.getKillSwitchState('AUTO_LIVE', srv.getConfig().bybitEnvironment).halted,
+      true,
+      'Mode switch must NOT clear active AUTO_LIVE scoped kill-switch'
+    );
 
     // 8. POST /api/scan returns warnings & outcomes
     const scanRes = await fetch(`${baseUrl}/api/scan`, {
@@ -969,6 +973,92 @@ test('GET /api/attribution returns gateScorecard + 2-tier driftReport with mode/
     const shadowBody = (await shadowRes.json()) as { mode: string; gateScorecard: unknown[] };
     assert.equal(shadowBody.mode, 'SHADOW');
     assert.equal(shadowBody.gateScorecard.length, 0);
+  } finally {
+    await srv.shutdown();
+  }
+});
+
+test('P0-04 Regression: Scoped /api/kill-switch and /api/config unlocks NEVER wipe MAINNET or global emergency kill-switch (INV_09)', async () => {
+  const srv = await createApexV7Server({
+    dbPath: ':memory:',
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+    getOwnerPin: () => '12345678',
+    getVaultSecret: () => 'p0-04-test-vault-secret-32-chars!!',
+    env: { NODE_ENV: 'production', BYBIT_ENV: 'DEMO' },
+  });
+
+  const httpSrv = await srv.start(0);
+  const baseUrl = `http://127.0.0.1:${(httpSrv.address() as AddressInfo).port}`;
+  try {
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '12345678' }),
+    });
+    const cookiePair = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const nowMs = Date.now();
+    // Seed MAINNET 25% DD halt + DEMO halt + SHADOW halt
+    srv.store.setKillSwitchState(true, 'MAINNET 25% DD halt', nowMs, {
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'MAINNET',
+    });
+    srv.store.setKillSwitchState(true, 'DEMO halt', nowMs, {
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+    });
+    srv.store.setKillSwitchState(true, 'SHADOW halt', nowMs, { mode: 'SHADOW' });
+
+    // 1. Unlocking SHADOW via POST /api/kill-switch { halted: false } MUST NOT wipe MAINNET or DEMO!
+    const shadowUnlockKs = await fetch(`${baseUrl}/api/kill-switch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair, Origin: baseUrl },
+      body: JSON.stringify({ halted: false }),
+    });
+    assert.equal(shadowUnlockKs.status, 200);
+    assert.equal(srv.store.getKillSwitchState('SHADOW').halted, false);
+    assert.equal(
+      srv.store.getKillSwitchState('AUTO_LIVE', 'DEMO').halted,
+      true,
+      'SHADOW unlock must NOT wipe AUTO_LIVE DEMO kill-switch'
+    );
+    assert.equal(
+      srv.store.getKillSwitchState('AUTO_LIVE', 'MAINNET').halted,
+      true,
+      'SHADOW unlock must NOT wipe AUTO_LIVE MAINNET kill-switch'
+    );
+
+    // 2. Unlocking SHADOW via POST /api/config { safeModeHalted: false } MUST NOT wipe MAINNET or global emergency halt!
+    srv.store.setKillSwitchState(true, 'Global Emergency Kill-Switch', nowMs);
+    const shadowUnlockCfg = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair, Origin: baseUrl },
+      body: JSON.stringify({ safeModeHalted: false }),
+    });
+    assert.equal(shadowUnlockCfg.status, 200);
+    assert.equal(
+      srv.store.getKillSwitchState().halted,
+      true,
+      'Scoped /api/config unlock must NOT wipe global emergency kill-switch'
+    );
+    assert.equal(
+      srv.store.getKillSwitchState('AUTO_LIVE', 'MAINNET').halted,
+      true,
+      'Scoped /api/config unlock must NOT wipe MAINNET kill-switch'
+    );
+
+    // 3. Explicit scope: 'GLOBAL' unlock clears global emergency halt and scoped halts cleanly
+    const globalUnlock = await fetch(`${baseUrl}/api/kill-switch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair, Origin: baseUrl },
+      body: JSON.stringify({ halted: false, scope: 'GLOBAL' }),
+    });
+    assert.equal(globalUnlock.status, 200);
+    assert.equal(srv.store.getKillSwitchState().halted, false);
+    assert.equal(srv.store.getKillSwitchState('AUTO_LIVE', 'MAINNET').halted, false);
+    assert.equal(srv.store.getKillSwitchState('AUTO_LIVE', 'DEMO').halted, false);
   } finally {
     await srv.shutdown();
   }

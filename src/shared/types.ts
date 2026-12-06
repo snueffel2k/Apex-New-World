@@ -335,6 +335,7 @@ export interface ApiConfigUpdateRequest {
   htfSuperTrendFactor?: number;
   htfAdxThreshold?: number;
   safeModeHalted?: boolean;
+  scope?: 'SCOPED' | 'GLOBAL';
   resetCircuitBreaker?: boolean;
   resetPeakEquity?: boolean;
 }

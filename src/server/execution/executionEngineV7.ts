@@ -1603,6 +1603,12 @@ export class ExecutionEngineV7 {
         };
       };
 
+      const clearLiveIntentIfAny = () => {
+        if (config.executionMode === 'AUTO_LIVE') {
+          this.store.deletePlacementIntent(signal.symbol, 'AUTO_LIVE', config.bybitEnvironment);
+        }
+      };
+
       if (config.executionMode === 'AUTO_LIVE') {
         if (orderStyle === 'IOC_LIMIT') {
           let bboBid: number | undefined;
@@ -1657,6 +1663,16 @@ export class ExecutionEngineV7 {
           await ensureIsolatedMarginFailClosed(this.client, signal.symbol, finalLeverage);
           await this.client.setLeverage(signal.symbol, finalLeverage);
 
+          // P0-01 Intent/Placement Barrier: persist symbol intent BEFORE exchange request so concurrent
+          // reconcileAutoLive never false-flags an instant fill as an unknown foreign-bot position!
+          this.store.upsertPlacementIntent({
+            symbol: signal.symbol,
+            mode: 'AUTO_LIVE',
+            bybitEnv: config.bybitEnvironment,
+            orderLinkId: activeOrderLinkId,
+            createdAtMs: nowMs,
+          });
+
           try {
             const placed = await this.client.placeEntryOrder({
               symbol: signal.symbol,
@@ -1671,17 +1687,30 @@ export class ExecutionEngineV7 {
             bybitOrderId = placed.orderId || null;
           } catch (err) {
             if (err instanceof BybitApiError && err.retCode === 110072) {
-              const existingOnExchange = await this.client.getOpenOrders(signal.symbol, {
-                openOnly: 1,
-                orderLinkId: activeOrderLinkId,
-              });
-              const matched = existingOnExchange.find((o) => o.orderLinkId === activeOrderLinkId);
+              const existingActive = await this.client
+                .getOpenOrders(signal.symbol, {
+                  openOnly: 0,
+                  orderLinkId: activeOrderLinkId,
+                })
+                .catch(() => []);
+              const matched =
+                existingActive.find((o) => o.orderLinkId === activeOrderLinkId) ??
+                (
+                  await this.client.getOpenOrders(signal.symbol, {
+                    openOnly: 1,
+                    orderLinkId: activeOrderLinkId,
+                  })
+                ).find((o) => o.orderLinkId === activeOrderLinkId);
               if (matched) {
                 bybitOrderId = matched.orderId || null;
               } else {
+                clearLiveIntentIfAny();
                 throw err;
               }
             } else {
+              if (err instanceof BybitApiError) {
+                clearLiveIntentIfAny();
+              }
               throw err;
             }
           }
@@ -1704,6 +1733,7 @@ export class ExecutionEngineV7 {
               statusItem.cumExecQty <= 0 &&
               (statusItem.orderStatus === 'Cancelled' || statusItem.orderStatus === 'Rejected')
             ) {
+              clearLiveIntentIfAny();
               const reasonCode = statusItem.rejectReason || 'IOC_UNFILLED_WITHIN_SLIPPAGE_CAP';
               return {
                 signalId: signal.id,
@@ -1737,6 +1767,7 @@ export class ExecutionEngineV7 {
                   extraMakerTicks: attempt,
                 });
                 if (!clamped.ok) {
+                  clearLiveIntentIfAny();
                   return {
                     signalId: signal.id,
                     sleeve,
@@ -1754,6 +1785,7 @@ export class ExecutionEngineV7 {
 
             const sized = recomputeCappedSizing(limitPrice);
             if (!sized.ok) {
+              clearLiveIntentIfAny();
               return {
                 signalId: signal.id,
                 sleeve,
@@ -1784,6 +1816,15 @@ export class ExecutionEngineV7 {
                 ? buildV7OrderLinkId(linkPrefix)
                 : buildV7OrderLinkId(`${linkPrefix}_r${attempt}`);
 
+            // P0-01 Intent/Placement Barrier before exchange call
+            this.store.upsertPlacementIntent({
+              symbol: signal.symbol,
+              mode: 'AUTO_LIVE',
+              bybitEnv: config.bybitEnvironment,
+              orderLinkId: activeOrderLinkId,
+              createdAtMs: nowMs,
+            });
+
             try {
               const placed = await this.client.placePostOnlyLimitOrder({
                 symbol: signal.symbol,
@@ -1812,9 +1853,13 @@ export class ExecutionEngineV7 {
                 if (matched) {
                   bybitOrderId = matched.orderId || null;
                 } else {
+                  clearLiveIntentIfAny();
                   throw err;
                 }
               } else {
+                if (err instanceof BybitApiError) {
+                  clearLiveIntentIfAny();
+                }
                 throw err;
               }
             }
@@ -1844,6 +1889,7 @@ export class ExecutionEngineV7 {
                   postOnlyRejected = true;
                 } else {
                   // Immediate exchange rejection (e.g. EC_InsufficientBalance) -> do NOT insert ghost PENDING_LIMIT!
+                  clearLiveIntentIfAny();
                   return {
                     signalId: signal.id,
                     sleeve,
@@ -1863,6 +1909,7 @@ export class ExecutionEngineV7 {
             }
 
             if (attempt === maxPostOnlyAttempts - 1) {
+              clearLiveIntentIfAny();
               return {
                 signalId: signal.id,
                 sleeve,
@@ -1927,7 +1974,7 @@ export class ExecutionEngineV7 {
         cancelReason: null,
       };
 
-      this.store.insertOrder(order);
+      this.store.insertOrderAndClearIntent(order);
 
       return {
         signalId: signal.id,

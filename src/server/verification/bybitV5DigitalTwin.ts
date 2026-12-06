@@ -90,7 +90,7 @@ export interface TwinFundingRecord {
 export interface TwinFaultRule {
   endpoint?: string;
   symbol?: string;
-  kind: 'SOCKET_TIMEOUT' | 'POST_CREATE_SOCKET_DROP' | 'HTTP_503' | 'HTTP_429' | 'RET_10006_RATELIMIT';
+  kind: 'SOCKET_TIMEOUT' | 'POST_CREATE_SOCKET_DROP' | 'HTTP_500' | 'HTTP_503' | 'HTTP_429' | 'RET_10006_RATELIMIT';
   remainingTriggers: number;
 }
 
@@ -111,6 +111,8 @@ export interface BybitV5DigitalTwinOptions {
   postOnlyQueueCrossBps?: number;
   spreadBps?: number;
   partialFillFraction?: number | null;
+  partialReduceOnlyFillFraction?: number | null;
+  partialReduceOnlyRemainingTriggers?: number | null;
   nowMs?: number;
   instruments?: ReadonlyMap<string, BybitInstrumentSpec>;
 }
@@ -173,6 +175,8 @@ export class BybitV5DigitalTwin {
   public postOnlyQueueCrossBps: number;
   public spreadBps: number;
   public partialFillFraction: number | null;
+  public partialReduceOnlyFillFraction: number | null;
+  public partialReduceOnlyRemainingTriggers: number | null;
 
   public readonly instruments = new Map<string, BybitInstrumentSpec>();
   public readonly quotes = new Map<string, TwinQuote>();
@@ -209,6 +213,8 @@ export class BybitV5DigitalTwin {
     this.postOnlyQueueCrossBps = opts.postOnlyQueueCrossBps ?? 3;
     this.spreadBps = opts.spreadBps ?? 2;
     this.partialFillFraction = opts.partialFillFraction ?? null;
+    this.partialReduceOnlyFillFraction = opts.partialReduceOnlyFillFraction ?? null;
+    this.partialReduceOnlyRemainingTriggers = opts.partialReduceOnlyRemainingTriggers ?? null;
 
     for (const sym of APEX_V7_UNIVERSE) {
       const base = opts.instruments?.get(sym) ?? BYBIT_INSTRUMENT_MIN_SPECS[sym];
@@ -238,6 +244,11 @@ export class BybitV5DigitalTwin {
 
   public injectFault(rule: TwinFaultRule): void {
     this.faults.push({ ...rule });
+  }
+
+  public setReduceOnlyPartialFill(fraction: number | null, maxTriggers: number | null = null): void {
+    this.partialReduceOnlyFillFraction = fraction;
+    this.partialReduceOnlyRemainingTriggers = maxTriggers;
   }
 
   public setDepositOrWithdrawal(deltaUsd: number): void {
@@ -758,6 +769,9 @@ export class BybitV5DigitalTwin {
         if (matchingFault.kind === 'SOCKET_TIMEOUT') {
           throw new Error(`Bybit IPv4 socket idle timeout on ${endpoint}`);
         }
+        if (matchingFault.kind === 'HTTP_500') {
+          return { statusCode: 500, body: 'Internal Server Error' };
+        }
         if (matchingFault.kind === 'HTTP_503') {
           return { statusCode: 503, body: 'Service Unavailable' };
         }
@@ -1169,7 +1183,7 @@ export class BybitV5DigitalTwin {
         o.orderStatus === 'PartiallyFilled' ||
         o.orderStatus === 'Untriggered';
       if (openOnly === 0) return isOpen;
-      if (openOnly === 1 || openOnly === 2) return !isOpen || Boolean(orderLinkId || orderId);
+      if (openOnly === 1 || openOnly === 2) return !isOpen;
       return isOpen;
     });
 
@@ -1339,7 +1353,30 @@ export class BybitV5DigitalTwin {
       const slipFrac = this.marketSlippageBps / 10_000;
       const rawExec = side === 'Buy' ? quote.ask1Price * (1 + slipFrac) : quote.bid1Price * (1 - slipFrac);
       const execPrice = roundStep(Math.max(tick, rawExec), tick);
-      this.executeOrderFill(internal, qty, execPrice, false);
+      let fillQty = qty;
+      if (
+        reduceOnly &&
+        this.partialReduceOnlyFillFraction !== null &&
+        this.partialReduceOnlyFillFraction > 0 &&
+        this.partialReduceOnlyFillFraction < 1 &&
+        (this.partialReduceOnlyRemainingTriggers === null ||
+          this.partialReduceOnlyRemainingTriggers > 0)
+      ) {
+        const partial = roundStep(qty * this.partialReduceOnlyFillFraction, spec.qtyStep);
+        if (partial >= spec.minQty && partial < qty) {
+          fillQty = partial;
+          if (this.partialReduceOnlyRemainingTriggers !== null) {
+            this.partialReduceOnlyRemainingTriggers--;
+          }
+        }
+      }
+      this.executeOrderFill(internal, fillQty, execPrice, false);
+      // Market orders are IOC on Bybit V5: unfilled remainder is cancelled immediately!
+      if (internal.leavesQty > 1e-9) {
+        internal.orderStatus = 'Cancelled';
+        internal.leavesQty = 0;
+        internal.updatedTime = this.nowMs;
+      }
     } else if (tif === 'PostOnly') {
       const wouldTake = side === 'Buy' ? price >= quote.ask1Price - 1e-12 : price <= quote.bid1Price + 1e-12;
       if (wouldTake) {
