@@ -56,6 +56,13 @@ export class FormalInvariantOracle {
     const closedDbPositions = store.getClosedPositions(10_000, 'AUTO_LIVE', envScope);
 
     // INV-09: Verify zero cross-environment rows (including unscoped 'ALL') leaked into AUTO_LIVE envScope
+    const unscoped = store.countUnscopedAutoLiveRows();
+    if (unscoped.orders > 0 || unscoped.positions > 0 || unscoped.phantoms > 0) {
+      push(
+        'INV_09_ENV_STATE_CONTAMINATION',
+        `Detected unscoped bybitEnv=ALL AUTO_LIVE rows in SQLite (orders=${unscoped.orders}, positions=${unscoped.positions}, phantoms=${unscoped.phantoms}) in active env=${envScope}!`
+      );
+    }
     for (const p of [...openDbPositions, ...closedDbPositions]) {
       if (!p.bybitEnv || p.bybitEnv === 'ALL' || p.bybitEnv !== envScope) {
         push(

@@ -762,31 +762,50 @@ test('P1-GAP-05 Regression: DigitalTwin openOnly=1 excludes active New orders, a
       `Expected INV_03 cross-sleeve symbol lock violation, got: ${JSON.stringify(vInv03)}`
     );
 
-    // 5. INV_09 unscoped 'ALL' on AUTO_LIVE row must fire INV_09_ENV_STATE_CONTAMINATION!
-    store.insertOrder({
-      id: 'ord_unscoped_all',
-      orderLinkId: 'v7-unscoped-all-btc',
-      bybitOrderId: null,
-      signalId: 'sig_unscoped_btc',
-      sleeve: 'E1_PURE',
-      symbol: 'BTCUSDT',
-      side: 'LONG',
-      qty: 0.01,
-      limitPrice: 90_000,
-      slPrice: 88_200,
-      trailingStopDist: 2520,
-      activationPrice: 90_720,
-      riskUsd: 18,
-      slDistPct: 2.0,
-      mode: 'AUTO_LIVE',
-      bybitEnv: 'ALL',
-      status: 'PENDING_LIMIT',
-      createdAtMs: twin.nowMs,
-      updatedAtMs: twin.nowMs,
-      filledAtMs: null,
-      fillPrice: null,
-      cancelReason: null,
-    });
+    // 5. INV_09 unscoped 'ALL' on AUTO_LIVE row must be rejected fail-closed by insertOrder AND caught by FormalInvariantOracle if present via legacy DB!
+    assert.throws(
+      () =>
+        store.insertOrder({
+          id: 'ord_unscoped_all',
+          orderLinkId: 'v7-unscoped-all-btc',
+          bybitOrderId: null,
+          signalId: 'sig_unscoped_btc',
+          sleeve: 'E1_PURE',
+          symbol: 'BTCUSDT',
+          side: 'LONG',
+          qty: 0.01,
+          limitPrice: 90_000,
+          slPrice: 88_200,
+          trailingStopDist: 2520,
+          activationPrice: 90_720,
+          riskUsd: 18,
+          slDistPct: 2.0,
+          mode: 'AUTO_LIVE',
+          bybitEnv: 'ALL',
+          status: 'PENDING_LIMIT',
+          createdAtMs: twin.nowMs,
+          updatedAtMs: twin.nowMs,
+          filledAtMs: null,
+          fillPrice: null,
+          cancelReason: null,
+        }),
+      /INV_09 fail-closed/
+    );
+    store.db
+      .prepare(
+        `INSERT INTO orders (
+          id, order_link_id, bybit_order_id, signal_id, sleeve, symbol, side,
+          qty, limit_price, sl_price, trailing_stop_dist, activation_price,
+          trail_r, activation_r, limit_ttl_ms, time_stop_hours,
+          risk_usd, sl_dist_pct, mode, bybit_env, status, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, NULL, ?, 'E1_PURE', 'BTCUSDT', 'LONG', 0.01, 90000, 88200, 2520, 90720, 1.4, 0.4, 2700000, 140, 18, 2.0, 'AUTO_LIVE', 'ALL', 'PENDING_LIMIT', ?, ?)`
+      )
+      .run('ord_unscoped_all', 'v7-unscoped-all-btc', 'sig_unscoped_btc', twin.nowMs, twin.nowMs);
+    assert.equal(
+      store.getPendingOrders('AUTO_LIVE', 'DEMO').some((o) => o.id === 'ord_unscoped_all'),
+      false,
+      'Legacy bybit_env=ALL row must NEVER leak into AUTO_LIVE DEMO query'
+    );
     const vInv09 = new FormalInvariantOracle().assertPostReconcileInvariants({
       twin,
       store,

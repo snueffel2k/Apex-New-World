@@ -27,7 +27,7 @@ import {
   isLiveExecutionPermitted,
   normalizeCppiMode,
 } from '../config/runtimeConfig.ts';
-import { normalizeBybitSymbol } from '../config/universe.ts';
+import { APEX_V7_UNIVERSE, BYBIT_BTC_ANCHOR_SYMBOL, normalizeBybitSymbol } from '../config/universe.ts';
 import type { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import type { BybitV5Client } from '../execution/bybitV5Client.ts';
 import type { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';
@@ -146,15 +146,66 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     | 'D'
     | 'W';
 
+  const ALLOWED_KLINE_SYMBOLS = new Set<string>([
+    ...APEX_V7_UNIVERSE,
+    BYBIT_BTC_ANCHOR_SYMBOL,
+  ]);
+  const KLINES_CACHE_TTL_MS = 8_000;
+  const KLINES_MAX_CACHE_ENTRIES = 200;
+  const KLINES_RATE_WINDOW_MS = 60_000;
+  const KLINES_RATE_MAX_REQ = 60;
+
+  interface CachedCandle {
+    time: number;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+  }
+  const klinesCache = new Map<string, { fetchedAtMs: number; candles: CachedCandle[] }>();
+  const klinesInFlight = new Map<string, Promise<CachedCandle[]>>();
+  const klinesRateByIp = new Map<string, { windowStartMs: number; count: number }>();
+
   router.get('/market/klines/:symbol', async (req: Request, res: Response) => {
+    const nowMs = Date.now();
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const rateEntry = klinesRateByIp.get(clientIp);
+    if (!rateEntry || nowMs - rateEntry.windowStartMs >= KLINES_RATE_WINDOW_MS) {
+      if (klinesRateByIp.size >= 500) {
+        for (const [ip, entry] of klinesRateByIp.entries()) {
+          if (nowMs - entry.windowStartMs >= KLINES_RATE_WINDOW_MS) {
+            klinesRateByIp.delete(ip);
+          }
+        }
+      }
+      klinesRateByIp.set(clientIp, { windowStartMs: nowMs, count: 1 });
+    } else if (rateEntry.count >= KLINES_RATE_MAX_REQ) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((rateEntry.windowStartMs + KLINES_RATE_WINDOW_MS - nowMs) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        ok: false,
+        error: `Rate limit exceeded for /api/market/klines (max ${KLINES_RATE_MAX_REQ} req/min). Retry in ${retryAfterSec}s.`,
+      });
+      return;
+    } else {
+      rateEntry.count++;
+    }
+
     const rawSymbol = String(req.params.symbol ?? '').trim().toUpperCase();
     if (!/^[A-Z0-9]{2,20}(USDT)?$/.test(rawSymbol)) {
       res.status(400).json({ ok: false, error: `Invalid symbol: ${rawSymbol}` });
       return;
     }
     const symbol = normalizeBybitSymbol(rawSymbol);
-    if (!/^[A-Z0-9]{2,20}USDT$/.test(symbol)) {
-      res.status(400).json({ ok: false, error: `Invalid symbol: ${rawSymbol}` });
+    if (!/^[A-Z0-9]{2,20}USDT$/.test(symbol) || !ALLOWED_KLINE_SYMBOLS.has(symbol)) {
+      res.status(400).json({
+        ok: false,
+        error: `Symbol not in Apex v7 universe: ${symbol}`,
+      });
       return;
     }
 
@@ -170,18 +221,43 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       ? Math.max(1, Math.min(1000, Math.floor(rawLimit)))
       : 200;
 
+    const cacheKey = `${symbol}:${interval}:${limit}`;
+    const cached = klinesCache.get(cacheKey);
+    if (cached && nowMs - cached.fetchedAtMs < KLINES_CACHE_TTL_MS) {
+      res.json({ ok: true, symbol, interval, candles: cached.candles });
+      return;
+    }
+
     try {
-      const bars = await deps.client.getKlines(symbol, interval, limit);
-      const candles = bars
-        .filter((b) => Number.isFinite(b.open_time) && Number.isFinite(b.close))
-        .map((b) => ({
-          time: Math.floor(b.open_time / 1000),
-          open: b.open,
-          high: b.high,
-          low: b.low,
-          close: b.close,
-          volume: b.volume,
-        }));
+      let pending = klinesInFlight.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          const bars = await deps.client.getKlines(symbol, interval, limit);
+          const candles: CachedCandle[] = bars
+            .filter((b) => Number.isFinite(b.open_time) && Number.isFinite(b.close))
+            .map((b) => ({
+              time: Math.floor(b.open_time / 1000),
+              open: b.open,
+              high: b.high,
+              low: b.low,
+              close: b.close,
+              volume: b.volume,
+            }));
+          if (klinesCache.size >= KLINES_MAX_CACHE_ENTRIES) {
+            const oldestKey = klinesCache.keys().next().value;
+            if (oldestKey) klinesCache.delete(oldestKey);
+          }
+          klinesCache.set(cacheKey, { fetchedAtMs: Date.now(), candles });
+          return candles;
+        })();
+        klinesInFlight.set(cacheKey, pending);
+        void pending.finally(() => {
+          if (klinesInFlight.get(cacheKey) === pending) {
+            klinesInFlight.delete(cacheKey);
+          }
+        });
+      }
+      const candles = await pending;
       res.json({ ok: true, symbol, interval, candles });
     } catch (err) {
       res.status(502).json({
@@ -643,11 +719,29 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
     if (nextMode === 'AUTO_LIVE' && current.executionMode !== 'AUTO_LIVE') {
       try {
-        const [liveOrders, livePositions, posMode] = await Promise.all([
+        const [liveOrders, livePositions, posMode, accountInfo] = await Promise.all([
           deps.client.getOpenOrders(),
           deps.client.getPositions(),
-          deps.client.checkOneWayPositionMode('BTCUSDT'),
+          deps.client.checkOneWayPositionMode('BTCUSDT', { force: true }),
+          deps.client.getAccountInfo(),
         ]);
+        // [P1-LF-05] Fail-closed Isolated Margin verification before activating AUTO_LIVE
+        const marginMode = String(accountInfo?.marginMode ?? '').trim().toUpperCase();
+        const utaIsolated = marginMode === 'ISOLATED_MARGIN';
+        const classicIsolated =
+          marginMode === '' &&
+          (accountInfo?.unifiedMarginStatus === undefined || accountInfo.unifiedMarginStatus < 3) &&
+          (livePositions.length === 0 || livePositions.every((p) => p.tradeMode === 1));
+        const isolatedMarginVerified = accountInfo !== null && (utaIsolated || classicIsolated);
+        if (!isolatedMarginVerified) {
+          const resp: ApiConfigResponse = {
+            ok: false,
+            config: current,
+            error: `AUTO_LIVE blocked: Bybit account is not in ISOLATED_MARGIN mode (marginMode=${marginMode || 'UNKNOWN'}, unifiedMarginStatus=${accountInfo?.unifiedMarginStatus ?? 'n/a'}); switch to Isolated Margin first`,
+          };
+          res.status(409).json(resp);
+          return;
+        }
         if (!posMode.oneWayMode) {
           const resp: ApiConfigResponse = {
             ok: false,
@@ -679,7 +773,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         const resp: ApiConfigResponse = {
           ok: false,
           config: current,
-          error: `Cannot enable AUTO_LIVE: Bybit V5 collision check failed (${err instanceof Error ? err.message : String(err)})`,
+          error: `Cannot enable AUTO_LIVE: Bybit V5 pre-activation check failed (${err instanceof Error ? err.message : String(err)})`,
         };
         res.status(502).json(resp);
         return;
@@ -727,6 +821,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     });
 
     const nextEnvScope = getEnvScope(nextConfig.executionMode, nextConfig);
+    let peakSeededInRequest = false;
 
     // Non-destructive Peak-Equity seeding: NEVER wipe drawdown memory on mode toggle unless explicitly requested via resetPeakEquity=true!
     if (body.resetPeakEquity === true || nextMode !== current.executionMode) {
@@ -741,6 +836,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
             // Will baseline on first successful wallet sync
           }
           deps.store.resetPeakEquityUsd(liveEquity, 'AUTO_LIVE', nextConfig.bybitEnvironment);
+          if (liveEquity !== null) peakSeededInRequest = true;
         }
       } else {
         const existingShadowPeak = deps.store.getPeakEquityUsd('SHADOW');
@@ -748,6 +844,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           const shadowEq =
             deps.store.getKv<number>('shadow_equity_usd') ?? nextConfig.shadowEquityUsd;
           deps.store.resetPeakEquityUsd(shadowEq, 'SHADOW');
+          if (Number.isFinite(shadowEq) && shadowEq > 0) peakSeededInRequest = true;
         }
       }
     }
@@ -762,7 +859,10 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         ? undefined
         : { mode: nextConfig.executionMode, bybitEnv: nextEnvScope };
       if (!body.safeModeHalted) {
-        deps.store.resetPeakEquityUsd(null, nextConfig.executionMode, nextEnvScope);
+        // [P1-LF-05] Do NOT wipe freshly seeded peak equity back to null in the same request!
+        if (!peakSeededInRequest) {
+          deps.store.resetPeakEquityUsd(null, nextConfig.executionMode, nextEnvScope);
+        }
         deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);
       }
       deps.store.setKillSwitchState(

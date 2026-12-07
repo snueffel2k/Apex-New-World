@@ -223,6 +223,9 @@ export class ReconcilerWatchdog {
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
   private hourlyTimer: ReturnType<typeof setTimeout> | null = null;
   private reconcileInFlight = false;
+  private reconcileInFlightPromise: Promise<ReconcileCycleResult> | null = null;
+  private hourlyScanInFlightPromise: Promise<void> | null = null;
+  private shuttingDown = false;
   private consecutiveReconcileErrors = 0;
   private consecutiveHourlyScanErrors = 0;
   private cachedLiveSnapshot: LiveAccountSnapshot | null = null;
@@ -232,6 +235,8 @@ export class ReconcilerWatchdog {
   private readonly pendingExitSinceByPos = new Map<string, number>();
   private readonly forcedExitStateByPos = new Map<string, ForcedExitAttemptState>();
   private readonly selfHealAlertLastSentByPos = new Map<string, number>();
+  private readonly safe04AlertLastSentByKey = new Map<string, number>();
+  private readonly fallbackBars1hCache = new Map<string, { hourBucket: number; bars: OhlcvBar[] }>();
   private readonly claimedClosedPnlIds = new Set<string>();
   private claimedIdsLoaded = false;
   private accountingMatchedCount = 0;
@@ -393,9 +398,11 @@ export class ReconcilerWatchdog {
           ? this.client.getWalletBalance('USDT')
           : Promise.resolve(null),
         this.client.getAccountInfo().catch(() => null),
-        this.client.checkOneWayPositionMode('BTCUSDT').catch(() => ({
-          oneWayMode: true,
-          detectedPositionIdx: [0],
+        // [P1-CE-04] Fail-closed: never assume One-Way Mode if checkOneWayPositionMode fails
+        this.client.checkOneWayPositionMode('BTCUSDT').catch((err) => ({
+          oneWayMode: false,
+          detectedPositionIdx: [] as number[],
+          error: err instanceof Error ? err.message : String(err),
         })),
       ]);
 
@@ -418,6 +425,7 @@ export class ReconcilerWatchdog {
       const isolatedMarginVerified =
         accountInfo !== null && (utaIsolated || classicIsolated);
 
+      const posModeError = 'error' in posMode && typeof posMode.error === 'string' ? posMode.error : null;
       const snapshot: LiveAccountSnapshot = {
         fetchedAtMs: nowMs,
         openOrders,
@@ -431,7 +439,9 @@ export class ReconcilerWatchdog {
         isolatedMarginVerified,
         foreignBotDetected: collision.collisionDetected || !posMode.oneWayMode,
         foreignBotDetails: !posMode.oneWayMode
-          ? `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode.`
+          ? posModeError
+            ? `AUTO_LIVE blocked (fail-closed): One-Way Mode verification failed (${posModeError})`
+            : `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode.`
           : collision.warning,
       };
       this.cachedLiveSnapshot = snapshot;
@@ -454,9 +464,11 @@ export class ReconcilerWatchdog {
     reconcileIntervalMs?: number;
     onHourlyScan?: () => Promise<void>;
   } = {}): void {
+    this.shuttingDown = false;
     const intervalMs = options.reconcileIntervalMs ?? 30_000;
     if (!this.reconcileTimer) {
       this.reconcileTimer = setInterval(() => {
+        if (this.shuttingDown) return;
         void this.reconcileOnce()
           .then((res) => {
             this.consecutiveReconcileErrors = 0;
@@ -485,30 +497,40 @@ export class ReconcilerWatchdog {
 
     if (options.onHourlyScan && !this.hourlyTimer) {
       const scheduleNext = () => {
+        if (this.shuttingDown) return;
         const delay = computeNextHourlyScanDelayMs();
-        this.hourlyTimer = setTimeout(async () => {
+        this.hourlyTimer = setTimeout(() => {
           this.hourlyTimer = null;
-          try {
-            await options.onHourlyScan?.();
-            this.consecutiveHourlyScanErrors = 0;
-          } catch (err) {
-            this.consecutiveHourlyScanErrors++;
-            const msg = err instanceof Error ? err.message : String(err);
-            console.error(
-              `[Apex v7 HourlyScan] Scan error #${this.consecutiveHourlyScanErrors}:`,
-              msg
-            );
-            void sendNtfyNotification({
-              title: 'Apex v7 Hourly Scan Error',
-              message: `Scan failed (#${this.consecutiveHourlyScanErrors}): ${msg}`,
-              priority: 'high',
-              tags: ['rotating_light'],
-            });
-          } finally {
-            if (this.reconcileTimer) {
-              scheduleNext();
+          if (this.shuttingDown) return;
+          const runPromise = (async () => {
+            try {
+              await options.onHourlyScan?.();
+              this.consecutiveHourlyScanErrors = 0;
+            } catch (err) {
+              this.consecutiveHourlyScanErrors++;
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(
+                `[Apex v7 HourlyScan] Scan error #${this.consecutiveHourlyScanErrors}:`,
+                msg
+              );
+              void sendNtfyNotification({
+                title: 'Apex v7 Hourly Scan Error',
+                message: `Scan failed (#${this.consecutiveHourlyScanErrors}): ${msg}`,
+                priority: 'high',
+                tags: ['rotating_light'],
+              });
+            } finally {
+              if (this.reconcileTimer && !this.shuttingDown) {
+                scheduleNext();
+              }
             }
-          }
+          })();
+          this.hourlyScanInFlightPromise = runPromise;
+          void runPromise.finally(() => {
+            if (this.hourlyScanInFlightPromise === runPromise) {
+              this.hourlyScanInFlightPromise = null;
+            }
+          });
         }, delay);
       };
       scheduleNext();
@@ -516,6 +538,7 @@ export class ReconcilerWatchdog {
   }
 
   public stop(): void {
+    this.shuttingDown = true;
     if (this.reconcileTimer) {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = null;
@@ -526,17 +549,51 @@ export class ReconcilerWatchdog {
     }
   }
 
+  /**
+   * [P1-LF-06] Waits for any in-flight reconcile cycle, live snapshot refresh, or hourly scan
+   * to finish cleanly before SQLite is closed on SIGTERM/SIGINT.
+   */
+  public async waitForIdle(timeoutMs = 15_000): Promise<boolean> {
+    const pending: Array<Promise<unknown>> = [];
+    if (this.reconcileInFlightPromise) pending.push(this.reconcileInFlightPromise);
+    if (this.hourlyScanInFlightPromise) pending.push(this.hourlyScanInFlightPromise);
+    if (this.refreshLiveSnapshotInFlight) pending.push(this.refreshLiveSnapshotInFlight);
+    if (pending.length === 0) return true;
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async getBars1h(
     symbol: string,
-    bars1hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>
+    bars1hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>,
+    nowMs = Date.now()
   ): Promise<readonly OhlcvBar[]> {
     const norm = normalizeBybitSymbol(symbol);
     const provided = bars1hBySymbol?.get(norm);
     if (provided) return provided;
     const cached = this.engine.getCachedClosedBars1h(norm);
     if (cached && cached.length > 0) return cached;
+    const hourBucket = Math.floor(nowMs / ONE_HOUR_MS);
+    const fallbackCached = this.fallbackBars1hCache.get(norm);
+    if (fallbackCached && fallbackCached.hourBucket === hourBucket && fallbackCached.bars.length > 0) {
+      return fallbackCached.bars;
+    }
     try {
-      return await this.client.getKlines(norm, '60', 200);
+      const bars = await this.client.getKlines(norm, '60', 200);
+      if (bars.length > 0) {
+        this.fallbackBars1hCache.set(norm, { hourBucket, bars });
+      }
+      return bars;
     } catch {
       return [];
     }
@@ -738,16 +795,21 @@ export class ReconcilerWatchdog {
 
     let liveOrders: BybitOpenOrderItem[] = [];
     let livePositions: BybitPositionItem[] = [];
-    try {
-      [liveOrders, livePositions] = await Promise.all([
-        this.client.getOpenOrders(),
-        this.client.getPositions(),
-      ]);
-    } catch (err) {
-      result.warnings.push(
-        `Skipped stale live order cancel: Bybit status check failed (${err instanceof Error ? err.message : String(err)})`
-      );
-      return;
+    if (this.cachedLiveSnapshot && this.cachedLiveSnapshot.fetchedAtMs === nowMs) {
+      liveOrders = this.cachedLiveSnapshot.openOrders;
+      livePositions = this.cachedLiveSnapshot.livePositions;
+    } else {
+      try {
+        [liveOrders, livePositions] = await Promise.all([
+          this.client.getOpenOrders(),
+          this.client.getPositions(),
+        ]);
+      } catch (err) {
+        result.warnings.push(
+          `Skipped stale live order cancel: Bybit status check failed (${err instanceof Error ? err.message : String(err)})`
+        );
+        return;
+      }
     }
 
     for (const order of staleLive) {
@@ -1015,7 +1077,7 @@ export class ReconcilerWatchdog {
     const postOnlyCrossFrac = 0.0002;
 
     for (const order of pendingShadow) {
-      const bars = await this.getBars1h(order.symbol, options.bars1hBySymbol);
+      const bars = await this.getBars1h(order.symbol, options.bars1hBySymbol, nowMs);
       const orderLimitTtlMs = resolveOrderLimitTtlMs(order, config);
       const eligibleBars = bars.filter(
         (b) =>
@@ -1130,7 +1192,7 @@ export class ReconcilerWatchdog {
     const openShadow = this.store.getOpenPositions('SHADOW');
 
     for (const pos of openShadow) {
-      const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol);
+      const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol, nowMs);
       const entryBarOpenMs = Math.floor(pos.openedAtMs / ONE_HOUR_MS) * ONE_HOUR_MS;
       const firstPostEntryBarOpenMs =
         pos.openedAtMs - entryBarOpenMs <= 60_000 ? entryBarOpenMs : entryBarOpenMs + ONE_HOUR_MS;
@@ -1374,14 +1436,46 @@ export class ReconcilerWatchdog {
       this.client.getPositions(),
       this.client.getWalletBalance('USDT'),
       this.client.getAccountInfo().catch(() => null),
-      this.client.checkOneWayPositionMode('BTCUSDT').catch(() => ({
-        oneWayMode: true,
-        detectedPositionIdx: [0],
+      // [P1-CE-04] Fail-closed: never assume One-Way Mode on API error
+      this.client.checkOneWayPositionMode('BTCUSDT').catch((err) => ({
+        oneWayMode: false,
+        detectedPositionIdx: [] as number[],
+        error: err instanceof Error ? err.message : String(err),
       })),
     ]);
 
     if (wallet.totalEquityUsd > 0) {
       this.store.setPeakEquityUsd(wallet.totalEquityUsd, 'AUTO_LIVE', envScope);
+      // [P1-GAP-03] Intrabar SAFE-04 25% Equity DD Kill-Switch check every 30s (never wait up to 59m for next hourly scan)
+      const peakEquityUsd = this.store.getPeakEquityUsd('AUTO_LIVE', envScope) ?? wallet.totalEquityUsd;
+      if (peakEquityUsd > 0 && wallet.totalEquityUsd < peakEquityUsd) {
+        const ddPct = Number(
+          (((peakEquityUsd - wallet.totalEquityUsd) / peakEquityUsd) * 100).toFixed(4)
+        );
+        if (ddPct >= config.maxEquityDdPct) {
+          const reason = `SAFE-04 Intrabar Watchdog: Equity drawdown ${ddPct.toFixed(2)}% breached kill-switch ${config.maxEquityDdPct.toFixed(2)}% ($${wallet.totalEquityUsd.toFixed(2)} vs peak $${peakEquityUsd.toFixed(2)})`;
+          const ks = this.store.getKillSwitchState('AUTO_LIVE', envScope);
+          if (!ks.halted) {
+            this.store.setKillSwitchState(true, reason, nowMs, {
+              mode: 'AUTO_LIVE',
+              bybitEnv: envScope,
+            });
+          }
+          result.warnings.push(reason);
+          const alertKey = `safe04_dd_${envScope}`;
+          const lastAlertMs = this.safe04AlertLastSentByKey.get(alertKey) ?? -Infinity;
+          if (nowMs - lastAlertMs >= SELF_HEAL_ALERT_COOLDOWN_MS) {
+            this.safe04AlertLastSentByKey.set(alertKey, nowMs);
+            void sendNtfyNotification({
+              topic: options.ntfyTopic,
+              title: `Apex v7 SAFE-04 INTRABAR KILL-SWITCH (${envScope})`,
+              message: reason,
+              priority: 'urgent',
+              tags: ['rotating_light'],
+            });
+          }
+        }
+      }
     }
 
     // Runtime self-audit check: if live positions/orders exist on UTA Isolated, availableBalance should reflect margin lock!
@@ -1410,6 +1504,7 @@ export class ReconcilerWatchdog {
       marginMode === '' &&
       (accountInfo?.unifiedMarginStatus === undefined || accountInfo.unifiedMarginStatus < 3) &&
       (livePositions.length === 0 || livePositions.every((p) => p.tradeMode === 1));
+    const posModeError = 'error' in posMode && typeof posMode.error === 'string' ? posMode.error : null;
     this.cachedLiveSnapshot = {
       fetchedAtMs: nowMs,
       openOrders,
@@ -1423,7 +1518,9 @@ export class ReconcilerWatchdog {
       isolatedMarginVerified: accountInfo !== null && (utaIsolated || classicIsolated),
       foreignBotDetected: collision.collisionDetected || !posMode.oneWayMode,
       foreignBotDetails: !posMode.oneWayMode
-        ? `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode.`
+        ? posModeError
+          ? `AUTO_LIVE blocked (fail-closed): One-Way Mode verification failed (${posModeError})`
+          : `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode.`
         : collision.warning,
     };
 
@@ -1875,7 +1972,7 @@ export class ReconcilerWatchdog {
                   : remoteOrder && remoteOrder.avgPrice > 0
                     ? remoteOrder.avgPrice
                     : order.limitPrice;
-            const bars = await this.getBars1h(order.symbol, options.bars1hBySymbol);
+            const bars = await this.getBars1h(order.symbol, options.bars1hBySymbol, nowMs);
             const closedBars = bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs);
             const fallbackExitPrice =
               order.slPrice > 0
@@ -2012,7 +2109,7 @@ export class ReconcilerWatchdog {
           );
 
           if (!livePos) {
-            const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol);
+            const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol, nowMs);
             const closedBars = bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs);
             const fallbackExitPrice =
               closedBars.length > 0 ? closedBars[closedBars.length - 1].close : pos.slPrice;
@@ -2075,7 +2172,7 @@ export class ReconcilerWatchdog {
             const isBar1hMode = config.chandelierMode === 'BAR_1H_MARK';
             let closed1hExtreme = pos.entryPrice;
             if (isBar1hMode) {
-              const bars1h = await this.getBars1h(pos.symbol, options.bars1hBySymbol);
+              const bars1h = await this.getBars1h(pos.symbol, options.bars1hBySymbol, nowMs);
               closed1hExtreme = this.computeClosed1hExtremeSinceEntry(
                 bars1h,
                 pos.side,
@@ -2226,6 +2323,17 @@ export class ReconcilerWatchdog {
   }
 
   public async reconcileOnce(options: ReconcileOnceOptions = {}): Promise<ReconcileCycleResult> {
+    if (this.shuttingDown) {
+      return {
+        timestampMs: options.nowMs ?? Date.now(),
+        expiredOrderIds: [],
+        filledOrderIds: [],
+        hardwareStopsAttached: [],
+        hardwareStopsHealed: [],
+        closedPositionIds: [],
+        warnings: ['Reconcile skipped: server shutting down'],
+      };
+    }
     if (this.reconcileInFlight) {
       return {
         timestampMs: options.nowMs ?? Date.now(),
@@ -2239,7 +2347,7 @@ export class ReconcilerWatchdog {
     }
 
     this.reconcileInFlight = true;
-    try {
+    const work = (async (): Promise<ReconcileCycleResult> => {
       const nowMs = options.nowMs ?? Date.now();
       const config = this.getConfig();
       const envScope = config.bybitEnvironment;
@@ -2288,8 +2396,16 @@ export class ReconcilerWatchdog {
       }
 
       return result;
+    })();
+
+    this.reconcileInFlightPromise = work;
+    try {
+      return await work;
     } finally {
       this.reconcileInFlight = false;
+      if (this.reconcileInFlightPromise === work) {
+        this.reconcileInFlightPromise = null;
+      }
     }
   }
 }

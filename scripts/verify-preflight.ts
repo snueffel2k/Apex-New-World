@@ -1,21 +1,199 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import 'dotenv/config';
 import {
+  clampAdverseFundingVetoBps,
+  clampHtfAdxThreshold,
+  clampHtfSuperTrendFactor,
+  clampRiskPct,
+  clampS4bMaxSlPct,
   isLiveExecutionPermitted,
   loadRuntimeConfigFromEnv,
+  normalizeCppiMode,
   resolveBybitEnvironment,
 } from '../src/server/config/runtimeConfig.ts';
 import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../src/server/config/universe.ts';
 import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
-import { BybitV5Client } from '../src/server/execution/bybitV5Client.ts';
-import { checkForeignBotCollision } from '../src/server/execution/safetyKernel.ts';
+import { BybitV5Client, type BybitTickerBbo } from '../src/server/execution/bybitV5Client.ts';
+import {
+  checkForeignBotCollision,
+  computeOneShotSizing,
+} from '../src/server/execution/safetyKernel.ts';
 import { evaluateMacroStandDown } from '../src/server/quant/macroStandDown.ts';
+import type { BybitInstrumentSpec, RuntimeConfig } from '../src/shared/types.ts';
 
 interface CheckItem {
   gate: string;
   ok: boolean;
   detail: string;
   fatal: boolean;
+}
+
+export interface ReadOnlyDbHandle {
+  store: SqliteStoreV7;
+  mode: 'readOnly' | 'immutable' | 'tempSnapshot';
+  cleanup: () => void;
+}
+
+/**
+ * [P1-GAP-06] Opens a live SQLite WAL database strictly read-only without ever writing to the live directory:
+ * 1. Direct `{ readOnly: true }` (zero-copy; reads live WAL frames when -shm exists or reader can map it).
+ * 2. If SQLite cannot create `-shm` on a read-only mount/dir:
+ *    - When `-wal` is absent or empty, opens with URI `?mode=ro&immutable=1`.
+ *    - When `-wal` is non-empty, copies `db`, `-wal`, `-shm` into an isolated temp dir so live WAL frames
+ *      are read accurately without mutating the live directory!
+ */
+export function openPreflightDbReadOnly(dbPath: string): ReadOnlyDbHandle {
+  const absPath = path.resolve(dbPath);
+  try {
+    const store = new SqliteStoreV7(absPath, { readOnly: true });
+    // Probe a lightweight read to confirm WAL/SHM access succeeds
+    store.db.prepare('SELECT 1').get();
+    return {
+      store,
+      mode: 'readOnly',
+      cleanup: () => store.close(),
+    };
+  } catch {
+    const walPath = `${absPath}-wal`;
+    const shmPath = `${absPath}-shm`;
+    const hasNonEmptyWal = fs.existsSync(walPath) && fs.statSync(walPath).size > 0;
+
+    if (!hasNonEmptyWal) {
+      const uri = `file:${encodeURI(absPath)}?mode=ro&immutable=1`;
+      const store = new SqliteStoreV7(uri, { readOnly: true });
+      return {
+        store,
+        mode: 'immutable',
+        cleanup: () => store.close(),
+      };
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-preflight-ro-'));
+    const tmpDb = path.join(tmpDir, path.basename(absPath));
+    try {
+      fs.copyFileSync(absPath, tmpDb);
+      if (fs.existsSync(walPath)) fs.copyFileSync(walPath, `${tmpDb}-wal`);
+      if (fs.existsSync(shmPath)) fs.copyFileSync(shmPath, `${tmpDb}-shm`);
+      const store = new SqliteStoreV7(tmpDb, { readOnly: true });
+      return {
+        store,
+        mode: 'tempSnapshot',
+        cleanup: () => {
+          try {
+            store.close();
+          } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          }
+        },
+      };
+    } catch (err) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      throw err;
+    }
+  }
+}
+
+export function mergeRuntimeConfigOverrides(
+  base: RuntimeConfig,
+  saved: Partial<RuntimeConfig> | null
+): RuntimeConfig {
+  if (!saved) return base;
+  return {
+    ...base,
+    executionMode:
+      saved.executionMode === 'SHADOW' || saved.executionMode === 'AUTO_LIVE'
+        ? saved.executionMode
+        : base.executionMode,
+    entryOrderType:
+      saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY'
+        ? saved.entryOrderType
+        : base.entryOrderType,
+    chandelierMode:
+      saved.chandelierMode === 'BAR_1H_MARK' || saved.chandelierMode === 'BYBIT_LASTPRICE_TICK'
+        ? saved.chandelierMode
+        : base.chandelierMode,
+    breadthMode:
+      saved.breadthMode === 'ALL40_40PCT' || saved.breadthMode === 'MAJ10_50PCT'
+        ? saved.breadthMode
+        : base.breadthMode,
+    riskPct:
+      typeof saved.riskPct === 'number'
+        ? clampRiskPct(saved.riskPct, base.maxRiskPct)
+        : base.riskPct,
+    s4bEnabled: typeof saved.s4bEnabled === 'boolean' ? saved.s4bEnabled : base.s4bEnabled,
+    s4bRiskPct:
+      typeof saved.s4bRiskPct === 'number'
+        ? clampRiskPct(saved.s4bRiskPct, base.maxRiskPct)
+        : base.s4bRiskPct,
+    inverseVolEnabled:
+      typeof saved.inverseVolEnabled === 'boolean'
+        ? saved.inverseVolEnabled
+        : base.inverseVolEnabled,
+    cppiMode: saved.cppiMode !== undefined ? normalizeCppiMode(saved.cppiMode) : base.cppiMode,
+    e1AdverseFundingVetoBps:
+      typeof saved.e1AdverseFundingVetoBps === 'number'
+        ? clampAdverseFundingVetoBps(saved.e1AdverseFundingVetoBps)
+        : base.e1AdverseFundingVetoBps,
+    s4bMaxSlPct:
+      typeof saved.s4bMaxSlPct === 'number'
+        ? clampS4bMaxSlPct(saved.s4bMaxSlPct)
+        : base.s4bMaxSlPct,
+    htfSuperTrendFactor:
+      typeof saved.htfSuperTrendFactor === 'number'
+        ? clampHtfSuperTrendFactor(saved.htfSuperTrendFactor)
+        : base.htfSuperTrendFactor,
+    htfAdxThreshold:
+      typeof saved.htfAdxThreshold === 'number'
+        ? clampHtfAdxThreshold(saved.htfAdxThreshold)
+        : base.htfAdxThreshold,
+  };
+}
+
+export function evaluateSizingFeasibility(params: {
+  equityUsd: number;
+  riskPct: number;
+  maxRiskPct: number;
+  slDistPct: number;
+  specsBySymbol: ReadonlyMap<string, BybitInstrumentSpec>;
+  tickersBySymbol: ReadonlyMap<string, BybitTickerBbo>;
+  symbols?: readonly string[];
+}): {
+  checkedCount: number;
+  passCount: number;
+  blocked: Array<{ symbol: string; reason: string }>;
+} {
+  const symbols = params.symbols ?? APEX_V7_UNIVERSE;
+  let checkedCount = 0;
+  let passCount = 0;
+  const blocked: Array<{ symbol: string; reason: string }> = [];
+
+  for (const sym of symbols) {
+    const spec = params.specsBySymbol.get(sym);
+    const ticker = params.tickersBySymbol.get(sym);
+    if (!spec || !ticker || ticker.lastPrice <= 0) continue;
+    checkedCount++;
+    const entryPrice = ticker.lastPrice;
+    const slPrice = entryPrice * (1 - params.slDistPct / 100);
+    const sized = computeOneShotSizing({
+      equityUsd: params.equityUsd,
+      riskPct: params.riskPct,
+      maxRiskPct: params.maxRiskPct,
+      entryPrice,
+      slPrice,
+      instrument: spec,
+      availableBalanceUsd: params.equityUsd,
+    });
+    if (sized.ok) {
+      passCount++;
+    } else {
+      blocked.push({ symbol: sym, reason: sized.reason });
+    }
+  }
+
+  return { checkedCount, passCount, blocked };
 }
 
 async function runPreflight(): Promise<void> {
@@ -28,8 +206,78 @@ async function runPreflight(): Promise<void> {
   console.log('====================================================================');
 
   const bybitEnv = resolveBybitEnvironment(process.env);
-  const config = loadRuntimeConfigFromEnv(process.env);
+  const envConfig = loadRuntimeConfigFromEnv(process.env);
   const livePermitted = isLiveExecutionPermitted(process.env);
+
+  // 0. Open live SQLite DB strictly read-only to load effective runtime_config_overrides & audit state
+  const dbPath = process.env.SQLITE_DB_PATH ?? 'data/apex_v7.sqlite';
+  let config: RuntimeConfig = envConfig;
+  let knownSymbols = new Set<string>();
+  let dbHandle: ReadOnlyDbHandle | null = null;
+
+  if (fs.existsSync(dbPath)) {
+    try {
+      dbHandle = openPreflightDbReadOnly(dbPath);
+      const savedOverrides = dbHandle.store.getRuntimeConfigOverrides();
+      config = mergeRuntimeConfigOverrides(envConfig, savedOverrides);
+      checks.push({
+        gate: 'SQLite Read-Only State',
+        ok: true,
+        detail: `Opened ${dbPath} strictly read-only (${dbHandle.mode}); overrides=${savedOverrides ? 'loaded' : 'none'}`,
+        fatal: false,
+      });
+
+      const unscoped = dbHandle.store.countUnscopedAutoLiveRows();
+      const unscopedTotal = unscoped.orders + unscoped.positions + unscoped.phantoms;
+      checks.push({
+        gate: 'INV_09 Legacy bybit_env=ALL',
+        ok: unscopedTotal === 0,
+        detail:
+          unscopedTotal === 0
+            ? 'Zero unscoped bybit_env=ALL rows in AUTO_LIVE tables'
+            : `CONTAMINATION: AUTO_LIVE rows with invalid/ALL bybit_env (orders=${unscoped.orders}, positions=${unscoped.positions}, phantoms=${unscoped.phantoms})`,
+        fatal: unscopedTotal > 0,
+      });
+
+      const liveKs = dbHandle.store.getKillSwitchState('AUTO_LIVE', bybitEnv);
+      const globalKs = dbHandle.store.getKillSwitchState();
+      const halted = liveKs.halted || globalKs.halted;
+      checks.push({
+        gate: 'SQLite Kill-Switch State',
+        ok: !halted,
+        detail: halted
+          ? `ACTIVE KILL-SWITCH (${liveKs.reason ?? globalKs.reason ?? 'halted'})`
+          : `Clear (AUTO_LIVE ${bybitEnv} & GLOBAL unhalted)`,
+        fatal: halted && (config.executionMode === 'AUTO_LIVE' || requireKeys),
+      });
+
+      knownSymbols = new Set([
+        ...dbHandle.store
+          .getOpenPositions('AUTO_LIVE', bybitEnv)
+          .map((p) => normalizeBybitSymbol(p.symbol)),
+        ...dbHandle.store
+          .getPendingOrders('AUTO_LIVE', bybitEnv)
+          .map((o) => normalizeBybitSymbol(o.symbol)),
+      ]);
+    } catch (err) {
+      checks.push({
+        gate: 'SQLite Read-Only State',
+        ok: false,
+        detail: `Failed to read ${dbPath} in read-only mode: ${err instanceof Error ? err.message : String(err)}`,
+        fatal: requireKeys || envConfig.executionMode === 'AUTO_LIVE',
+      });
+    } finally {
+      dbHandle?.cleanup();
+      dbHandle = null;
+    }
+  } else {
+    checks.push({
+      gate: 'SQLite Read-Only State',
+      ok: true,
+      detail: `No existing DB at ${dbPath} (fresh install — using ENV defaults)`,
+      fatal: false,
+    });
+  }
 
   const maxSleeveRiskPct = config.s4bEnabled
     ? Math.max(config.riskPct, config.s4bRiskPct)
@@ -101,6 +349,9 @@ async function runPreflight(): Promise<void> {
     environment: bybitEnv,
   });
 
+  let specsBySym = new Map<string, BybitInstrumentSpec>();
+  let tickersBySym = new Map<string, BybitTickerBbo>();
+
   // 3. Public Bybit V5 Connectivity, Clock Skew & 40-Coin Universe Spec Verification
   try {
     const t0 = Date.now();
@@ -114,9 +365,14 @@ async function runPreflight(): Promise<void> {
       fatal: rttMs > 8_000,
     });
 
-    const liveSpecs = await client.getInstrumentsInfo();
-    const bySym = new Map(liveSpecs.map((s) => [normalizeBybitSymbol(s.symbol), s]));
-    const missing = APEX_V7_UNIVERSE.filter((sym) => !bySym.has(sym));
+    const [liveSpecs, allTickers] = await Promise.all([
+      client.getInstrumentsInfo(),
+      client.getAllTickersBbo().catch(() => new Map<string, BybitTickerBbo>()),
+    ]);
+    specsBySym = new Map(liveSpecs.map((s) => [normalizeBybitSymbol(s.symbol), s]));
+    tickersBySym = allTickers;
+
+    const missing = APEX_V7_UNIVERSE.filter((sym) => !specsBySym.has(sym));
     checks.push({
       gate: '40-Coin Universe Live Specs',
       ok: missing.length === 0,
@@ -136,6 +392,7 @@ async function runPreflight(): Promise<void> {
   }
 
   // 4. Authenticated Account Contract Probes (UTA Isolated Margin, Free-Margin Schema, One-Way Mode, Foreign-Bot)
+  let probeEquityUsd = 700;
   if (!client.hasCredentials()) {
     checks.push({
       gate: 'Bybit V5 Authenticated Probes',
@@ -149,10 +406,14 @@ async function runPreflight(): Promise<void> {
       const [acctInfo, wallet, posMode, openOrders, livePositions] = await Promise.all([
         client.getAccountInfo(),
         client.getWalletBalance('USDT'),
-        client.checkOneWayPositionMode('BTCUSDT'),
+        client.checkOneWayPositionMode('BTCUSDT', { force: true }),
         client.getOpenOrders(),
         client.getPositions(),
       ]);
+
+      if (wallet.totalEquityUsd > 0) {
+        probeEquityUsd = Math.min(700, wallet.totalEquityUsd);
+      }
 
       const marginMode = String(acctInfo.marginMode ?? '').trim().toUpperCase();
       const isIsolated =
@@ -181,21 +442,6 @@ async function runPreflight(): Promise<void> {
         fatal: !posMode.oneWayMode,
       });
 
-      let knownSymbols = new Set<string>();
-      const dbPath = process.env.SQLITE_DB_PATH ?? 'data/apex_v7.sqlite';
-      if (fs.existsSync(dbPath)) {
-        try {
-          const store = new SqliteStoreV7(dbPath);
-          knownSymbols = new Set([
-            ...store.getOpenPositions('AUTO_LIVE', bybitEnv).map((p) => normalizeBybitSymbol(p.symbol)),
-            ...store.getPendingOrders('AUTO_LIVE', bybitEnv).map((o) => normalizeBybitSymbol(o.symbol)),
-          ]);
-          store.close();
-        } catch {
-          // Ignore unreadable DB on fresh install
-        }
-      }
-
       const collision = checkForeignBotCollision(openOrders, livePositions, knownSymbols);
       checks.push({
         gate: 'Foreign-Bot Collision Check',
@@ -215,6 +461,35 @@ async function runPreflight(): Promise<void> {
     }
   }
 
+  // 5. [P1-GAP-06] $700 Go-Live minQty / minNotional Feasibility across all 40 coins
+  if (specsBySym.size > 0 && tickersBySym.size > 0) {
+    const minSleeveRiskPct = config.s4bEnabled
+      ? Math.min(config.riskPct, config.s4bRiskPct)
+      : config.riskPct;
+    const feas = evaluateSizingFeasibility({
+      equityUsd: probeEquityUsd,
+      riskPct: minSleeveRiskPct,
+      maxRiskPct: config.maxRiskPct,
+      slDistPct: 3.0,
+      specsBySymbol: specsBySym,
+      tickersBySymbol: tickersBySym,
+    });
+    const blockedSample = feas.blocked
+      .slice(0, 5)
+      .map((b) => `${b.symbol}`)
+      .join(', ');
+    const passRatio = feas.checkedCount > 0 ? feas.passCount / feas.checkedCount : 0;
+    checks.push({
+      gate: `$${probeEquityUsd.toFixed(0)} Go-Live Sizing (40 Coins)`,
+      ok: feas.checkedCount >= 32 && passRatio >= 0.85,
+      detail:
+        feas.blocked.length === 0
+          ? `${feas.passCount}/${feas.checkedCount} coins pass minQty & minNotional at $${probeEquityUsd.toFixed(0)} (${minSleeveRiskPct}% risk, 3.0% SL)`
+          : `${feas.passCount}/${feas.checkedCount} coins pass at $${probeEquityUsd.toFixed(0)} (${minSleeveRiskPct}% risk, 3.0% SL); blocked (${feas.blocked.length}): ${blockedSample}${feas.blocked.length > 5 ? '…' : ''}`,
+      fatal: feas.checkedCount > 0 && passRatio < 0.5,
+    });
+  }
+
   let fatalCount = 0;
   for (const c of checks) {
     const badge = c.ok ? '[PASS]' : c.fatal ? '[FAIL]' : '[WARN]';
@@ -230,7 +505,13 @@ async function runPreflight(): Promise<void> {
   console.log('Pre-Flight PASSED.');
 }
 
-runPreflight().catch((err) => {
-  console.error('Unhandled Pre-Flight error:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectExecution) {
+  runPreflight().catch((err) => {
+    console.error('Unhandled Pre-Flight error:', err);
+    process.exit(1);
+  });
+}

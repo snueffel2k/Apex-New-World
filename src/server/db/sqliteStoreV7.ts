@@ -33,15 +33,21 @@ export interface KillSwitchState {
 export class SqliteStoreV7 {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
+  public readonly readOnly: boolean;
 
-  constructor(dbPath = 'data/apex_v7.sqlite') {
+  constructor(dbPath = 'data/apex_v7.sqlite', options: { readOnly?: boolean } = {}) {
     this.dbPath = dbPath;
-    if (dbPath !== ':memory:') {
+    this.readOnly = options.readOnly === true;
+    if (!this.readOnly && dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
     }
-    this.db = new DatabaseSync(dbPath);
-    this.applyPragmas();
-    this.initSchema();
+    this.db = this.readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    if (this.readOnly) {
+      this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;');
+    } else {
+      this.applyPragmas();
+      this.initSchema();
+    }
   }
 
   private applyPragmas(): void {
@@ -286,6 +292,18 @@ export class SqliteStoreV7 {
       CREATE INDEX IF NOT EXISTS idx_phantom_closed_at ON phantom_trades(closed_at_ms);
       CREATE INDEX IF NOT EXISTS idx_radar_signal_ts ON radar_setups(signal_ts_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_radar_status ON radar_setups(status);
+
+      -- Composite indexes eliminating USE TEMP B-TREE on hot queries ([P1-EL-04])
+      CREATE INDEX IF NOT EXISTS idx_signals_passes_entry_created ON signals(passes_e1_pure, entry_ts_ms DESC, created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_signals_entry_created ON signals(entry_ts_ms DESC, created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_orders_signal_mode_env_created ON orders(signal_id, mode, bybit_env, created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_orders_mode_env_status_created ON orders(mode, bybit_env, status, created_at_ms ASC);
+      CREATE INDEX IF NOT EXISTS idx_orders_mode_env_created ON orders(mode, bybit_env, created_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_orders_mode_env_status_filled ON orders(mode, bybit_env, status, filled_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_positions_mode_env_status_opened ON positions(mode, bybit_env, status, opened_at_ms ASC);
+      CREATE INDEX IF NOT EXISTS idx_positions_mode_env_status_closed ON positions(mode, bybit_env, status, closed_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_phantom_mode_env_signal_ts ON phantom_trades(mode, bybit_env, signal_ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_phantom_mode_env_status_signal_ts ON phantom_trades(mode, bybit_env, status, signal_ts_ms ASC);
     `);
   }
 
@@ -293,10 +311,25 @@ export class SqliteStoreV7 {
     return val === 'S4B_XSEC' ? 'S4B_XSEC' : 'E1_PURE';
   }
 
+  private assertValidAutoLiveEnv(env: unknown, context: string): BybitEnvironment {
+    if (env === 'DEMO' || env === 'TESTNET' || env === 'MAINNET') {
+      return env;
+    }
+    throw new Error(
+      `${context} rejected (INV_09 fail-closed): AUTO_LIVE requires explicit bybitEnv in DEMO|TESTNET|MAINNET (got "${String(env)}")`
+    );
+  }
+
   private normalizeEnvScope(mode?: ExecutionMode, bybitEnv?: BybitEnvironment): string | undefined {
     if (mode === 'SHADOW') return undefined;
-    if (!bybitEnv) return undefined;
-    return bybitEnv;
+    if (bybitEnv !== undefined) {
+      return this.assertValidAutoLiveEnv(bybitEnv, 'SqliteStoreV7.normalizeEnvScope');
+    }
+    return undefined;
+  }
+
+  private modeOnlyEnvFilterSql(mode: ExecutionMode): string {
+    return mode === 'AUTO_LIVE' ? "AND bybit_env IN ('DEMO', 'TESTNET', 'MAINNET')" : '';
   }
 
   public getPragmaStatus(): { journalMode: string; busyTimeout: number } {
@@ -392,7 +425,10 @@ export class SqliteStoreV7 {
       throw new Error(`Order ${order.id} rejected: invalid v7 orderLinkId "${order.orderLinkId}"`);
     }
 
-    const envCol = order.mode === 'SHADOW' ? 'ALL' : (order.bybitEnv ?? 'ALL');
+    const envCol =
+      order.mode === 'SHADOW'
+        ? 'ALL'
+        : this.assertValidAutoLiveEnv(order.bybitEnv, `Order ${order.id}`);
     const sleeve = this.normalizeSleeve(order.sleeve);
     const limitTtlMs =
       typeof order.limitTtlMs === 'number' && Number.isFinite(order.limitTtlMs) && order.limitTtlMs > 0
@@ -657,13 +693,13 @@ export class SqliteStoreV7 {
     if (mode && envScope) {
       row = this.db
         .prepare(
-          "SELECT * FROM orders WHERE signal_id = ? AND mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') ORDER BY created_at_ms DESC LIMIT 1"
+          'SELECT * FROM orders WHERE signal_id = ? AND mode = ? AND bybit_env = ? ORDER BY created_at_ms DESC LIMIT 1'
         )
         .get(signalId, mode, envScope) as Record<string, unknown> | undefined;
     } else if (mode) {
       row = this.db
         .prepare(
-          'SELECT * FROM orders WHERE signal_id = ? AND mode = ? ORDER BY created_at_ms DESC LIMIT 1'
+          `SELECT * FROM orders WHERE signal_id = ? AND mode = ? ${this.modeOnlyEnvFilterSql(mode)} ORDER BY created_at_ms DESC LIMIT 1`
         )
         .get(signalId, mode) as Record<string, unknown> | undefined;
     } else {
@@ -680,12 +716,14 @@ export class SqliteStoreV7 {
     if (mode && envScope) {
       rows = this.db
         .prepare(
-          "SELECT * FROM orders WHERE status = 'PENDING_LIMIT' AND mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') ORDER BY created_at_ms ASC"
+          "SELECT * FROM orders WHERE status = 'PENDING_LIMIT' AND mode = ? AND bybit_env = ? ORDER BY created_at_ms ASC"
         )
         .all(mode, envScope) as Array<Record<string, unknown>>;
     } else if (mode) {
       rows = this.db
-        .prepare("SELECT * FROM orders WHERE status = 'PENDING_LIMIT' AND mode = ? ORDER BY created_at_ms ASC")
+        .prepare(
+          `SELECT * FROM orders WHERE status = 'PENDING_LIMIT' AND mode = ? ${this.modeOnlyEnvFilterSql(mode)} ORDER BY created_at_ms ASC`
+        )
         .all(mode) as Array<Record<string, unknown>>;
     } else {
       rows = this.db
@@ -705,12 +743,14 @@ export class SqliteStoreV7 {
     if (mode && envScope) {
       rows = this.db
         .prepare(
-          "SELECT * FROM orders WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') ORDER BY created_at_ms DESC LIMIT ?"
+          'SELECT * FROM orders WHERE mode = ? AND bybit_env = ? ORDER BY created_at_ms DESC LIMIT ?'
         )
         .all(mode, envScope, limit) as Array<Record<string, unknown>>;
     } else if (mode) {
       rows = this.db
-        .prepare('SELECT * FROM orders WHERE mode = ? ORDER BY created_at_ms DESC LIMIT ?')
+        .prepare(
+          `SELECT * FROM orders WHERE mode = ? ${this.modeOnlyEnvFilterSql(mode)} ORDER BY created_at_ms DESC LIMIT ?`
+        )
         .all(mode, limit) as Array<Record<string, unknown>>;
     } else {
       rows = this.db
@@ -731,7 +771,10 @@ export class SqliteStoreV7 {
       throw new Error(`Position ${position.id} rejected: marginMode must be ISOLATED_MARGIN`);
     }
 
-    const envCol = position.mode === 'SHADOW' ? 'ALL' : (position.bybitEnv ?? 'ALL');
+    const envCol =
+      position.mode === 'SHADOW'
+        ? 'ALL'
+        : this.assertValidAutoLiveEnv(position.bybitEnv, `Position ${position.id}`);
     const sleeve = this.normalizeSleeve(position.sleeve);
     const timeStopHours =
       typeof position.timeStopHours === 'number' &&
@@ -896,12 +939,14 @@ export class SqliteStoreV7 {
     if (mode && envScope) {
       rows = this.db
         .prepare(
-          "SELECT * FROM positions WHERE status = 'OPEN' AND mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') ORDER BY opened_at_ms ASC"
+          "SELECT * FROM positions WHERE status = 'OPEN' AND mode = ? AND bybit_env = ? ORDER BY opened_at_ms ASC"
         )
         .all(mode, envScope) as Array<Record<string, unknown>>;
     } else if (mode) {
       rows = this.db
-        .prepare("SELECT * FROM positions WHERE status = 'OPEN' AND mode = ? ORDER BY opened_at_ms ASC")
+        .prepare(
+          `SELECT * FROM positions WHERE status = 'OPEN' AND mode = ? ${this.modeOnlyEnvFilterSql(mode)} ORDER BY opened_at_ms ASC`
+        )
         .all(mode) as Array<Record<string, unknown>>;
     } else {
       rows = this.db
@@ -921,12 +966,14 @@ export class SqliteStoreV7 {
     if (mode && envScope) {
       rows = this.db
         .prepare(
-          "SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') ORDER BY closed_at_ms DESC LIMIT ?"
+          "SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? AND bybit_env = ? ORDER BY closed_at_ms DESC LIMIT ?"
         )
         .all(mode, envScope, limit) as Array<Record<string, unknown>>;
     } else if (mode) {
       rows = this.db
-        .prepare("SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? ORDER BY closed_at_ms DESC LIMIT ?")
+        .prepare(
+          `SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? ${this.modeOnlyEnvFilterSql(mode)} ORDER BY closed_at_ms DESC LIMIT ?`
+        )
         .all(mode, limit) as Array<Record<string, unknown>>;
     } else {
       rows = this.db
@@ -946,12 +993,14 @@ export class SqliteStoreV7 {
     if (mode && envScope) {
       rows = this.db
         .prepare(
-          "SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') AND closed_at_ms >= ? ORDER BY closed_at_ms ASC"
+          "SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? AND bybit_env = ? AND closed_at_ms >= ? ORDER BY closed_at_ms ASC"
         )
         .all(mode, envScope, sinceMs) as Array<Record<string, unknown>>;
     } else if (mode) {
       rows = this.db
-        .prepare("SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? AND closed_at_ms >= ? ORDER BY closed_at_ms ASC")
+        .prepare(
+          `SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? ${this.modeOnlyEnvFilterSql(mode)} AND closed_at_ms >= ? ORDER BY closed_at_ms ASC`
+        )
         .all(mode, sinceMs) as Array<Record<string, unknown>>;
     } else {
       rows = this.db
@@ -1133,12 +1182,14 @@ export class SqliteStoreV7 {
       mode && envScope
         ? (this.db
             .prepare(
-              "SELECT status, COUNT(*) as cnt FROM orders WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') GROUP BY status"
+              'SELECT status, COUNT(*) as cnt FROM orders WHERE mode = ? AND bybit_env = ? GROUP BY status'
             )
             .all(mode, envScope) as Array<{ status: string; cnt: number }>)
         : mode
           ? (this.db
-              .prepare('SELECT status, COUNT(*) as cnt FROM orders WHERE mode = ? GROUP BY status')
+              .prepare(
+                `SELECT status, COUNT(*) as cnt FROM orders WHERE mode = ? ${this.modeOnlyEnvFilterSql(mode)} GROUP BY status`
+              )
               .all(mode) as Array<{ status: string; cnt: number }>)
           : (this.db
               .prepare('SELECT status, COUNT(*) as cnt FROM orders GROUP BY status')
@@ -1162,9 +1213,9 @@ export class SqliteStoreV7 {
     const envScope = this.normalizeEnvScope(mode, bybitEnv);
     const whereSql =
       mode && envScope
-        ? "WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL')"
+        ? 'WHERE mode = ? AND bybit_env = ?'
         : mode
-          ? 'WHERE mode = ?'
+          ? `WHERE mode = ? ${this.modeOnlyEnvFilterSql(mode)}`
           : '';
     const args: string[] = mode && envScope ? [mode, envScope] : mode ? [mode] : [];
 
@@ -1317,6 +1368,10 @@ export class SqliteStoreV7 {
     let inserted = 0;
     this.runInTransaction(() => {
       for (const p of phantoms) {
+        const envCol =
+          p.mode === 'SHADOW'
+            ? 'ALL'
+            : this.assertValidAutoLiveEnv(p.bybitEnv, `PhantomTrade ${p.id}`);
         const res = stmt.run(
           p.id,
           p.signalId,
@@ -1334,7 +1389,7 @@ export class SqliteStoreV7 {
           p.timeStopHours,
           p.signalTsMs,
           p.mode,
-          p.bybitEnv,
+          envCol,
           p.status,
           p.openedAtMs,
           p.closedAtMs,
@@ -1364,7 +1419,7 @@ export class SqliteStoreV7 {
       ? (this.db
           .prepare(
             `SELECT * FROM phantom_trades
-             WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL') AND status IN ('PENDING', 'OPEN')
+             WHERE mode = ? AND bybit_env = ? AND status IN ('PENDING', 'OPEN')
              ORDER BY signal_ts_ms ASC
              LIMIT ?`
           )
@@ -1372,7 +1427,7 @@ export class SqliteStoreV7 {
       : (this.db
           .prepare(
             `SELECT * FROM phantom_trades
-             WHERE mode = ? AND status IN ('PENDING', 'OPEN')
+             WHERE mode = ? ${this.modeOnlyEnvFilterSql(mode)} AND status IN ('PENDING', 'OPEN')
              ORDER BY signal_ts_ms ASC
              LIMIT ?`
           )
@@ -1428,7 +1483,7 @@ export class SqliteStoreV7 {
         ? (this.db
             .prepare(
               `SELECT * FROM phantom_trades
-               WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL')
+               WHERE mode = ? AND bybit_env = ?
                ORDER BY signal_ts_ms DESC
                LIMIT ?`
             )
@@ -1437,7 +1492,7 @@ export class SqliteStoreV7 {
           ? (this.db
               .prepare(
                 `SELECT * FROM phantom_trades
-                 WHERE mode = ?
+                 WHERE mode = ? ${this.modeOnlyEnvFilterSql(mode)}
                  ORDER BY signal_ts_ms DESC
                  LIMIT ?`
               )
@@ -1464,8 +1519,8 @@ export class SqliteStoreV7 {
   }> {
     const envScope = this.normalizeEnvScope(mode, bybitEnv);
     const whereSql = envScope
-      ? "WHERE mode = ? AND (bybit_env = ? OR bybit_env = 'ALL')"
-      : 'WHERE mode = ?';
+      ? 'WHERE mode = ? AND bybit_env = ?'
+      : `WHERE mode = ? ${this.modeOnlyEnvFilterSql(mode)}`;
     const args: string[] = envScope ? [mode, envScope] : [mode];
 
     const liveRows = this.db
@@ -1652,7 +1707,7 @@ export class SqliteStoreV7 {
               `SELECT side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
                FROM orders
                WHERE status = 'FILLED' AND fill_price IS NOT NULL AND fill_price > 0
-                 AND mode = ? AND (bybit_env = ? OR bybit_env = 'ALL')
+                 AND mode = ? AND bybit_env = ?
                ORDER BY filled_at_ms DESC
                LIMIT ?`
             )
@@ -1663,7 +1718,7 @@ export class SqliteStoreV7 {
                 `SELECT side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
                  FROM orders
                  WHERE status = 'FILLED' AND fill_price IS NOT NULL AND fill_price > 0
-                   AND mode = ?
+                   AND mode = ? ${this.modeOnlyEnvFilterSql(mode)}
                  ORDER BY filled_at_ms DESC
                  LIMIT ?`
               )
@@ -1684,6 +1739,62 @@ export class SqliteStoreV7 {
       limitPrice: Number(r.limit_price),
       fillPrice: Number(r.fill_price),
     }));
+  }
+
+  /**
+   * 1-GB-VPS protection ([P1-EL-04]): prune breadth snapshots older than cutoffMs while
+   * always preserving the single most recent snapshot so getLatestBreadthSnapshot() never empties.
+   */
+  public pruneOldBreadthSnapshots(cutoffMs: number): number {
+    const res = this.db
+      .prepare(
+        `DELETE FROM breadth
+         WHERE timestamp_ms < ?
+           AND timestamp_ms < COALESCE((SELECT MAX(timestamp_ms) FROM breadth), 0)`
+      )
+      .run(cutoffMs);
+    return Number(res.changes ?? 0);
+  }
+
+  /**
+   * 1-GB-VPS protection ([P1-EL-04]): prune historical signals older than cutoffMs.
+   */
+  public pruneOldSignals(cutoffMs: number): number {
+    const res = this.db
+      .prepare('DELETE FROM signals WHERE entry_ts_ms < ? AND created_at_ms < ?')
+      .run(cutoffMs, cutoffMs);
+    return Number(res.changes ?? 0);
+  }
+
+  public pruneHistoricalTables(
+    nowMs = Date.now(),
+    options: { breadthRetentionDays?: number; signalsRetentionDays?: number } = {}
+  ): { breadthDeleted: number; signalsDeleted: number } {
+    const dayMs = 24 * 3_600_000;
+    const breadthRetentionDays = options.breadthRetentionDays ?? 30;
+    const signalsRetentionDays = options.signalsRetentionDays ?? 90;
+    const breadthDeleted = this.pruneOldBreadthSnapshots(nowMs - breadthRetentionDays * dayMs);
+    const signalsDeleted = this.pruneOldSignals(nowMs - signalsRetentionDays * dayMs);
+    return { breadthDeleted, signalsDeleted };
+  }
+
+  /**
+   * INV_09 audit helper: counts any legacy AUTO_LIVE rows contaminated with unscoped bybit_env = 'ALL'.
+   */
+  public countUnscopedAutoLiveRows(): { orders: number; positions: number; phantoms: number } {
+    const countTable = (table: 'orders' | 'positions' | 'phantom_trades'): number => {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM ${table} WHERE mode = 'AUTO_LIVE' AND (bybit_env IS NULL OR bybit_env NOT IN ('DEMO', 'TESTNET', 'MAINNET'))`
+        )
+        .get() as { cnt?: number } | undefined;
+      return Number(row?.cnt ?? 0);
+    };
+    return {
+      orders: countTable('orders'),
+      positions: countTable('positions'),
+      phantoms: countTable('phantom_trades'),
+    };
   }
 
   public getRuntimeConfigOverrides(): Partial<RuntimeConfig> | null {
@@ -1881,10 +1992,12 @@ export class SqliteStoreV7 {
   }
 
   public close(): void {
-    try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // Ignore checkpoint errors on read-only or closed handles
+    if (!this.readOnly) {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Ignore checkpoint errors on read-only or closed handles
+      }
     }
     this.db.close();
   }

@@ -170,8 +170,12 @@ export async function createApexV7Server(
   const app = express();
   app.disable('x-powered-by');
   const trustProxyRaw = env.TRUST_PROXY?.trim();
-  if (trustProxyRaw === 'false' || trustProxyRaw === '0') {
+  const trustProxyLower = trustProxyRaw?.toLowerCase();
+  if (trustProxyLower === 'false' || trustProxyRaw === '0') {
     app.set('trust proxy', false);
+  } else if (trustProxyLower === 'true') {
+    // [P1-CE-01] Express interprets string 'true' as an IP/subnet and crashes proxy-addr!
+    app.set('trust proxy', true);
   } else if (trustProxyRaw && /^\d+$/.test(trustProxyRaw)) {
     app.set('trust proxy', Number(trustProxyRaw));
   } else if (trustProxyRaw) {
@@ -253,9 +257,14 @@ export async function createApexV7Server(
   });
 
   let httpServer: Server | null = null;
+  let shutdownPromise: Promise<void> | null = null;
 
   const start = async (port = Number(env.PORT ?? 3000)): Promise<Server> => {
     if (options.startWatchdog !== false) {
+      // [P1-CE-02] Batch-warm live instrument specs (tickSize/qtyStep/maxLeverage) on boot non-blockingly
+      void engine.warmInstrumentSpecs().catch((err) => {
+        console.warn('[Apex v7] Boot instrument spec warm-up warning:', err);
+      });
       watchdog.start({
         reconcileIntervalMs: 30_000,
         onHourlyScan: async () => {
@@ -287,19 +296,35 @@ export async function createApexV7Server(
     });
   };
 
+  // [P1-LF-06] Graceful SIGTERM/SIGINT drain: stop scheduling new cycles, close HTTP, wait for in-flight
+  // scan/reconcile work (up to 15s), then checkpoint & close SQLite cleanly.
   const shutdown = async (): Promise<void> => {
-    heartbeat.stop();
-    watchdog.stop();
-    if (viteCloser) {
-      await viteCloser();
-      viteCloser = null;
-    }
-    if (httpServer) {
-      httpServer.closeIdleConnections?.();
-      await new Promise<void>((resolve) => httpServer?.close(() => resolve()));
-      httpServer = null;
-    }
-    store.close();
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      heartbeat.stop();
+      engine.beginShutdown();
+      watchdog.stop();
+      if (viteCloser) {
+        await viteCloser();
+        viteCloser = null;
+      }
+      if (httpServer) {
+        httpServer.closeIdleConnections?.();
+        await new Promise<void>((resolve) => httpServer?.close(() => resolve()));
+        httpServer = null;
+      }
+      const [watchdogIdle, engineIdle] = await Promise.all([
+        watchdog.waitForIdle(15_000),
+        engine.waitForIdle(15_000),
+      ]);
+      if (!watchdogIdle || !engineIdle) {
+        console.warn(
+          `[Apex v7] Graceful drain timed out after 15s (watchdogIdle=${watchdogIdle}, engineIdle=${engineIdle}); closing SQLite.`
+        );
+      }
+      store.close();
+    })();
+    return shutdownPromise;
   };
 
   return { app, store, client, engine, watchdog, radar, heartbeat, getConfig, setConfig, start, shutdown };
@@ -324,8 +349,11 @@ if (isDirectExecution && process.env.APEX_V7_NO_LISTEN !== '1') {
   const instance = await createApexV7Server();
   await instance.start();
 
+  let shuttingDownSignal = false;
   const handleSignal = (sig: string) => {
-    console.log(`[Apex v7] Received ${sig}, shutting down cleanly...`);
+    if (shuttingDownSignal) return;
+    shuttingDownSignal = true;
+    console.log(`[Apex v7] Received ${sig}, draining in-flight cycles and shutting down cleanly...`);
     void instance.shutdown().finally(() => process.exit(0));
   };
   process.once('SIGINT', () => handleSignal('SIGINT'));

@@ -390,7 +390,23 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
     assert.equal(savedOverrides?.e1AdverseFundingVetoBps, 3.25);
     assert.equal(savedOverrides?.s4bMaxSlPct, 5.5);
 
-    // 5. Foreign-bot collision blocks AUTO_LIVE with 409
+    // 5a. [P1-LF-05] Non-isolated account (REGULAR_MARGIN) blocks AUTO_LIVE with 409
+    const blockedMargin = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ executionMode: 'AUTO_LIVE' }),
+    });
+    assert.equal(blockedMargin.status, 409);
+    const blockedMarginJson = (await blockedMargin.json()) as { ok: boolean; error: string };
+    assert.equal(blockedMarginJson.ok, false);
+    assert.match(blockedMarginJson.error, /ISOLATED_MARGIN/);
+
+    // 5b. Foreign-bot collision blocks AUTO_LIVE with 409 even when account is ISOLATED_MARGIN
+    accountMarginMode = 'ISOLATED_MARGIN';
     const blockedLive = await fetch(`${baseUrl}/api/config`, {
       method: 'POST',
       headers: {
@@ -407,7 +423,6 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
 
     // 6. Clean account allows AUTO_LIVE; verify isolatedMarginVerified becomes true when UTA returns ISOLATED_MARGIN
     foreignOrder = false;
-    accountMarginMode = 'ISOLATED_MARGIN';
     const allowedLive = await fetch(`${baseUrl}/api/config`, {
       method: 'POST',
       headers: {

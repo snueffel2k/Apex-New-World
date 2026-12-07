@@ -281,6 +281,11 @@ export class BybitV5Client {
   private readonly nowFn: () => number;
   private serverTimeOffsetMs = 0;
   private syncServerTimeInFlight: Promise<number> | null = null;
+  private readonly oneWayModeCache = new Map<
+    string,
+    { verifiedAtMs: number; result: { oneWayMode: boolean; detectedPositionIdx: number[] } }
+  >();
+  private readonly oneWayModeCacheTtlMs = 5 * 60_000;
 
   constructor(options: BybitV5ClientOptions = {}) {
     this.baseUrl = resolveBybitBaseUrl(options);
@@ -563,18 +568,20 @@ export class BybitV5Client {
 
     const account = res.result?.list?.[0];
     const coinEntry = account?.coin?.find((c) => c.coin === coin);
+    // [P1-LF-03] Prefer target settlement coin (USDT) equity/walletBalance over multi-coin account totals
+    // so non-USDT collateral (e.g. BTC/ETH spot in UTA) NEVER inflates linear USDT sizing or hides drawdown.
     const totalEquityUsd =
-      parseBybitNumber(account?.totalEquity) ??
       parseBybitNumber(coinEntry?.equity) ??
+      parseBybitNumber(coinEntry?.walletBalance) ??
+      parseBybitNumber(account?.totalEquity) ??
       0;
     const walletBalanceUsd =
-      parseBybitNumber(account?.totalWalletBalance) ??
       parseBybitNumber(coinEntry?.walletBalance) ??
+      parseBybitNumber(account?.totalWalletBalance) ??
       totalEquityUsd;
 
-    const explicitAvail =
-      parseBybitNumber(account?.totalAvailableBalance) ??
-      parseBybitNumber(coinEntry?.availableToWithdraw);
+    const coinExplicitAvail = parseBybitNumber(coinEntry?.availableToWithdraw);
+    const acctExplicitAvail = parseBybitNumber(account?.totalAvailableBalance);
 
     const coinPosIm = parseBybitNumber(coinEntry?.totalPositionIM);
     const coinOrdIm = parseBybitNumber(coinEntry?.totalOrderIM);
@@ -583,21 +590,25 @@ export class BybitV5Client {
     const bonus = parseBybitNumber(coinEntry?.bonus) ?? 0;
 
     let availableBalanceUsd: number;
-    const hasMarginDeductionFields =
-      coinPosIm !== null || coinOrdIm !== null || acctIm !== null;
+    const hasCoinMarginFields = coinPosIm !== null || coinOrdIm !== null;
+    const hasMarginDeductionFields = hasCoinMarginFields || acctIm !== null;
 
-    if (explicitAvail !== null) {
-      availableBalanceUsd = Math.max(0, explicitAvail);
-    } else if (hasMarginDeductionFields) {
-      // Official Bybit V5 UTA Isolated Margin formula (when totalAvailableBalance & availableToWithdraw are ""):
+    if (coinExplicitAvail !== null) {
+      availableBalanceUsd = Math.max(0, coinExplicitAvail);
+    } else if (hasCoinMarginFields) {
+      // Official Bybit V5 UTA Isolated Margin formula (USDT-specific):
       // available = walletBalance - totalPositionIM - totalOrderIM - locked - bonus
-      const totalIm =
-        coinPosIm !== null || coinOrdIm !== null
-          ? (coinPosIm ?? 0) + (coinOrdIm ?? 0)
-          : (acctIm ?? 0);
+      const totalIm = (coinPosIm ?? 0) + (coinOrdIm ?? 0);
       availableBalanceUsd = Math.max(
         0,
         Number((walletBalanceUsd - totalIm - locked - bonus).toFixed(6))
+      );
+    } else if (acctExplicitAvail !== null) {
+      availableBalanceUsd = Math.max(0, acctExplicitAvail);
+    } else if (acctIm !== null) {
+      availableBalanceUsd = Math.max(
+        0,
+        Number((walletBalanceUsd - acctIm - locked - bonus).toFixed(6))
       );
     } else {
       availableBalanceUsd = Math.max(0, walletBalanceUsd);
@@ -607,17 +618,38 @@ export class BybitV5Client {
       totalEquityUsd: Number.isFinite(totalEquityUsd) ? totalEquityUsd : 0,
       availableBalanceUsd: Number.isFinite(availableBalanceUsd) ? availableBalanceUsd : 0,
       walletBalanceUsd: Number.isFinite(walletBalanceUsd) ? walletBalanceUsd : 0,
-      marginSchemaVerified: explicitAvail !== null || hasMarginDeductionFields,
+      marginSchemaVerified:
+        coinExplicitAvail !== null || acctExplicitAvail !== null || hasMarginDeductionFields,
     };
   }
 
-  public async checkOneWayPositionMode(symbol = 'BTCUSDT'): Promise<{
+  public clearOneWayModeCache(symbol?: string): void {
+    if (symbol) {
+      this.oneWayModeCache.delete(symbol.trim().toUpperCase());
+    } else {
+      this.oneWayModeCache.clear();
+    }
+  }
+
+  public async checkOneWayPositionMode(
+    symbol = 'BTCUSDT',
+    options?: { force?: boolean }
+  ): Promise<{
     oneWayMode: boolean;
     detectedPositionIdx: number[];
   }> {
+    const symKey = symbol.trim().toUpperCase();
+    const nowMs = this.nowFn();
+    if (!options?.force) {
+      const cached = this.oneWayModeCache.get(symKey);
+      if (cached && nowMs - cached.verifiedAtMs <= this.oneWayModeCacheTtlMs) {
+        return cached.result;
+      }
+    }
+
     const res = await this.rawRequest<{
       list?: Array<Record<string, unknown>>;
-    }>('GET', '/v5/position/list', { category: 'linear', symbol, limit: 20 }, true);
+    }>('GET', '/v5/position/list', { category: 'linear', symbol: symKey, limit: 20 }, true);
 
     const idxSet = new Set<number>();
     for (const p of res.result?.list ?? []) {
@@ -626,10 +658,16 @@ export class BybitV5Client {
     }
     const detected = Array.from(idxSet).sort((a, b) => a - b);
     const hedgeDetected = detected.some((idx) => idx === 1 || idx === 2);
-    return {
+    const result = {
       oneWayMode: !hedgeDetected,
       detectedPositionIdx: detected,
     };
+    if (result.oneWayMode) {
+      this.oneWayModeCache.set(symKey, { verifiedAtMs: nowMs, result });
+    } else {
+      this.oneWayModeCache.delete(symKey);
+    }
+    return result;
   }
 
   public async getPositions(symbol?: string): Promise<BybitPositionItem[]> {
@@ -775,6 +813,40 @@ export class BybitV5Client {
       markPrice,
       ...(fundingRate !== null ? { fundingRate } : {}),
     };
+  }
+
+  public async getAllTickersBbo(): Promise<Map<string, BybitTickerBbo>> {
+    const res = await this.rawRequest<{
+      list?: Array<{
+        symbol?: string;
+        bid1Price?: string;
+        ask1Price?: string;
+        lastPrice?: string;
+        markPrice?: string;
+        fundingRate?: string;
+      }>;
+    }>('GET', '/v5/market/tickers', { category: 'linear' }, false);
+
+    const out = new Map<string, BybitTickerBbo>();
+    for (const item of res.result?.list ?? []) {
+      const sym = String(item.symbol ?? '').trim().toUpperCase();
+      if (!sym) continue;
+      const bid1Price = parseBybitPositiveNumber(item.bid1Price) ?? 0;
+      const ask1Price = parseBybitPositiveNumber(item.ask1Price) ?? 0;
+      const lastPrice = parseBybitPositiveNumber(item.lastPrice) ?? 0;
+      const markPrice = parseBybitPositiveNumber(item.markPrice) ?? 0;
+      const fundingRate = parseBybitNumber(item.fundingRate);
+      if (bid1Price <= 0 && ask1Price <= 0 && lastPrice <= 0 && markPrice <= 0) continue;
+      out.set(sym, {
+        symbol: sym,
+        bid1Price: bid1Price > 0 ? bid1Price : lastPrice || markPrice,
+        ask1Price: ask1Price > 0 ? ask1Price : lastPrice || markPrice,
+        lastPrice: lastPrice > 0 ? lastPrice : markPrice || bid1Price,
+        markPrice: markPrice > 0 ? markPrice : lastPrice || bid1Price,
+        ...(fundingRate !== null ? { fundingRate } : {}),
+      });
+    }
+    return out;
   }
 
   private async fetchClosedPnlWindow(
@@ -1015,21 +1087,46 @@ export class BybitV5Client {
     orderId?: string;
     orderLinkId?: string;
   }): Promise<{ orderId: string; orderLinkId: string }> {
-    const res = await this.rawRequest<{ orderId?: string; orderLinkId?: string }>(
-      'POST',
-      '/v5/order/cancel',
-      {
-        category: 'linear',
-        symbol: params.symbol,
-        orderId: params.orderId,
-        orderLinkId: params.orderLinkId,
-      },
-      true
-    );
-    return {
-      orderId: String(res.result?.orderId ?? params.orderId ?? ''),
-      orderLinkId: String(res.result?.orderLinkId ?? params.orderLinkId ?? ''),
-    };
+    try {
+      const res = await this.rawRequest<{ orderId?: string; orderLinkId?: string }>(
+        'POST',
+        '/v5/order/cancel',
+        {
+          category: 'linear',
+          symbol: params.symbol,
+          orderId: params.orderId,
+          orderLinkId: params.orderLinkId,
+        },
+        true
+      );
+      return {
+        orderId: String(res.result?.orderId ?? params.orderId ?? ''),
+        orderLinkId: String(res.result?.orderLinkId ?? params.orderLinkId ?? ''),
+      };
+    } catch (err) {
+      // [P1-CE-03] Socket drop after Bybit already cancelled/filled the order + transport retry -> 110001!
+      // Verify via openOnly=0 that the order is genuinely no longer resting before treating as idempotent success.
+      if (err instanceof BybitApiError && err.retCode === 110001) {
+        const active = await this.getOpenOrders(params.symbol, {
+          openOnly: 0,
+          orderId: params.orderId,
+          orderLinkId: params.orderLinkId,
+        });
+        const stillOpen = active.some(
+          (o) =>
+            (o.orderStatus === 'New' || o.orderStatus === 'PartiallyFilled') &&
+            ((params.orderId && o.orderId === params.orderId) ||
+              (params.orderLinkId && o.orderLinkId === params.orderLinkId))
+        );
+        if (!stillOpen) {
+          return {
+            orderId: String(params.orderId ?? ''),
+            orderLinkId: String(params.orderLinkId ?? ''),
+          };
+        }
+      }
+      throw err;
+    }
   }
 
   public async setLeverage(symbol: string, leverage: number): Promise<void> {

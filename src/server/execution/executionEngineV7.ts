@@ -5,6 +5,7 @@ import type {
   BybitInstrumentSpec,
   ChandelierMode,
   EntryOrderType,
+  ExecutionMode,
   MacroEventEntry,
   MacroStandDownStatus,
   OhlcvBar,
@@ -28,7 +29,7 @@ import { computeCausalBreadthSnapshot, passesBreadthGate } from '../quant/breadt
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
 import { FOUR_HOUR_MS, ONE_HOUR_MS, scanPureSensorV7 } from '../quant/pureSensorV7.ts';
 import { scanXsecLeaderV7 } from '../quant/xsecLeaderSensor.ts';
-import { BybitApiError, type BybitV5Client } from './bybitV5Client.ts';
+import { BybitApiError, type BybitTickerBbo, type BybitV5Client } from './bybitV5Client.ts';
 import {
   assertNeverWidenSl,
   buildV7OrderLinkId,
@@ -43,6 +44,28 @@ import {
   roundToTick,
   SymbolOrderMutex,
 } from './safetyKernel.ts';
+
+/**
+ * [P1-LF-01] Strictly scopes every v7 orderLinkId to (mode, bybitEnv) so SHADOW, DEMO, TESTNET,
+ * and MAINNET orders can never collide on orderLinkId or deduplicate across modes/environments.
+ */
+export function buildScopedOrderLinkId(
+  signalId: string,
+  mode: ExecutionMode,
+  envScope?: BybitEnvironment,
+  retryAttempt = 0
+): string {
+  const scopePrefix =
+    mode === 'SHADOW'
+      ? 'sh'
+      : envScope === 'DEMO'
+        ? 'd'
+        : envScope === 'TESTNET'
+          ? 't'
+          : 'm';
+  const base = `${scopePrefix}_${signalId}`;
+  return buildV7OrderLinkId(retryAttempt > 0 ? `${base}_r${retryAttempt}` : base);
+}
 
 export interface RankedCandidate {
   signal: PureSignalV7;
@@ -96,6 +119,7 @@ export interface OrderPlacementOutcome {
   placed: boolean;
   reason: string;
   order?: OrderRecord;
+  requiredMarginUsd?: number;
 }
 
 export interface ScanCycleResult {
@@ -739,9 +763,11 @@ export class ExecutionEngineV7 {
     tags?: string[];
   }) => void;
   private scanInFlightPromise: Promise<ScanCycleResult> | null = null;
+  private shuttingDown = false;
 
   private readonly persistedSignalIds = new Set<string>();
   private lastPhantomPruneAtMs = 0;
+  private lastHistoricalPruneAtMs = 0;
 
   constructor(deps: {
     store: SqliteStoreV7;
@@ -770,6 +796,30 @@ export class ExecutionEngineV7 {
     return this.scanInFlightPromise !== null;
   }
 
+  public beginShutdown(): void {
+    this.shuttingDown = true;
+  }
+
+  public async waitForIdle(timeoutMs = 15_000): Promise<boolean> {
+    const inFlight = this.scanInFlightPromise;
+    if (!inFlight) return true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const settled = await Promise.race([
+        inFlight.then(
+          () => true,
+          () => true
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
+        }),
+      ]);
+      return settled;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   public getCachedClosedBars1h(symbol: string): readonly OhlcvBar[] | undefined {
     return this.klineCache1h.get(normalizeBybitSymbol(symbol));
   }
@@ -777,6 +827,27 @@ export class ExecutionEngineV7 {
   public clearKlineCaches(): void {
     this.klineCache1h.clear();
     this.klineCache4h.clear();
+  }
+
+  /**
+   * [P1-CE-02] Batch-warms live Bybit instrument specs (tickSize, qtyStep, minQty, minNotionalUsd, maxLeverage)
+   * on boot with a single public API call so entries never rely on stale static fallbacks.
+   */
+  public async warmInstrumentSpecs(): Promise<number> {
+    try {
+      const list = await this.client.getInstrumentsInfo();
+      let cached = 0;
+      for (const item of list) {
+        const norm = normalizeBybitSymbol(item.symbol);
+        if (norm && item.qtyStep > 0) {
+          this.instrumentCache.set(norm, item);
+          cached++;
+        }
+      }
+      return cached;
+    } catch {
+      return 0;
+    }
   }
 
   public async resolveInstrumentSpec(
@@ -815,7 +886,7 @@ export class ExecutionEngineV7 {
   /**
    * Fetches and maintains a verified contiguous 2,000+ closed-bar ring buffer per symbol:
    * - Cold boot: fetches up to 2 pages (`2,000` 1h bars -> 99.84% EMA(480) convergence, eliminating the 999-bar seed drift!)
-   * - Warm hourly scans: fetches only the newly closed delta bars (`limit = 5..15`), cutting bandwidth & Tokyo RTT latency by >95%
+   * - Warm hourly scans: fetches only newly closed delta bars (skipping 4h fetches on intermediate hours via exact closed-bar boundary math)
    * - Automatic gap detection: falls back to full 2-page resync if any timestamp discontinuity is detected.
    */
   public async fetchConvergedClosedKlines(
@@ -831,12 +902,15 @@ export class ExecutionEngineV7 {
 
     if (existing.length >= (interval === '60' ? 480 : 120)) {
       const lastOpen = existing[existing.length - 1].open_time;
-      const missingBars = Math.floor((nowMs - lastOpen) / intervalMs);
-      if (missingBars <= 0) {
+      // [P1-EL-01] Compare against latest STRICTLY CLOSED bar boundary (not currently forming bar):
+      // eliminates 18h/day x 40 symbols = 720 redundant 4h kline fetches per day!
+      const expectedLatestClosedOpen = Math.floor(nowMs / intervalMs) * intervalMs - intervalMs;
+      const missingClosedBars = Math.floor((expectedLatestClosedOpen - lastOpen) / intervalMs);
+      if (missingClosedBars <= 0) {
         return filterClosedBars(existing, intervalMs, nowMs);
       }
-      if (missingBars <= 20) {
-        const deltaRaw = await this.client.getKlines(norm, interval, Math.min(50, missingBars + 4));
+      if (missingClosedBars <= 20) {
+        const deltaRaw = await this.client.getKlines(norm, interval, Math.min(50, missingClosedBars + 4));
         const deltaClosed = filterClosedBars(deltaRaw, intervalMs, nowMs);
         const merged = mergeAndDeduplicateBars(existing, deltaClosed, maxCache);
         if (hasContiguousSpacing(merged, intervalMs)) {
@@ -874,6 +948,22 @@ export class ExecutionEngineV7 {
     if (this.scanInFlightPromise) {
       return this.scanInFlightPromise;
     }
+    if (this.shuttingDown) {
+      const nowMs = options.nowMs ?? Date.now();
+      const config = this.getConfig();
+      return {
+        timestampMs: nowMs,
+        scannedSymbols: 0,
+        breadth: computeCausalBreadthSnapshot(new Map(), undefined, config.breadthMode),
+        macroStandDown: evaluateMacroStandDown(nowMs, options.macroEvents),
+        allSignals: [],
+        freshSignals: [],
+        rankedCandidates: [],
+        ordersPlaced: [],
+        outcomes: [],
+        warnings: ['Scan skipped: server shutting down'],
+      };
+    }
 
     const promise = this.runHourlyScanCycleInner(options);
     this.scanInFlightPromise = promise;
@@ -901,12 +991,14 @@ export class ExecutionEngineV7 {
 
     await mapWithConcurrency(symbols, concurrency, async (symbol) => {
       try {
-        const closed1h = options.bars1hBySymbol?.get(symbol)
-          ? filterClosedBars(options.bars1hBySymbol.get(symbol)!, ONE_HOUR_MS, nowMs)
-          : await this.fetchConvergedClosedKlines(symbol, '60', nowMs);
-        const closed4h = options.bars4hBySymbol?.get(symbol)
-          ? filterClosedBars(options.bars4hBySymbol.get(symbol)!, FOUR_HOUR_MS, nowMs)
-          : await this.fetchConvergedClosedKlines(symbol, '240', nowMs);
+        const [closed1h, closed4h] = await Promise.all([
+          options.bars1hBySymbol?.get(symbol)
+            ? Promise.resolve(filterClosedBars(options.bars1hBySymbol.get(symbol)!, ONE_HOUR_MS, nowMs))
+            : this.fetchConvergedClosedKlines(symbol, '60', nowMs),
+          options.bars4hBySymbol?.get(symbol)
+            ? Promise.resolve(filterClosedBars(options.bars4hBySymbol.get(symbol)!, FOUR_HOUR_MS, nowMs))
+            : this.fetchConvergedClosedKlines(symbol, '240', nowMs),
+        ]);
         if (closed1h.length > 0) bars1hBySymbol.set(symbol, closed1h);
         if (closed4h.length > 0) bars4hBySymbol.set(symbol, closed4h);
       } catch (err) {
@@ -1062,6 +1154,7 @@ export class ExecutionEngineV7 {
     const outcomes: OrderPlacementOutcome[] = [];
     const eligibleAfterFunding: PureSignalV7[] = [];
     const executionBlocked: Array<{ signal: PureSignalV7; reason: string }> = [];
+    const prefetchedBboBySymbol = new Map<string, BybitTickerBbo>();
 
     // GUARD-2 Rule #1: E1 Crowded-Funding Veto (NEVER applied to S4B_XSEC!)
     for (const sig of breadthEligible) {
@@ -1070,7 +1163,10 @@ export class ExecutionEngineV7 {
         let fundingRateDecimal = options.fundingRateBySymbol?.get(sig.symbol);
         if (fundingRateDecimal === undefined) {
           const bbo = await this.client.getTickerBbo(sig.symbol).catch(() => null);
-          fundingRateDecimal = bbo?.fundingRate;
+          if (bbo) {
+            prefetchedBboBySymbol.set(sig.symbol, bbo);
+            fundingRateDecimal = bbo.fundingRate;
+          }
         }
         const veto = evaluateAdverseFundingVeto({
           side: sig.action,
@@ -1116,6 +1212,15 @@ export class ExecutionEngineV7 {
         breadthBlocked,
         executionBlocked,
       });
+      // [P1-EL-04] 1-GB-VPS protection: prune breadth (>30d) & signals (>90d) at most once per 24h
+      if (nowMs - this.lastHistoricalPruneAtMs >= 24 * ONE_HOUR_MS) {
+        this.lastHistoricalPruneAtMs = nowMs;
+        try {
+          this.store.pruneHistoricalTables(nowMs);
+        } catch {
+          // Best-effort housekeeping; never disrupt scan result
+        }
+      }
       return {
         timestampMs: nowMs,
         scannedSymbols: bars1hBySymbol.size,
@@ -1153,6 +1258,11 @@ export class ExecutionEngineV7 {
 
     let equityUsd = this.resolveShadowEquityUsd(config);
     let availableBalanceUsd: number | undefined;
+    let livePrecheckData: {
+      liveOrders: Awaited<ReturnType<BybitV5Client['getOpenOrders']>>;
+      livePositions: Awaited<ReturnType<BybitV5Client['getPositions']>>;
+      posMode: Awaited<ReturnType<BybitV5Client['checkOneWayPositionMode']>>;
+    } | null = null;
 
     if (config.executionMode === 'AUTO_LIVE') {
       if (!config.allowDevLiveTrading && !config.liveExecutionPermitted && !isLiveExecutionPermitted()) {
@@ -1163,11 +1273,18 @@ export class ExecutionEngineV7 {
       }
 
       try {
-        const wallet = await this.client.getWalletBalance('USDT');
+        // [P1-EL-01] & [P1-CE-04]: Parallelize AUTO_LIVE pre-checks and enforce fail-closed One-Way mode check
+        const [wallet, liveOrders, livePositions, posMode] = await Promise.all([
+          this.client.getWalletBalance('USDT'),
+          this.client.getOpenOrders(),
+          this.client.getPositions(),
+          this.client.checkOneWayPositionMode('BTCUSDT'),
+        ]);
         equityUsd = wallet.totalEquityUsd;
         availableBalanceUsd = wallet.availableBalanceUsd;
+        livePrecheckData = { liveOrders, livePositions, posMode };
       } catch (err) {
-        const msg = `AUTO_LIVE wallet fetch failed: ${err instanceof Error ? err.message : String(err)}`;
+        const msg = `AUTO_LIVE pre-check failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`;
         warnings.push(msg);
         return finalize();
       }
@@ -1219,39 +1336,28 @@ export class ExecutionEngineV7 {
       return finalize();
     }
 
-    if (config.executionMode === 'AUTO_LIVE') {
-      try {
-        const [liveOrders, livePositions, posMode] = await Promise.all([
-          this.client.getOpenOrders(),
-          this.client.getPositions(),
-          this.client.checkOneWayPositionMode('BTCUSDT').catch(() => ({ oneWayMode: true, detectedPositionIdx: [0] })),
-        ]);
-        if (!posMode.oneWayMode) {
-          const hedgeMsg = `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode (positionIdx=0).`;
-          warnings.push(hedgeMsg);
-          return finalize();
-        }
+    if (config.executionMode === 'AUTO_LIVE' && livePrecheckData) {
+      const { liveOrders, livePositions, posMode } = livePrecheckData;
+      if (!posMode.oneWayMode) {
+        const hedgeMsg = `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode (positionIdx=0).`;
+        warnings.push(hedgeMsg);
+        return finalize();
+      }
 
-        const knownSymbols = new Set([
-          ...this.store.getOpenPositions('AUTO_LIVE', envScope).map((p) => normalizeBybitSymbol(p.symbol)),
-          ...this.store.getPendingOrders('AUTO_LIVE', envScope).map((o) => normalizeBybitSymbol(o.symbol)),
-        ]);
-        const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
-        if (collision.blockAutoLive) {
-          const warnMsg = collision.warning ?? 'AUTO_LIVE blocked by foreign bot collision';
-          warnings.push(warnMsg);
-          this.onAlert?.({
-            title: 'Apex v7 Foreign-Bot Collision',
-            message: warnMsg,
-            priority: 'high',
-            tags: ['warning'],
-          });
-          return finalize();
-        }
-      } catch (err) {
-        warnings.push(
-          `AUTO_LIVE collision pre-check failed: ${err instanceof Error ? err.message : String(err)}`
-        );
+      const knownSymbols = new Set([
+        ...this.store.getOpenPositions('AUTO_LIVE', envScope).map((p) => normalizeBybitSymbol(p.symbol)),
+        ...this.store.getPendingOrders('AUTO_LIVE', envScope).map((o) => normalizeBybitSymbol(o.symbol)),
+      ]);
+      const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
+      if (collision.blockAutoLive) {
+        const warnMsg = collision.warning ?? 'AUTO_LIVE blocked by foreign bot collision';
+        warnings.push(warnMsg);
+        this.onAlert?.({
+          title: 'Apex v7 Foreign-Bot Collision',
+          message: warnMsg,
+          priority: 'high',
+          tags: ['warning'],
+        });
         return finalize();
       }
     }
@@ -1261,7 +1367,8 @@ export class ExecutionEngineV7 {
     for (const candidate of rankedCandidates) {
       const sig = candidate.signal;
       const sleeve: SleeveId = sig.sleeve ?? 'E1_PURE';
-      const orderLinkId = buildV7OrderLinkId(sig.id);
+      // [P1-LF-01] Mode & environment scoped orderLinkId (never collides across SHADOW/DEMO/TESTNET/MAINNET)
+      const orderLinkId = buildScopedOrderLinkId(sig.id, config.executionMode, envScope);
       if (
         this.store.getOrderByLinkId(orderLinkId) ||
         this.store.getOrderBySignalId(sig.id, config.executionMode, envScope)
@@ -1313,14 +1420,21 @@ export class ExecutionEngineV7 {
           postOnlyVerifyDelayMs: options.postOnlyVerifyDelayMs,
           marketVolRatio24v30d: breadth.marketVolRatio24v30d,
           drawdownPct: safe04.drawdownPct,
+          prefetchedBbo: prefetchedBboBySymbol.get(sig.symbol),
         });
         outcomes.push(outcome);
         if (outcome.placed && outcome.order) {
           ordersPlaced.push(outcome.order);
           if (typeof remainingAvailableBalanceUsd === 'number') {
-            const estLev = computeZeroLiqLeverage(Math.max(0.1, outcome.order.slDistPct));
+            // [P1-LF-02] Deduct exact sizing requiredMarginUsd (incorporates instrument.maxLeverage)
             const openMarginEstimate =
-              ((outcome.order.qty * outcome.order.limitPrice) / estLev) * 1.005;
+              typeof outcome.requiredMarginUsd === 'number' &&
+              Number.isFinite(outcome.requiredMarginUsd) &&
+              outcome.requiredMarginUsd > 0
+                ? outcome.requiredMarginUsd
+                : ((outcome.order.qty * outcome.order.limitPrice) /
+                    computeZeroLiqLeverage(Math.max(0.1, outcome.order.slDistPct))) *
+                  1.005;
             remainingAvailableBalanceUsd = Math.max(
               0,
               remainingAvailableBalanceUsd - openMarginEstimate
@@ -1435,6 +1549,7 @@ export class ExecutionEngineV7 {
     postOnlyVerifyDelayMs?: number;
     marketVolRatio24v30d?: number;
     drawdownPct?: number;
+    prefetchedBbo?: BybitTickerBbo;
   }): Promise<OrderPlacementOutcome> {
     return this.placeOneShotEntry({
       ...params,
@@ -1453,6 +1568,7 @@ export class ExecutionEngineV7 {
     postOnlyVerifyDelayMs?: number;
     marketVolRatio24v30d?: number;
     drawdownPct?: number;
+    prefetchedBbo?: BybitTickerBbo;
   }): Promise<OrderPlacementOutcome> {
     const { signal, equityUsd } = params;
     const sleeve: SleeveId = signal.sleeve ?? 'E1_PURE';
@@ -1461,14 +1577,8 @@ export class ExecutionEngineV7 {
     const orderStyle: EntryOrderType = params.entryOrderType ?? config.entryOrderType ?? 'IOC_LIMIT';
     const envScope: BybitEnvironment | undefined =
       config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
-    const baseOrderLinkId = buildV7OrderLinkId(
-      config.executionMode === 'SHADOW'
-        ? `sh_${signal.id}`
-        : envScope && envScope !== 'MAINNET'
-          ? `${envScope.slice(0, 1).toLowerCase()}_${signal.id}`
-          : signal.id
-    );
-    const legacyLinkId = buildV7OrderLinkId(signal.id);
+    // [P1-LF-01] Strictly mode- and env-scoped orderLinkId (sh_/d_/t_/m_); never fall back to unscoped legacyLinkId!
+    const baseOrderLinkId = buildScopedOrderLinkId(signal.id, config.executionMode, envScope);
     const verifyDelayMs = Math.max(0, params.postOnlyVerifyDelayMs ?? (orderStyle === 'IOC_LIMIT' ? 50 : 150));
 
     if (
@@ -1490,7 +1600,6 @@ export class ExecutionEngineV7 {
     return this.symbolMutex.withLock(signal.symbol, async () => {
       if (
         this.store.getOrderByLinkId(baseOrderLinkId) ||
-        this.store.getOrderByLinkId(legacyLinkId) ||
         this.store.getOrderBySignalId(signal.id, config.executionMode, envScope)
       ) {
         return {
@@ -1573,11 +1682,13 @@ export class ExecutionEngineV7 {
       let finalRiskUsd = baseSignalSizing.riskUsd;
       let finalSlDistPct = baseSignalSizing.slDistPct;
       let finalLeverage = baseSignalSizing.leverage;
+      let finalRequiredMarginUsd = baseSignalSizing.requiredMarginUsd;
 
-      let activeOrderLinkId =
-        params.entryOrderType === 'POST_ONLY' && !envScope ? legacyLinkId : baseOrderLinkId;
+      let activeOrderLinkId = baseOrderLinkId;
       let bybitOrderId: string | null = null;
 
+      // [P1-LF-02] Compute raw sizing without margin check first, cap qty to baseSignalSizing.qty,
+      // then re-validate effectiveMinNotional and free margin on the capped notional & exact leverage.
       const recomputeCappedSizing = (candidatePrice: number) => {
         const raw = computeOneShotSizing({
           equityUsd,
@@ -1586,7 +1697,6 @@ export class ExecutionEngineV7 {
           entryPrice: candidatePrice,
           slPrice,
           instrument,
-          availableBalanceUsd: params.availableBalanceUsd,
         });
         if (!raw.ok) return raw;
         // Cap qty at baseSignalSizing.qty so adverse drift toward SL never inflates contract size
@@ -1595,11 +1705,32 @@ export class ExecutionEngineV7 {
         if (cappedQty < instrument.minQty || actualRisk <= 0) {
           return { ok: false as const, reason: `Capped qty ${cappedQty} below minQty ${instrument.minQty}` };
         }
+        const cappedNotionalUsd = Number((cappedQty * candidatePrice).toFixed(4));
+        const effectiveMinNotional = Math.max(5.5, instrument.minNotionalUsd);
+        if (cappedNotionalUsd < effectiveMinNotional) {
+          return {
+            ok: false as const,
+            reason: `Capped notional $${cappedNotionalUsd.toFixed(2)} below minNotionalUsd $${effectiveMinNotional} for ${instrument.symbol}`,
+          };
+        }
+        const cappedRequiredMarginUsd = Number(((cappedNotionalUsd / raw.leverage) * 1.005).toFixed(4));
+        if (
+          typeof params.availableBalanceUsd === 'number' &&
+          Number.isFinite(params.availableBalanceUsd) &&
+          params.availableBalanceUsd >= 0 &&
+          cappedRequiredMarginUsd > params.availableBalanceUsd
+        ) {
+          return {
+            ok: false as const,
+            reason: `Insufficient free margin for capped size: need $${cappedRequiredMarginUsd.toFixed(2)}, available $${params.availableBalanceUsd.toFixed(2)} (lev=${raw.leverage}x)`,
+          };
+        }
         return {
           ...raw,
           qty: cappedQty,
           riskUsd: actualRisk,
-          notionalUsd: Number((cappedQty * candidatePrice).toFixed(4)),
+          notionalUsd: cappedNotionalUsd,
+          requiredMarginUsd: cappedRequiredMarginUsd,
         };
       };
 
@@ -1614,7 +1745,7 @@ export class ExecutionEngineV7 {
           let bboBid: number | undefined;
           let bboAsk: number | undefined;
           try {
-            const bbo = await this.client.getTickerBbo(signal.symbol);
+            const bbo = params.prefetchedBbo ?? (await this.client.getTickerBbo(signal.symbol));
             if (bbo) {
               bboBid = bbo.bid1Price;
               bboAsk = bbo.ask1Price;
@@ -1659,6 +1790,7 @@ export class ExecutionEngineV7 {
           finalRiskUsd = sized.riskUsd;
           finalSlDistPct = sized.slDistPct;
           finalLeverage = sized.leverage;
+          finalRequiredMarginUsd = sized.requiredMarginUsd;
 
           await ensureIsolatedMarginFailClosed(this.client, signal.symbol, finalLeverage);
           await this.client.setLeverage(signal.symbol, finalLeverage);
@@ -1755,7 +1887,10 @@ export class ExecutionEngineV7 {
 
           for (let attempt = 0; attempt < maxPostOnlyAttempts; attempt++) {
             try {
-              const bbo = await this.client.getTickerBbo(signal.symbol);
+              const bbo =
+                attempt === 0 && params.prefetchedBbo
+                  ? params.prefetchedBbo
+                  : await this.client.getTickerBbo(signal.symbol);
               if (bbo) {
                 const clamped = clampPostOnlyLimitToBbo({
                   signalLimitPrice,
@@ -1799,6 +1934,7 @@ export class ExecutionEngineV7 {
             finalRiskUsd = sized.riskUsd;
             finalSlDistPct = sized.slDistPct;
             finalLeverage = sized.leverage;
+            finalRequiredMarginUsd = sized.requiredMarginUsd;
 
             if (!marginEnsured) {
               await ensureIsolatedMarginFailClosed(this.client, signal.symbol, finalLeverage);
@@ -1809,12 +1945,12 @@ export class ExecutionEngineV7 {
               lastPreparedLeverage = finalLeverage;
             }
 
-            const linkPrefix =
-              params.entryOrderType === 'POST_ONLY' && !envScope ? signal.id : `${envScope ? `${envScope.slice(0, 1).toLowerCase()}_` : ''}${signal.id}`;
-            activeOrderLinkId =
-              attempt === 0
-                ? buildV7OrderLinkId(linkPrefix)
-                : buildV7OrderLinkId(`${linkPrefix}_r${attempt}`);
+            activeOrderLinkId = buildScopedOrderLinkId(
+              signal.id,
+              config.executionMode,
+              envScope,
+              attempt
+            );
 
             // P0-01 Intent/Placement Barrier before exchange call
             this.store.upsertPlacementIntent({
@@ -1984,6 +2120,7 @@ export class ExecutionEngineV7 {
         placed: true,
         reason: `Placed ${config.executionMode} ${orderStyle} (${sleeve}) @ ${formatFixedDecimal(limitPrice, tickSize)} (qty=${formatFixedDecimal(finalQty, instrument.qtyStep)}, risk=$${finalRiskUsd})`,
         order,
+        requiredMarginUsd: finalRequiredMarginUsd,
       };
     });
   }

@@ -10,8 +10,10 @@ set -euo pipefail
 APP_DIR="${APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 SERVICE_NAME="${SERVICE_NAME:-apex-v7}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:3000/api/health}"
-BACKUP_DIR="${APP_DIR}/data/backups"
+# [P1-EL-02] Keep pre-deploy SQLite backups outside ./data so container mount & Docker context stay slim
+BACKUP_DIR="${BACKUP_DIR:-${APP_DIR}/backups}"
 DB_FILE="${APP_DIR}/data/apex_v7.sqlite"
+ROLLBACK_TAG="${ROLLBACK_TAG:-apex-v7:prev}"
 HEALTH_RETRIES="${HEALTH_RETRIES:-15}"
 HEALTH_SLEEP_SEC="${HEALTH_SLEEP_SEC:-2}"
 
@@ -25,6 +27,16 @@ fi
 
 PREV_SHA="$(git rev-parse HEAD)"
 echo "[deploy] Starting deploy in ${APP_DIR} (current HEAD: ${PREV_SHA:0:7})"
+
+# [P1-EL-02] Tag the currently running image as apex-v7:prev for instant zero-rebuild rollback on 1-GB VPS
+PREV_IMAGE_ID="$(docker compose images -q "$SERVICE_NAME" 2>/dev/null | head -n 1 || true)"
+COMPOSE_IMAGE_REF="$(docker inspect --format '{{.Config.Image}}' "$SERVICE_NAME" 2>/dev/null || true)"
+HAS_PREV_IMAGE="false"
+if [[ -n "$PREV_IMAGE_ID" ]]; then
+  docker tag "$PREV_IMAGE_ID" "$ROLLBACK_TAG"
+  HAS_PREV_IMAGE="true"
+  echo "[deploy] Tagged current image ${PREV_IMAGE_ID:0:12} as ${ROLLBACK_TAG}"
+fi
 
 if [[ -f "$DB_FILE" ]]; then
   mkdir -p "$BACKUP_DIR"
@@ -76,7 +88,13 @@ rollback() {
   docker compose logs --tail 30 "$SERVICE_NAME" >&2 || true
   echo "[deploy] Rolling back to ${PREV_SHA:0:7}..." >&2
   git reset --hard "$PREV_SHA" || true
-  docker compose up -d --build || true
+  if [[ "$HAS_PREV_IMAGE" == "true" && -n "$COMPOSE_IMAGE_REF" ]]; then
+    echo "[deploy] Restoring pre-deploy image ${ROLLBACK_TAG} -> ${COMPOSE_IMAGE_REF} (zero-rebuild rollback)..." >&2
+    docker tag "$ROLLBACK_TAG" "$COMPOSE_IMAGE_REF" || true
+    docker compose up -d --no-build || docker compose up -d --build || true
+  else
+    docker compose up -d --build || true
+  fi
   if wait_for_health; then
     echo "[deploy] Rollback to ${PREV_SHA:0:7} succeeded and service is healthy." >&2
   else
