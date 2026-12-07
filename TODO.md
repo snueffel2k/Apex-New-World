@@ -27,7 +27,10 @@
 
 ## 3. Quant Research (Pflicht: echter 22,3M `runFullStackReplay` + Paired Decomposition!)
 
-- *(Aktuell keine offenen Quant-Research-Hypothesen — Time-Decay, E1-Pyramiding & bedingter Time-Stop empirisch widerlegt & im ADR-Log in `AGENTS.md` dokumentiert.)*
+- [ ] **Range- / Mean-Reversion-Sleeve (kurzfristige Bodenbildungs-Setups) prüfen**
+  - Hypothese: Eigenständiges, unkorreliertes 3. Sleeve für `ADX < 20` / Range-Bound-Phasen (kurzfristige Mean-Reversion mit fixem TP statt weitem Chandelier), um die Seitwärts-Schwäche von `E1_PURE` & `S4B_XSEC` abzufedern.
+  - Pflicht-Abnahme: Echter 23M Full-Stack-Replay (Train + OOS, `TOUGH`-Slippage, echte 15m-Kerzen & 8h-Funding) inkl. Portfolio-Korrelation & Drawdown-Beitrag; erst bei klarem OOS-Plateau weiterverfolgen (sonst im ADR-Log in `AGENTS.md` verwerfen).
+- *(Abgeschlossen & verworfen: Time-Decay, E1-Pyramiding & bedingter Time-Stop — im ADR-Log in `AGENTS.md` dokumentiert.)*
 
 ---
 
