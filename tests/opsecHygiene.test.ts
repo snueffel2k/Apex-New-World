@@ -186,7 +186,7 @@ test('live repository OpSec hygiene invariant gate passes with zero violations a
   assert.match(dockerignore, /^\.agents\/?$/m, '.dockerignore must ignore .agents');
 
   if (fs.existsSync(path.join(ROOT_DIR, '.git'))) {
-    execFileSync('git', ['check-ignore', '-q', '.agents'], { cwd: ROOT_DIR });
+    execFileSync('git', ['check-ignore', '-q', '.agents/probe.md'], { cwd: ROOT_DIR });
     const trackedAgents = execFileSync('git', ['ls-files', '.agents'], {
       cwd: ROOT_DIR,
       encoding: 'utf8',
