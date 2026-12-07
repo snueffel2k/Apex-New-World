@@ -69,11 +69,33 @@ export function createMacroEvent(
   };
 }
 
+const SORTED_DEFAULT_MACRO_EVENTS: readonly MacroEventEntry[] = [...DEFAULT_MACRO_EVENTS_UTC].sort(
+  (a, b) => a.timestampMs - b.timestampMs
+);
+
+let memoizedMacroRawJson: string | undefined;
+let memoizedMacroEvents: readonly MacroEventEntry[] = SORTED_DEFAULT_MACRO_EVENTS;
+
+function getMemoizedEnvMacroEvents(
+  rawJson: string | undefined = process.env.MACRO_EVENTS_JSON
+): readonly MacroEventEntry[] {
+  const normalized = rawJson && rawJson.trim() !== '' ? rawJson : undefined;
+  if (normalized === memoizedMacroRawJson) {
+    return memoizedMacroEvents;
+  }
+  memoizedMacroRawJson = normalized;
+  memoizedMacroEvents =
+    normalized === undefined
+      ? SORTED_DEFAULT_MACRO_EVENTS
+      : loadMacroEventsFromEnv(normalized);
+  return memoizedMacroEvents;
+}
+
 export function loadMacroEventsFromEnv(
   rawJson: string | undefined = process.env.MACRO_EVENTS_JSON
 ): MacroEventEntry[] {
   if (!rawJson || rawJson.trim() === '') {
-    return [...DEFAULT_MACRO_EVENTS_UTC];
+    return [...SORTED_DEFAULT_MACRO_EVENTS];
   }
 
   let parsed: unknown;
@@ -81,12 +103,12 @@ export function loadMacroEventsFromEnv(
     parsed = JSON.parse(rawJson);
   } catch (err) {
     console.warn('[Apex v7] Failed to parse MACRO_EVENTS_JSON, falling back to default calendar:', err);
-    return [...DEFAULT_MACRO_EVENTS_UTC];
+    return [...SORTED_DEFAULT_MACRO_EVENTS];
   }
 
   if (!Array.isArray(parsed)) {
     console.warn('[Apex v7] MACRO_EVENTS_JSON must be a JSON array, falling back to default calendar.');
-    return [...DEFAULT_MACRO_EVENTS_UTC];
+    return [...SORTED_DEFAULT_MACRO_EVENTS];
   }
 
   const customEvents: MacroEventEntry[] = [];
@@ -115,7 +137,7 @@ export function loadMacroEventsFromEnv(
 
   if (customEvents.length === 0) {
     console.warn('[Apex v7] MACRO_EVENTS_JSON contained no valid events, falling back to default calendar.');
-    return [...DEFAULT_MACRO_EVENTS_UTC];
+    return [...SORTED_DEFAULT_MACRO_EVENTS];
   }
 
   const merged = new Map<string, MacroEventEntry>();
@@ -128,6 +150,13 @@ export function loadMacroEventsFromEnv(
   return Array.from(merged.values()).sort((a, b) => a.timestampMs - b.timestampMs);
 }
 
+function isAlreadySorted(events: readonly MacroEventEntry[]): boolean {
+  for (let i = 1; i < events.length; i++) {
+    if (events[i].timestampMs < events[i - 1].timestampMs) return false;
+  }
+  return true;
+}
+
 /**
  * Evaluates GATE-01 US Macro Stand-Down (`-60m` before to `+30m` after CPI / FOMC / NFP).
  */
@@ -137,11 +166,16 @@ export function evaluateMacroStandDown(
   preWindowMs: number = MACRO_PRE_EVENT_MS,
   postWindowMs: number = MACRO_POST_EVENT_MS
 ): MacroStandDownStatus {
-  const effectiveEvents = events ?? loadMacroEventsFromEnv();
+  const sorted: readonly MacroEventEntry[] =
+    events === undefined
+      ? getMemoizedEnvMacroEvents()
+      : isAlreadySorted(events)
+        ? events
+        : [...events].sort((a, b) => a.timestampMs - b.timestampMs);
+
   let activeEvent: MacroEventEntry | null = null;
   let nextEvent: MacroEventEntry | null = null;
 
-  const sorted = [...effectiveEvents].sort((a, b) => a.timestampMs - b.timestampMs);
   const lastEventTsMs = sorted.length > 0 ? sorted[sorted.length - 1].timestampMs : 0;
   const scheduleExpired = sorted.length === 0 || nowMs > lastEventTsMs + postWindowMs;
   const scheduleExpiringSoon =
@@ -150,12 +184,16 @@ export function evaluateMacroStandDown(
   for (const ev of sorted) {
     const startMs = ev.timestampMs - preWindowMs;
     const endMs = ev.timestampMs + postWindowMs;
-    if (nowMs >= startMs && nowMs <= endMs) {
+    if (!activeEvent && nowMs >= startMs && nowMs <= endMs) {
       activeEvent = ev;
-      break;
+      continue;
     }
-    if (ev.timestampMs > nowMs && (!nextEvent || ev.timestampMs < nextEvent.timestampMs)) {
+    if (ev.timestampMs > nowMs && (!activeEvent || ev.id !== activeEvent.id)) {
       nextEvent = ev;
+      // Sorted ascending: once we found nextEvent (and any activeEvent window containing nowMs has already been checked or passed)
+      if (activeEvent || startMs > nowMs) {
+        break;
+      }
     }
   }
 

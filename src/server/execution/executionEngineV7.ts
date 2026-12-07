@@ -18,7 +18,7 @@ import type {
   SleeveId,
 } from '../../shared/types.ts';
 import { isLiveExecutionPermitted } from '../config/runtimeConfig.ts';
-import { APEX_V7_UNIVERSE, getInstrumentMinSpec, normalizeBybitSymbol } from '../config/universe.ts';
+import { APEX_V7_UNIVERSE, getInstrumentMinSpec, normalizeBybitSymbol } from '../../shared/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import {
   createPhantomFromSignal,
@@ -612,8 +612,17 @@ export async function attachHardwareChandelier(params: {
   const markPrice = params.markPrice ?? params.entryPrice;
   const lastPrice = params.lastPrice ?? markPrice;
 
-  const rawSl =
-    params.side === 'LONG' ? params.entryPrice - slAbsDist : params.entryPrice + slAbsDist;
+  // [P2-LF-07] Mirror-Guard: if slPrice is already at/beyond entryPrice (breakeven or profit-trailed),
+  // NEVER mirror it back to the loss side via `entryPrice ∓ |entryPrice - slPrice|`!
+  const slAlreadyInProfitOrBe =
+    params.side === 'LONG'
+      ? params.slPrice >= params.entryPrice
+      : params.slPrice <= params.entryPrice;
+  const rawSl = slAlreadyInProfitOrBe
+    ? params.slPrice
+    : params.side === 'LONG'
+      ? params.entryPrice - slAbsDist
+      : params.entryPrice + slAbsDist;
   const candidateActivePrice = roundToTick(
     params.activationPriceOverride ??
       (params.side === 'LONG'
@@ -646,22 +655,17 @@ export async function attachHardwareChandelier(params: {
         ? params.currentSl
         : desiredSl;
 
-    stopLoss = assertNeverWidenSl({
-      side: params.side,
-      currentSl: params.currentSl ?? null,
-      newSl: targetSl,
-      markPrice,
-      tickSize: params.tickSize,
-    });
+    const roundedTargetSl = roundToTick(targetSl, params.tickSize);
 
+    // [P2-LF-05] In BAR_1H_MARK mode, check unchanged exchange SL BEFORE assertNeverWidenSl so a markPrice
+    // approaching an already-placed stop does not trigger spurious self-heal errors when no API write is needed.
     if (mode === 'BAR_1H_MARK') {
       const existingSl = params.currentSl ?? 0;
       const existingTrail = params.currentTrailingStop ?? 0;
-      // If exchange already holds the exact same (or tighter) MarkPrice stopLoss and no legacy trailingStop, skip redundant API call
       if (
         existingSl > 0 &&
         existingTrail <= 0 &&
-        Math.abs(existingSl - stopLoss) < params.tickSize * 0.5
+        Math.abs(existingSl - roundedTargetSl) < params.tickSize * 0.5
       ) {
         return {
           ok: true,
@@ -673,6 +677,18 @@ export async function attachHardwareChandelier(params: {
           retMsg: 'UNCHANGED',
         };
       }
+    }
+
+    stopLoss = assertNeverWidenSl({
+      side: params.side,
+      currentSl: params.currentSl ?? null,
+      newSl: targetSl,
+      markPrice,
+      tickSize: params.tickSize,
+    });
+
+    if (mode === 'BAR_1H_MARK') {
+      const existingTrail = params.currentTrailingStop ?? 0;
 
       const res = await params.client.setTradingStop({
         symbol: params.symbol,

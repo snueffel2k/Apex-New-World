@@ -165,6 +165,7 @@ export async function createApexV7Server(
   const heartbeat = new HeartbeatPinger({
     url: env.HEARTBEAT_URL,
     intervalSec: env.HEARTBEAT_INTERVAL_SEC,
+    healthCheck: () => store.ping() && watchdog.isHealthy(),
   });
 
   const app = express();
@@ -186,6 +187,7 @@ export async function createApexV7Server(
 
   app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'same-origin');
     next();
   });

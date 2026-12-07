@@ -5,7 +5,7 @@ import type {
   SignalDirection,
   SymbolBreadthStatus,
 } from '../../shared/types.ts';
-import { APEX_V7_UNIVERSE, MAJ10_SYMBOL_SET, normalizeBybitSymbol } from '../config/universe.ts';
+import { APEX_V7_UNIVERSE, MAJ10_SYMBOL_SET, normalizeBybitSymbol } from '../../shared/universe.ts';
 import { computeEmaSeries } from './indicators.ts';
 
 export const BREADTH_EMA_LENGTH = 480; // 20 days on 1h candles

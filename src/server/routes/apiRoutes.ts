@@ -27,7 +27,7 @@ import {
   isLiveExecutionPermitted,
   normalizeCppiMode,
 } from '../config/runtimeConfig.ts';
-import { APEX_V7_UNIVERSE, BYBIT_BTC_ANCHOR_SYMBOL, normalizeBybitSymbol } from '../config/universe.ts';
+import { APEX_V7_UNIVERSE, BYBIT_BTC_ANCHOR_SYMBOL, normalizeBybitSymbol } from '../../shared/universe.ts';
 import type { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import type { BybitV5Client } from '../execution/bybitV5Client.ts';
 import type { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { BybitInstrumentSpec, OhlcvBar } from '../../shared/types.ts';
-import { APEX_V7_UNIVERSE, BYBIT_INSTRUMENT_MIN_SPECS, normalizeBybitSymbol } from '../config/universe.ts';
+import { APEX_V7_UNIVERSE, BYBIT_INSTRUMENT_MIN_SPECS, normalizeBybitSymbol } from '../../shared/universe.ts';
 import type { BybitHttpRequest, BybitHttpResponse, BybitTransport } from '../execution/bybitV5Client.ts';
 
 export interface TwinQuote {

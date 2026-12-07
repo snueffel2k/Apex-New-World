@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { OhlcvBar } from '../src/shared/types.ts';
-import { APEX_V7_UNIVERSE, MAJ10_SYMBOLS } from '../src/server/config/universe.ts';
+import { APEX_V7_UNIVERSE, MAJ10_SYMBOLS } from '../src/shared/universe.ts';
 import {
   clampAdverseFundingVetoBps,
   clampHtfAdxThreshold,

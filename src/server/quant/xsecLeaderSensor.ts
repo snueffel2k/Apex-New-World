@@ -6,7 +6,7 @@ import type {
   SetupNameV7,
   SignalDirection,
 } from '../../shared/types.ts';
-import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../config/universe.ts';
+import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../../shared/universe.ts';
 import {
   computeAtrSeries,
   computeDmiAdxSeries,
@@ -232,10 +232,11 @@ export function scanXsecLeaderV7(input: XsecLeaderSensorInput): PureSignalV7[] {
       continue;
     }
 
-    // Strictly closed 4h SuperTrend direction (no 4h ADX gate for S4B)
-    const closed4h = bars4h.slice(0, p4 + 1);
+    // Strictly closed 4h SuperTrend direction (no 4h ADX gate for S4B); cap slice to 300 bars (~50d, <1e-13 drift)
+    const start4h = Math.max(0, p4 - 299);
+    const closed4h = bars4h.slice(start4h, p4 + 1);
     const st = computeSuperTrendSeries(closed4h, htfSuperTrendFactor, htfSuperTrendAtrPeriod);
-    const stDir = st.direction[p4];
+    const stDir = st.direction[st.direction.length - 1];
     const htfTrend: HtfTrendState = stDir === -1 ? 'BULL' : stDir === 1 ? 'BEAR' : 'NEUTRAL';
 
     const dmi4hSlice = closed4h.length > 250 ? closed4h.slice(closed4h.length - 250) : closed4h;
@@ -328,13 +329,23 @@ export function scanXsecLeaderV7(input: XsecLeaderSensorInput): PureSignalV7[] {
       ? item.close - clamp(item.close - rawSl, minSlOffset, maxSlOffset)
       : item.close + clamp(rawSl - item.close, minSlOffset, maxSlOffset);
 
-    const slDistPct = (Math.abs(limitPrice - slPrice) / limitPrice) * 100;
-    if (!Number.isFinite(slDistPct) || slDistPct <= 0) {
+    // [P2-LF-01] Signed stop distance rejects inverted SL when extreme ATR > 40% pushes limitPrice past clamped 8% SL
+    const signedSlDist = isLong ? limitPrice - slPrice : slPrice - limitPrice;
+    const slDistPct = (signedSlDist / limitPrice) * 100;
+    if (!Number.isFinite(signedSlDist) || signedSlDist <= 0 || !Number.isFinite(slDistPct) || slDistPct <= 0) {
       continue;
     }
 
-    if (s4bMaxSlPct > 0 && slDistPct > s4bMaxSlPct) {
-      rejectReasons.push(`GUARD2_S4B_WIDE_SL_${slDistPct.toFixed(2)}PCT`);
+    // [P2-LF-01] Evaluate GUARD-2 s4bMaxSlPct against unclamped rawSl as well so 8% clamp cannot bypass GUARD-2 at extreme ATR >= 16.75%
+    const signedRawSlDist = isLong ? limitPrice - rawSl : rawSl - limitPrice;
+    const rawSlDistPct = (signedRawSlDist / limitPrice) * 100;
+    const guardSlPct = Math.max(
+      slDistPct,
+      Number.isFinite(rawSlDistPct) && rawSlDistPct > 0 ? rawSlDistPct : slDistPct
+    );
+
+    if (s4bMaxSlPct > 0 && guardSlPct > s4bMaxSlPct) {
+      rejectReasons.push(`GUARD2_S4B_WIDE_SL_${guardSlPct.toFixed(2)}PCT`);
     }
 
     const passesE1Pure = rejectReasons.length === 0;

@@ -1904,6 +1904,29 @@ export class SqliteStoreV7 {
     return row ? this.mapRadarSetupRow(row) : null;
   }
 
+  public getLatestRadarSignalTsMsBySymbol(symbol: string, upToTsMs?: number): number | null {
+    const row =
+      typeof upToTsMs === 'number' && Number.isFinite(upToTsMs)
+        ? (this.db
+            .prepare(
+              `SELECT MAX(signal_ts_ms) AS max_ts FROM radar_setups WHERE symbol = ? AND signal_ts_ms <= ?`
+            )
+            .get(symbol, upToTsMs) as { max_ts?: number | null } | undefined)
+        : (this.db
+            .prepare(`SELECT MAX(signal_ts_ms) AS max_ts FROM radar_setups WHERE symbol = ?`)
+            .get(symbol) as { max_ts?: number | null } | undefined);
+    return typeof row?.max_ts === 'number' && Number.isFinite(row.max_ts) ? row.max_ts : null;
+  }
+
+  public ping(): boolean {
+    try {
+      const row = this.db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
+      return row?.ok === 1;
+    } catch {
+      return false;
+    }
+  }
+
   public listRadarSetups(limit = 100): RadarSetupRecord[] {
     const rows = this.db
       .prepare(`SELECT * FROM radar_setups ORDER BY signal_ts_ms DESC LIMIT ?`)

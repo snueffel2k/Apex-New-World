@@ -1,5 +1,8 @@
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import type { RadarAiReview, RadarSetupRecord } from '../../shared/types.ts';
+
+const deflateAsync = promisify(zlib.deflate);
 
 // --- Pure Zero-Dependency PNG Chart Rasterizer (Node built-in node:zlib only) ---
 
@@ -33,7 +36,11 @@ function makePngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
 }
 
-function encodeRgbPng(width: number, height: number, rgb: Uint8Array): Buffer {
+function preparePngRawAndIhdr(
+  width: number,
+  height: number,
+  rgb: Uint8Array
+): { raw: Buffer; ihdr: Buffer } {
   const stride = width * 3;
   const raw = Buffer.alloc((stride + 1) * height);
   for (let y = 0; y < height; y++) {
@@ -49,8 +56,10 @@ function encodeRgbPng(width: number, height: number, rgb: Uint8Array): Buffer {
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
+  return { raw, ihdr };
+}
 
-  const compressed = zlib.deflateSync(raw, { level: 6 });
+function assemblePng(ihdr: Buffer, compressed: Buffer): Buffer {
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   return Buffer.concat([
     sig,
@@ -58,6 +67,18 @@ function encodeRgbPng(width: number, height: number, rgb: Uint8Array): Buffer {
     makePngChunk('IDAT', compressed),
     makePngChunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+function encodeRgbPng(width: number, height: number, rgb: Uint8Array): Buffer {
+  const { raw, ihdr } = preparePngRawAndIhdr(width, height, rgb);
+  const compressed = zlib.deflateSync(raw, { level: 6 });
+  return assemblePng(ihdr, compressed);
+}
+
+async function encodeRgbPngAsync(width: number, height: number, rgb: Uint8Array): Promise<Buffer> {
+  const { raw, ihdr } = preparePngRawAndIhdr(width, height, rgb);
+  const compressed = await deflateAsync(raw, { level: 6 });
+  return assemblePng(ihdr, compressed);
 }
 
 type Rgb = readonly [number, number, number];
@@ -129,11 +150,7 @@ class TinyCanvas {
   }
 }
 
-/**
- * Renders a crisp 840x460 PNG candlestick + Bear Pennant geometry + 1D support chart
- * without any native graphics library (pure Node built-in zlib).
- */
-export function renderPennantChartPngBuffer(setup: RadarSetupRecord): Buffer {
+function renderPennantCanvas(setup: RadarSetupRecord): { width: number; height: number; rgb: Uint8Array } {
   const width = 840;
   const height = 460;
   const padL = 24;
@@ -148,7 +165,7 @@ export function renderPennantChartPngBuffer(setup: RadarSetupRecord): Buffer {
   const canvas = new TinyCanvas(width, height, [15, 23, 42]); // slate-900
   const candles = setup.geometry.candles4h;
   if (candles.length === 0) {
-    return encodeRgbPng(width, height, canvas.rgb);
+    return { width, height, rgb: canvas.rgb };
   }
 
   // Price bounds include candles, SL, TP1, and nearby 1D supports
@@ -237,11 +254,12 @@ export function renderPennantChartPngBuffer(setup: RadarSetupRecord): Buffer {
   const h1Idx = findClosestIdx(setup.geometry.h1.openTime);
   const l1Idx = findClosestIdx(setup.geometry.l1.openTime);
 
+  // [P2-LF-03] End pennant lines at exact xAt(brkIdx) to match upperLineAtBrk / lowerLineAtBrk slope accurately
   // Upper descending line (amber)
   canvas.drawLine(
     xAt(h1Idx),
     yAt(setup.geometry.h1.price),
-    xAt(brkIdx + 2),
+    xAt(brkIdx),
     yAt(setup.geometry.upperLineAtBrk),
     [245, 158, 11],
     3
@@ -250,7 +268,7 @@ export function renderPennantChartPngBuffer(setup: RadarSetupRecord): Buffer {
   canvas.drawLine(
     xAt(l1Idx),
     yAt(setup.geometry.l1.price),
-    xAt(brkIdx + 2),
+    xAt(brkIdx),
     yAt(setup.geometry.lowerLineAtBrk),
     [56, 189, 248],
     3
@@ -281,11 +299,32 @@ export function renderPennantChartPngBuffer(setup: RadarSetupRecord): Buffer {
     ); // TP2 3R dashed teal
   }
 
-  return encodeRgbPng(width, height, canvas.rgb);
+  return { width, height, rgb: canvas.rgb };
+}
+
+/**
+ * Renders a crisp 840x460 PNG candlestick + Bear Pennant geometry + 1D support chart
+ * without any native graphics library (pure Node built-in zlib).
+ */
+export function renderPennantChartPngBuffer(setup: RadarSetupRecord): Buffer {
+  const { width, height, rgb } = renderPennantCanvas(setup);
+  return encodeRgbPng(width, height, rgb);
+}
+
+/**
+ * Non-blocking async variant using libuv threadpool `zlib.deflate` ([P2-EL-02]).
+ */
+export async function renderPennantChartPngBufferAsync(setup: RadarSetupRecord): Promise<Buffer> {
+  const { width, height, rgb } = renderPennantCanvas(setup);
+  return encodeRgbPngAsync(width, height, rgb);
 }
 
 export function renderPennantChartPngBase64(setup: RadarSetupRecord): string {
   return renderPennantChartPngBuffer(setup).toString('base64');
+}
+
+export async function renderPennantChartPngBase64Async(setup: RadarSetupRecord): Promise<string> {
+  return (await renderPennantChartPngBufferAsync(setup)).toString('base64');
 }
 
 export interface GeminiReviewOptions {
@@ -384,7 +423,7 @@ export async function analyzeSetupWithGemini(
   const fetchFn = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 45_000;
 
-  const pngBase64 = renderPennantChartPngBase64(setup);
+  const pngBase64 = await renderPennantChartPngBase64Async(setup);
 
   const supportsBelow = setup.geometry.dailySupportLevels
     .filter((s) => s < setup.retestLimitPrice)
@@ -426,7 +465,8 @@ export async function analyzeSetupWithGemini(
     'Antworte AUSSCHLIESSLICH auf Deutsch gemäß dem vorgegebenen JSON-Schema.',
   ].join('\n');
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  // [P2-GAP-01] Send API key via x-goog-api-key header (never expose secrets in URL query params!)
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -463,7 +503,10 @@ export async function analyzeSetupWithGemini(
   try {
     const res = await fetchFn(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       signal: controller.signal,
       body: JSON.stringify({
         contents: [

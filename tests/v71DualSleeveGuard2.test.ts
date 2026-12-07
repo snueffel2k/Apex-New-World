@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { DEFAULT_RUNTIME_CONFIG } from '../src/server/config/runtimeConfig.ts';
-import { APEX_V7_UNIVERSE } from '../src/server/config/universe.ts';
+import { APEX_V7_UNIVERSE } from '../src/shared/universe.ts';
 import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
 import { BybitV5Client } from '../src/server/execution/bybitV5Client.ts';
 import {

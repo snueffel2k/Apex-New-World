@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowDownUp,
@@ -22,8 +22,12 @@ import type {
   SleeveDriftReport,
   SleeveId,
 } from '../shared/types.ts';
-import { TradeChartModal, type InspectedTrade } from './TradeChartModal.tsx';
+import type { InspectedTrade } from './TradeChartModal.tsx';
 import { InfoTip } from './InfoTip.tsx';
+
+const TradeChartModal = lazy(() =>
+  import('./TradeChartModal.tsx').then((m) => ({ default: m.TradeChartModal }))
+);
 
 interface ScannerForensicsTabProps {
   breadth: BreadthSnapshot | null;
@@ -781,12 +785,16 @@ export function ScannerForensicsTab({
         )}
       </section>
 
-      <TradeChartModal
-        trade={inspectedTrade}
-        defaultTrailR={defaultTrailR}
-        defaultActivationR={defaultActivationR}
-        onClose={() => setInspectedTrade(null)}
-      />
+      {inspectedTrade && (
+        <Suspense fallback={null}>
+          <TradeChartModal
+            trade={inspectedTrade}
+            defaultTrailR={defaultTrailR}
+            defaultActivationR={defaultActivationR}
+            onClose={() => setInspectedTrade(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

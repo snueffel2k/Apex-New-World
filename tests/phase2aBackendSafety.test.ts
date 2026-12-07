@@ -14,7 +14,7 @@ import { DEFAULT_RUNTIME_CONFIG } from '../src/server/config/runtimeConfig.ts';
 import {
   APEX_V7_UNIVERSE,
   BYBIT_INSTRUMENT_MIN_SPECS,
-} from '../src/server/config/universe.ts';
+} from '../src/shared/universe.ts';
 import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
 import {
   BybitApiError,

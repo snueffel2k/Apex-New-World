@@ -14,7 +14,7 @@ import {
   normalizeCppiMode,
   resolveBybitEnvironment,
 } from '../src/server/config/runtimeConfig.ts';
-import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../src/server/config/universe.ts';
+import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../src/shared/universe.ts';
 import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
 import { BybitV5Client, type BybitTickerBbo } from '../src/server/execution/bybitV5Client.ts';
 import {

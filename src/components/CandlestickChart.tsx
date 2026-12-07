@@ -16,7 +16,7 @@ import {
 } from 'lightweight-charts';
 import { AlertTriangle, RefreshCw, RotateCcw, Target } from 'lucide-react';
 import { getChartOverlayPalette } from '../utils/chartThemePalette.ts';
-import { getDynamicPriceDecimals } from '../utils/pricePrecision.ts';
+import { getDynamicPriceDecimals } from '../shared/pricePrecision.ts';
 import { TradingViewLinkControls, toTvIntervalCode } from '../utils/tradingviewLinks.tsx';
 
 export interface CandleBar {

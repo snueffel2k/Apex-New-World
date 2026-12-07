@@ -4,7 +4,7 @@ import {
   formatDynamicPrice,
   formatDynamicPriceUsd,
   getDynamicPriceDecimals,
-} from '../src/utils/pricePrecision.ts';
+} from '../src/shared/pricePrecision.ts';
 import {
   computeManualRadarSizing,
   computePresetRiskUsd,

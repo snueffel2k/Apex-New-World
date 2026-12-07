@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Activity, Clock, ShieldCheck, X } from 'lucide-react';
 import type { OrderRecord, PositionRecord } from '../shared/types.ts';
 import { getChartOverlayPalette, useActiveUiTheme } from '../utils/chartThemePalette.ts';
-import { formatDynamicPrice } from '../utils/pricePrecision.ts';
+import { formatDynamicPrice } from '../shared/pricePrecision.ts';
 import {
   CandlestickChart,
   type ChartMarkerSpec,

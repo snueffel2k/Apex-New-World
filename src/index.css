@@ -30,3 +30,14 @@
   background: #334155;
   border-radius: 3px;
 }
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(2, 6, 23, 0.8);
+  backdrop-filter: blur(4px);
+}

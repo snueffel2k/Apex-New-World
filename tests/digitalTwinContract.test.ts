@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { createApexV7Server } from '../server.ts';
 import { DEFAULT_RUNTIME_CONFIG } from '../src/server/config/runtimeConfig.ts';
-import { BYBIT_INSTRUMENT_MIN_SPECS } from '../src/server/config/universe.ts';
+import { BYBIT_INSTRUMENT_MIN_SPECS } from '../src/shared/universe.ts';
 import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
 import { BybitV5Client } from '../src/server/execution/bybitV5Client.ts';
 import { ExecutionEngineV7 } from '../src/server/execution/executionEngineV7.ts';

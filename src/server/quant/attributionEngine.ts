@@ -321,11 +321,16 @@ export function stepPhantomTrade(
     }
 
     if (!fillBar) {
-      if (nowMs >= next.signalTsMs + next.limitTtlMs) {
+      const expiryTsMs = next.signalTsMs + next.limitTtlMs;
+      // [P2-LF-02] Wait until the 1h bar overlapping the TTL window (e.g. 10:00..11:00 for 45m E1 TTL) has closed
+      const requiredBarCloseMs = Math.ceil(expiryTsMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+      const latestClosedBarCloseMs =
+        closedBars.length > 0 ? closedBars[closedBars.length - 1].open_time + ONE_HOUR_MS : 0;
+      if (nowMs >= requiredBarCloseMs && latestClosedBarCloseMs >= requiredBarCloseMs) {
         next = {
           ...next,
           status: 'EXPIRED',
-          closedAtMs: Math.min(nowMs, next.signalTsMs + next.limitTtlMs),
+          closedAtMs: Math.min(nowMs, expiryTsMs),
           trueR: 0,
           closeReason: 'LIMIT_EXPIRED',
           updatedAtMs: nowMs,

@@ -1,5 +1,5 @@
 import { DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
-import { normalizeBybitSymbol } from '../config/universe.ts';
+import { normalizeBybitSymbol } from '../../shared/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { BybitV5Client } from '../execution/bybitV5Client.ts';
 import { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';

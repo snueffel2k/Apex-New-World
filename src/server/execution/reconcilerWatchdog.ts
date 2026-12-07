@@ -1,3 +1,4 @@
+import http from 'node:http';
 import https from 'node:https';
 import type {
   BybitEnvironment,
@@ -8,7 +9,7 @@ import type {
   RuntimeConfig,
   RuntimeDiagnostics,
 } from '../../shared/types.ts';
-import { normalizeBybitSymbol } from '../config/universe.ts';
+import { normalizeBybitSymbol } from '../../shared/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { ONE_HOUR_MS } from '../quant/pureSensorV7.ts';
 import {
@@ -31,6 +32,7 @@ import {
   computeTrueR,
   computeZeroLiqLeverage,
   formatFixedDecimal,
+  roundToTick,
 } from './safetyKernel.ts';
 
 export interface NtfyNotificationParams {
@@ -40,6 +42,10 @@ export interface NtfyNotificationParams {
   message: string;
   priority?: 'min' | 'low' | 'default' | 'high' | 'urgent';
   tags?: string[];
+  cooldownKey?: string;
+  cooldownMs?: number;
+  bypassCooldown?: boolean;
+  nowMs?: number;
 }
 
 export interface LiveAccountSnapshot {
@@ -62,6 +68,19 @@ const ntfyIpv4Agent = new https.Agent({
   family: 4,
 });
 
+const ntfyHttpIpv4Agent = new http.Agent({
+  keepAlive: false,
+  family: 4,
+});
+
+export const GLOBAL_NTFY_ALERT_COOLDOWN_MS = 15 * 60_000;
+const DEFAULT_NTFY_DEDUPE_COOLDOWN_MS = 60_000;
+const globalNtfyLastSentByKey = new Map<string, number>();
+
+export function resetNtfyCooldownsForTests(): void {
+  globalNtfyLastSentByKey.clear();
+}
+
 function sanitizeHeaderValue(val: string): string {
   const cleaned = val.replace(/[\r\n]/g, ' ').trim();
   if (/^[\x20-\x7e]*$/.test(cleaned)) {
@@ -73,6 +92,34 @@ function sanitizeHeaderValue(val: string): string {
 export async function sendNtfyNotification(params: NtfyNotificationParams): Promise<boolean> {
   const topic = (params.topic ?? process.env.NTFY_TOPIC ?? '').trim();
   if (!topic) return false;
+
+  // [P2-GAP-02] Global INV_10 alert-storm cooldown across all callers (engine, watchdog, unhandledRejection)
+  if (!params.bypassCooldown) {
+    const nowMs = params.nowMs ?? Date.now();
+    const isHighOrUrgent = params.priority === 'high' || params.priority === 'urgent';
+    const effectiveCooldownMs =
+      typeof params.cooldownMs === 'number' && Number.isFinite(params.cooldownMs) && params.cooldownMs >= 0
+        ? params.cooldownMs
+        : isHighOrUrgent
+          ? GLOBAL_NTFY_ALERT_COOLDOWN_MS
+          : DEFAULT_NTFY_DEDUPE_COOLDOWN_MS;
+    if (effectiveCooldownMs > 0) {
+      const key =
+        params.cooldownKey ??
+        (isHighOrUrgent
+          ? `${topic}|${params.title}`
+          : `${topic}|${params.title}|${params.message.slice(0, 120)}`);
+      const prevMs = globalNtfyLastSentByKey.get(key);
+      if (prevMs !== undefined && nowMs - prevMs < effectiveCooldownMs) {
+        return false;
+      }
+      globalNtfyLastSentByKey.set(key, nowMs);
+      if (globalNtfyLastSentByKey.size > 500) {
+        const oldestKey = globalNtfyLastSentByKey.keys().next().value;
+        if (oldestKey !== undefined) globalNtfyLastSentByKey.delete(oldestKey);
+      }
+    }
+  }
 
   const baseUrl = (params.baseUrl ?? process.env.NTFY_BASE_URL ?? 'https://ntfy.sh').replace(/\/+$/, '');
   const url = `${baseUrl}/${encodeURIComponent(topic)}`;
@@ -89,6 +136,11 @@ export async function sendNtfyNotification(params: NtfyNotificationParams): Prom
 
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        finish(false);
+        return;
+      }
+      const isHttps = parsed.protocol === 'https:';
       const headers: Record<string, string> = {
         'Content-Type': 'text/plain; charset=utf-8',
         Title: sanitizeHeaderValue(params.title),
@@ -98,16 +150,17 @@ export async function sendNtfyNotification(params: NtfyNotificationParams): Prom
         headers.Tags = sanitizeHeaderValue(params.tags.join(','));
       }
 
-      const req = https.request(
+      const requestFn = isHttps ? https.request : http.request;
+      const req = requestFn(
         {
           protocol: parsed.protocol,
           hostname: parsed.hostname,
-          port: parsed.port || 443,
+          port: parsed.port || (isHttps ? 443 : 80),
           path: `${parsed.pathname}${parsed.search}`,
           method: 'POST',
           headers,
           family: 4,
-          agent: ntfyIpv4Agent,
+          agent: isHttps ? ntfyIpv4Agent : ntfyHttpIpv4Agent,
           timeout: 5_000,
         },
         (res) => {
@@ -226,6 +279,8 @@ export class ReconcilerWatchdog {
   private reconcileInFlightPromise: Promise<ReconcileCycleResult> | null = null;
   private hourlyScanInFlightPromise: Promise<void> | null = null;
   private shuttingDown = false;
+  private startedAtMs: number | null = null;
+  private lastReconcileCompletedAtMs: number | null = null;
   private consecutiveReconcileErrors = 0;
   private consecutiveHourlyScanErrors = 0;
   private cachedLiveSnapshot: LiveAccountSnapshot | null = null;
@@ -258,6 +313,22 @@ export class ReconcilerWatchdog {
 
   public hasActiveForcedExit(positionId: string): boolean {
     return this.forcedExitStateByPos.has(positionId);
+  }
+
+  /**
+   * [P2-GAP-03] Health signal for dead-man's-switch HeartbeatPinger coupling.
+   * Returns false if shutting down, after >=5 consecutive reconcile errors, or if reconcile loop stalled > maxStaleMs.
+   */
+  public isHealthy(nowMs = Date.now(), maxStaleMs = 5 * 60_000): boolean {
+    if (this.shuttingDown) return false;
+    if (this.consecutiveReconcileErrors >= 5) return false;
+    if (this.startedAtMs !== null) {
+      const referenceMs = this.lastReconcileCompletedAtMs ?? this.startedAtMs;
+      if (nowMs - referenceMs > maxStaleMs) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private ensureClaimedIdsLoaded(): void {
@@ -465,6 +536,7 @@ export class ReconcilerWatchdog {
     onHourlyScan?: () => Promise<void>;
   } = {}): void {
     this.shuttingDown = false;
+    this.startedAtMs = Date.now();
     const intervalMs = options.reconcileIntervalMs ?? 30_000;
     if (!this.reconcileTimer) {
       this.reconcileTimer = setInterval(() => {
@@ -581,8 +653,16 @@ export class ReconcilerWatchdog {
     const norm = normalizeBybitSymbol(symbol);
     const provided = bars1hBySymbol?.get(norm);
     if (provided) return provided;
+    const expectedLatestClosedOpen = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS - ONE_HOUR_MS;
     const cached = this.engine.getCachedClosedBars1h(norm);
-    if (cached && cached.length > 0) return cached;
+    // [P2-LF-05] Only trust klineCache1h when it already covers the latest closed 1h bar!
+    if (
+      cached &&
+      cached.length > 0 &&
+      cached[cached.length - 1].open_time >= expectedLatestClosedOpen
+    ) {
+      return cached;
+    }
     const hourBucket = Math.floor(nowMs / ONE_HOUR_MS);
     const fallbackCached = this.fallbackBars1hCache.get(norm);
     if (fallbackCached && fallbackCached.hourBucket === hourBucket && fallbackCached.bars.length > 0) {
@@ -592,11 +672,12 @@ export class ReconcilerWatchdog {
       const bars = await this.client.getKlines(norm, '60', 200);
       if (bars.length > 0) {
         this.fallbackBars1hCache.set(norm, { hourBucket, bars });
+        return bars;
       }
-      return bars;
     } catch {
-      return [];
+      // fall back to stale cache if available rather than returning empty
     }
+    return cached && cached.length > 0 ? cached : [];
   }
 
   private computeClosed1hExtremeSinceEntry(
@@ -2197,30 +2278,45 @@ export class ReconcilerWatchdog {
             const needsTickHeal =
               !isBar1hMode &&
               (!pos.hardwareStopVerified || livePos.stopLoss <= 0 || livePos.trailingStop <= 0);
+
+            let bar1hSpec: BybitInstrumentSpec | null = null;
+            let bar1hTickSize = 0;
+            let bar1hRatchetAdvancesSl = false;
+            if (isBar1hMode && chandelierActivated) {
+              bar1hSpec = await this.engine.resolveInstrumentSpec(
+                pos.symbol,
+                options.instrumentOverrides
+              );
+              bar1hTickSize = resolveTickSize(bar1hSpec, pos.entryPrice);
+              const roundedCandidateSl = roundToTick(candidateChandelierSl, bar1hTickSize);
+              // [P2-LF-05] Close 0.5*tickSize rounding dead-zone: only advance when rounded SL strictly improves livePos.stopLoss
+              bar1hRatchetAdvancesSl =
+                livePos.stopLoss <= 0 ||
+                (pos.side === 'LONG'
+                  ? roundedCandidateSl >= livePos.stopLoss + bar1hTickSize * 0.5
+                  : roundedCandidateSl <= livePos.stopLoss - bar1hTickSize * 0.5);
+            }
+
             const needsBar1hSync =
               isBar1hMode &&
               (activeForcedChandelier ||
                 !pos.hardwareStopVerified ||
                 livePos.stopLoss <= 0 ||
                 livePos.trailingStop > 0 ||
-                (chandelierActivated &&
-                  (pos.side === 'LONG'
-                    ? candidateChandelierSl > livePos.stopLoss + 1e-9
-                    : candidateChandelierSl < livePos.stopLoss - 1e-9)));
+                bar1hRatchetAdvancesSl);
 
             if (needsTickHeal || needsBar1hSync) {
-              const spec = await this.engine.resolveInstrumentSpec(
-                pos.symbol,
-                options.instrumentOverrides
-              );
-              const tickSize = resolveTickSize(spec, pos.entryPrice);
+              const spec =
+                bar1hSpec ??
+                (await this.engine.resolveInstrumentSpec(pos.symbol, options.instrumentOverrides));
+              const tickSize = bar1hTickSize > 0 ? bar1hTickSize : resolveTickSize(spec, pos.entryPrice);
 
               // CRITICAL: If a 1h candle pumped past activation and pulled back >1.4R BEFORE closing,
               // `livePos.markPrice` is ALREADY past `candidateChandelierSl` (so Bybit /trading-stop cannot place a resting SL).
               // Execute immediate reduceOnly Market close (with flat-verification + retry loop on partial fills)!
               const chandelierAlreadyBreached =
                 activeForcedChandelier ||
-                (chandelierActivated &&
+                (bar1hRatchetAdvancesSl &&
                   livePos.markPrice > 0 &&
                   (pos.side === 'LONG'
                     ? livePos.markPrice <= candidateChandelierSl + 3 * tickSize
@@ -2395,6 +2491,7 @@ export class ReconcilerWatchdog {
         });
       }
 
+      this.lastReconcileCompletedAtMs = Date.now();
       return result;
     })();
 

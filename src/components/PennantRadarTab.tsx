@@ -23,9 +23,9 @@ import type {
   RadarSetupStatus,
   RadarUserDecision,
 } from '../shared/types.ts';
-import { getInstrumentMinSpec } from '../server/config/universe.ts';
+import { getInstrumentMinSpec } from '../shared/universe.ts';
 import { getChartOverlayPalette, useActiveUiTheme } from '../utils/chartThemePalette.ts';
-import { formatDynamicPrice } from '../utils/pricePrecision.ts';
+import { formatDynamicPrice } from '../shared/pricePrecision.ts';
 import { computeManualRadarSizing, computePresetRiskUsd } from '../utils/radarSizing.ts';
 import { TradingViewLinkControls } from '../utils/tradingviewLinks.tsx';
 import {
@@ -388,7 +388,7 @@ function PennantSvgChart({
         <line
           x1={xAt(h1Idx)}
           y1={yAt(setup.geometry.h1.price)}
-          x2={xAt(brkIdx + 2)}
+          x2={xAt(brkIdx)}
           y2={yAt(setup.geometry.upperLineAtBrk)}
           stroke={pal.upperTrendLine}
           strokeWidth="2.2"
@@ -396,7 +396,7 @@ function PennantSvgChart({
         <line
           x1={xAt(l1Idx)}
           y1={yAt(setup.geometry.l1.price)}
-          x2={xAt(brkIdx + 2)}
+          x2={xAt(brkIdx)}
           y2={yAt(setup.geometry.lowerLineAtBrk)}
           stroke={pal.lowerTrendLine}
           strokeWidth="2.2"

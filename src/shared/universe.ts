@@ -1,4 +1,4 @@
-import type { BybitInstrumentSpec } from '../../shared/types.ts';
+import type { BybitInstrumentSpec } from './types.ts';
 
 export const BYBIT_BTC_ANCHOR_SYMBOL = 'BTCUSDT';
 

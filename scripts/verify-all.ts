@@ -66,10 +66,63 @@ function runStep(label: string, cmd: string, args: string[], envOverrides?: Reco
   });
 }
 
-function main(): void {
+async function runColdBootVerification(): Promise<void> {
+  console.log('\n▶ [4/5] Node 22 Native Production Cold-Boot Verification (`createApexV7Server`)');
+  const { createApexV7Server } = await import('../server.ts');
+  const srv = await createApexV7Server({
+    dbPath: ':memory:',
+    enableFrontend: true,
+    startWatchdog: false,
+    runInitialScan: false,
+    env: {
+      NODE_ENV: 'production',
+      BYBIT_ENV: 'DEMO',
+      EXECUTION_MODE: 'SHADOW',
+      OWNER_PIN: '12345678',
+      APEX_VAULT_SECRET: 'cold-boot-verify-secret-32-chars!!',
+    },
+  });
+
+  const httpSrv = await srv.start(0);
+  try {
+    const addr = httpSrv.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Cold-boot server failed to bind an ephemeral TCP port');
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    if (healthRes.status !== 200) {
+      throw new Error(`Cold-boot /api/health returned HTTP ${healthRes.status}`);
+    }
+    const xfo = healthRes.headers.get('x-frame-options');
+    if (xfo !== 'DENY') {
+      throw new Error(`Cold-boot missing X-Frame-Options: DENY (got ${String(xfo)})`);
+    }
+    const healthJson = (await healthRes.json()) as { ok?: boolean; service?: string };
+    if (!healthJson.ok) {
+      throw new Error(`Cold-boot /api/health payload not ok: ${JSON.stringify(healthJson)}`);
+    }
+
+    const indexRes = await fetch(`${baseUrl}/`);
+    if (indexRes.status !== 200) {
+      throw new Error(`Cold-boot GET / returned HTTP ${indexRes.status}`);
+    }
+    const html = await indexRes.text();
+    if (!html.includes('<div id="root">')) {
+      throw new Error('Cold-boot GET / did not serve built dist/index.html');
+    }
+
+    console.log(`  ✓ Cold-boot OK (${baseUrl}/api/health -> 200, X-Frame-Options=DENY, dist/index.html served)`);
+  } finally {
+    await srv.shutdown();
+  }
+}
+
+async function main(): Promise<void> {
   const t0 = Date.now();
   console.log('====================================================================');
-  console.log(' APEX v7.0 ZERO-UPSIE 5-GATE VERIFICATION SUITE (`verify:all`)');
+  console.log(' APEX v7.1 ZERO-UPSIE 5-GATE VERIFICATION SUITE (`verify:all`)');
   console.log('====================================================================');
 
   console.log('\n▶ [0/5] Portability, Standalone & OpSec Hygiene Check (0 external paths, 0 secrets)');
@@ -86,12 +139,7 @@ function main(): void {
     ['test']
   );
   runStep('[3/5] Production Frontend Bundle (`vite build`)', 'npm', ['run', 'build']);
-  runStep(
-    '[4/5] Node 22 Native Production Cold-Boot Verification',
-    process.execPath,
-    ['--no-warnings', 'server.ts'],
-    { NODE_ENV: 'production', APEX_V7_NO_LISTEN: '1' }
-  );
+  await runColdBootVerification();
 
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   console.log('\n====================================================================');
@@ -99,4 +147,7 @@ function main(): void {
   console.log('====================================================================');
 }
 
-main();
+void main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

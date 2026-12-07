@@ -1,9 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Crosshair, Lock, LogOut, Palette, Radar, Shield, Terminal, Unlock } from 'lucide-react';
 import { LiveCockpitTab } from './components/LiveCockpitTab.tsx';
-import { PennantRadarTab } from './components/PennantRadarTab.tsx';
-import { SafetySettingsTab } from './components/SafetySettingsTab.tsx';
-import { ScannerForensicsTab } from './components/ScannerForensicsTab.tsx';
 import type {
   ApiAttributionResponse,
   ApiConfigResponse,
@@ -14,6 +11,16 @@ import type {
   ApiStateResponse,
   PureSignalV7,
 } from './shared/types.ts';
+
+const ScannerForensicsTab = lazy(() =>
+  import('./components/ScannerForensicsTab.tsx').then((m) => ({ default: m.ScannerForensicsTab }))
+);
+const PennantRadarTab = lazy(() =>
+  import('./components/PennantRadarTab.tsx').then((m) => ({ default: m.PennantRadarTab }))
+);
+const SafetySettingsTab = lazy(() =>
+  import('./components/SafetySettingsTab.tsx').then((m) => ({ default: m.SafetySettingsTab }))
+);
 
 type TabId = 'cockpit' | 'forensics' | 'radar' | 'safety';
 type UiTheme = 'quant' | 'terminal' | 'nordic' | 'monolith' | 'paper';
@@ -56,6 +63,26 @@ export default function App() {
   const [scanResult, setScanResult] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
+  const pinDialogRef = useRef<HTMLDialogElement | null>(null);
+  const pinDialogPressedOutsideRef = useRef(false);
+
+  const closePinModal = useCallback(() => {
+    setPinModalOpen(false);
+    setTotpInput('');
+    setPinError(null);
+  }, []);
+
+  useEffect(() => {
+    const dialog = pinDialogRef.current;
+    if (!dialog) return;
+    if (pinModalOpen) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [pinModalOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = uiTheme;
@@ -442,103 +469,131 @@ export default function App() {
             busyAction={busyAction}
           />
         )}
-        {activeTab === 'forensics' && (
-          <ScannerForensicsTab
-            breadth={state?.breadth ?? null}
-            signals={signals}
-            rejectedSignals={rejectedSignals}
-            positions={positions}
-            attribution={attribution}
-            lastScanAtMs={state?.lastScanAtMs ?? null}
-            authenticated={authenticated}
-            onTriggerScan={handleTriggerScan}
-            onOpenPinModal={() => setPinModalOpen(true)}
-            busyAction={busyAction}
-            scanResult={scanResult}
-            defaultTrailR={state?.config.trailR}
-            defaultActivationR={state?.config.activationR}
-          />
-        )}
-        {activeTab === 'radar' && (
-          <PennantRadarTab
-            radar={radar}
-            referenceEquityUsd={state?.safety.currentEquityUsd ?? state?.config.shadowEquityUsd ?? 1000}
-            authenticated={authenticated}
-            onRefreshRadar={refreshRadar}
-            onOpenPinModal={() => setPinModalOpen(true)}
-          />
-        )}
-        {activeTab === 'safety' && (
-          <SafetySettingsTab
-            state={state}
-            authenticated={authenticated}
-            authConfigured={authConfigured}
-            totpEnabled={totpEnabled}
-            onSaveConfig={handleSaveConfig}
-            onOpenPinModal={() => setPinModalOpen(true)}
-            busyAction={busyAction}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 text-center font-mono text-xs text-slate-400">
+              Lade Ansicht...
+            </div>
+          }
+        >
+          {activeTab === 'forensics' && (
+            <ScannerForensicsTab
+              breadth={state?.breadth ?? null}
+              signals={signals}
+              rejectedSignals={rejectedSignals}
+              positions={positions}
+              attribution={attribution}
+              lastScanAtMs={state?.lastScanAtMs ?? null}
+              authenticated={authenticated}
+              onTriggerScan={handleTriggerScan}
+              onOpenPinModal={() => setPinModalOpen(true)}
+              busyAction={busyAction}
+              scanResult={scanResult}
+              defaultTrailR={state?.config.trailR}
+              defaultActivationR={state?.config.activationR}
+            />
+          )}
+          {activeTab === 'radar' && (
+            <PennantRadarTab
+              radar={radar}
+              referenceEquityUsd={state?.safety.currentEquityUsd ?? state?.config.shadowEquityUsd ?? 1000}
+              authenticated={authenticated}
+              onRefreshRadar={refreshRadar}
+              onOpenPinModal={() => setPinModalOpen(true)}
+            />
+          )}
+          {activeTab === 'safety' && (
+            <SafetySettingsTab
+              state={state}
+              authenticated={authenticated}
+              authConfigured={authConfigured}
+              totpEnabled={totpEnabled}
+              onSaveConfig={handleSaveConfig}
+              onOpenPinModal={() => setPinModalOpen(true)}
+              busyAction={busyAction}
+            />
+          )}
+        </Suspense>
       </main>
 
-      {/* Owner PIN + 2FA Modal */}
-      {pinModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
-          <form
-            onSubmit={(e) => void handleLogin(e)}
-            className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl"
+      {/* Owner PIN + 2FA Native Modal Dialog (top-layer, focus-contained, native Esc & light-dismiss) */}
+      <dialog
+        ref={pinDialogRef}
+        aria-labelledby="owner-pin-modal-title"
+        {...({ closedby: 'any' } as Record<string, unknown>)}
+        onClose={closePinModal}
+        onPointerDown={(e) => {
+          const dialog = pinDialogRef.current;
+          if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+          const r = dialog.getBoundingClientRect();
+          pinDialogPressedOutsideRef.current =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        }}
+        onPointerUp={(e) => {
+          const dialog = pinDialogRef.current;
+          if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+          const r = dialog.getBoundingClientRect();
+          const releasedOutside =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          if (pinDialogPressedOutsideRef.current && releasedOutside) {
+            dialog.close();
+          }
+          pinDialogPressedOutsideRef.current = false;
+        }}
+        className="m-auto w-[calc(100%-2rem)] max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-0 text-slate-100 shadow-2xl"
+      >
+        <form onSubmit={(e) => void handleLogin(e)} className="p-5">
+          <h1
+            id="owner-pin-modal-title"
+            className="flex items-center gap-2 text-sm font-bold text-slate-100"
           >
-            <h2 className="flex items-center gap-2 text-sm font-bold text-slate-100">
-              <Lock className="h-4 w-4 text-emerald-400" />
-              {totpEnabled ? 'Owner PIN + 2FA Login' : 'Owner PIN Authentifizierung'}
-            </h2>
-            <p className="mt-1 text-xs text-slate-400">
-              Erforderlich für Scan, Modus-Wechsel (SHADOW/AUTO_LIVE), Risiko-% und Kill-Switch.
-            </p>
+            <Lock className="h-4 w-4 text-emerald-400" />
+            {totpEnabled ? 'Owner PIN + 2FA Login' : 'Owner PIN Authentifizierung'}
+          </h1>
+          <p className="mt-1 text-xs text-slate-400">
+            Erforderlich für Scan, Modus-Wechsel (SHADOW/AUTO_LIVE), Risiko-% und Kill-Switch.
+          </p>
+          <input
+            type="password"
+            autoFocus
+            value={pinInput}
+            onChange={(e) => setPinInput(e.target.value)}
+            placeholder="Owner PIN eingeben..."
+            aria-label="Owner PIN"
+            className="mt-4 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
+          />
+          {totpEnabled && (
             <input
-              type="password"
-              autoFocus
-              value={pinInput}
-              onChange={(e) => setPinInput(e.target.value)}
-              placeholder="Owner PIN eingeben..."
-              className="mt-4 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              value={totpInput}
+              onChange={(e) => setTotpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              placeholder="6-stelliger Google Authenticator Code"
+              aria-label="6-stelliger 2FA Code"
+              className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm tracking-widest text-slate-100 focus:border-emerald-500 focus:outline-none"
             />
-            {totpEnabled && (
-              <input
-                type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                maxLength={6}
-                value={totpInput}
-                onChange={(e) => setTotpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="6-stelliger Google Authenticator Code"
-                className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm tracking-widest text-slate-100 focus:border-emerald-500 focus:outline-none"
-              />
-            )}
-            {pinError && <p className="mt-2 text-xs text-rose-400">{pinError}</p>}
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setPinModalOpen(false);
-                  setTotpInput('');
-                  setPinError(null);
-                }}
-                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
-              >
-                Abbrechen
-              </button>
-              <button
-                type="submit"
-                disabled={busyAction === 'login' || !pinInput || (totpEnabled && totpInput.length < 6)}
-                className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
-              >
-                {busyAction === 'login' ? 'Prüfe...' : 'Entsperren'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+          )}
+          {pinError && <p className="mt-2 text-xs text-rose-400">{pinError}</p>}
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={closePinModal}
+              className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+            >
+              Abbrechen
+            </button>
+            <button
+              type="submit"
+              disabled={busyAction === 'login' || !pinInput || (totpEnabled && totpInput.length < 6)}
+              className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+            >
+              {busyAction === 'login' ? 'Prüfe...' : 'Entsperren'}
+            </button>
+          </div>
+        </form>
+      </dialog>
       <footer className="border-t border-slate-800/80 bg-slate-950/70">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs text-slate-400">
           <span className="font-mono text-[11px] text-slate-500">Apex v7.1 Pure Quant</span>

@@ -1239,11 +1239,9 @@ test('P0-02 Regression: Filled+closed order with 120s closed-pnl lag books fallb
     const faultTransport: BybitTransport = async (req: BybitHttpRequest) => {
       const url = new URL(req.url);
       if (failHistory500 && url.pathname === '/v5/order/realtime' && url.searchParams.get('openOnly') === '1') {
-        failHistory500 = false;
         return { statusCode: 500, body: 'Internal Server Error' };
       }
       if (failClosedPnl500 && url.pathname === '/v5/position/closed-pnl') {
-        failClosedPnl500 = false;
         return { statusCode: 500, body: 'Internal Server Error' };
       }
       return baseTransport(req);
@@ -1285,16 +1283,18 @@ test('P0-02 Regression: Filled+closed order with 120s closed-pnl lag books fallb
       twin.stepPriceTick('ETHUSDT', 2_935, 2_935);
       assert.equal(twin.positions.has('ETHUSDT'), false);
 
-      // Tick 1: HTTP 500 on openOnly=1 history fetch -> MUST keep PENDING_LIMIT (never CANCELLED!)
+      // Tick 1: persistent HTTP 500 on openOnly=1 history fetch -> MUST keep PENDING_LIMIT (never CANCELLED!)
       failHistory500 = true;
       twin.nowMs = t0 + 15_000;
       await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+      failHistory500 = false;
       assert.equal(store.getOrderByLinkId(placed.order!.orderLinkId)?.status, 'PENDING_LIMIT');
 
-      // Tick 2: HTTP 500 on closed-pnl fetch -> MUST keep PENDING_LIMIT (never CANCELLED!)
+      // Tick 2: persistent HTTP 500 on closed-pnl fetch -> MUST keep PENDING_LIMIT (never CANCELLED!)
       failClosedPnl500 = true;
       twin.nowMs = t0 + 20_000;
       await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+      failClosedPnl500 = false;
       assert.equal(store.getOrderByLinkId(placed.order!.orderLinkId)?.status, 'PENDING_LIMIT');
 
       // Tick 3: API recovers -> exact exchange closed-pnl booked with $0.00 drift!

@@ -5,7 +5,7 @@ import type {
   SetupNameV7,
   SignalDirection,
 } from '../../shared/types.ts';
-import { normalizeBybitSymbol } from '../config/universe.ts';
+import { normalizeBybitSymbol } from '../../shared/universe.ts';
 import {
   computeAtrSeries,
   computeDmiAdxSeries,

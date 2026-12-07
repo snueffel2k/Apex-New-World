@@ -423,12 +423,7 @@ export class BybitV5Client {
           freshSocket: attempt > 0,
         });
 
-        if (
-          resp.statusCode === 429 ||
-          resp.statusCode === 502 ||
-          resp.statusCode === 503 ||
-          resp.statusCode === 504
-        ) {
+        if (resp.statusCode === 429 || (resp.statusCode >= 500 && resp.statusCode <= 599)) {
           throw new RetryableHttpStatusError(endpoint, resp.statusCode);
         }
 

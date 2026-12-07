@@ -104,6 +104,8 @@ export interface HeartbeatPingerOptions {
   intervalMsOverride?: number;
   timeoutMs?: number;
   pingFn?: (url: URL, timeoutMs: number) => Promise<boolean>;
+  /** Optional health gate; if it returns false (or throws), the dead-man's-switch ping is withheld. */
+  healthCheck?: () => boolean | Promise<boolean>;
   logger?: Pick<Console, 'log' | 'warn'>;
 }
 
@@ -112,6 +114,7 @@ export class HeartbeatPinger {
   private readonly intervalMs: number;
   private readonly timeoutMs: number;
   private readonly pingFn: (url: URL, timeoutMs: number) => Promise<boolean>;
+  private readonly healthCheck?: () => boolean | Promise<boolean>;
   private readonly logger: Pick<Console, 'log' | 'warn'>;
 
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -127,6 +130,7 @@ export class HeartbeatPinger {
         : intervalSec * 1_000;
     this.timeoutMs = options.timeoutMs ?? 5_000;
     this.pingFn = options.pingFn ?? sendHeartbeatPing;
+    this.healthCheck = options.healthCheck;
     this.logger = options.logger ?? console;
   }
 
@@ -140,6 +144,24 @@ export class HeartbeatPinger {
     }
     this.inFlight = true;
     try {
+      if (this.healthCheck) {
+        let healthy = false;
+        try {
+          healthy = Boolean(await this.healthCheck());
+        } catch {
+          healthy = false;
+        }
+        if (!healthy) {
+          if (this.lastOk !== false) {
+            this.logger.warn(
+              `[Apex v7] Heartbeat ping withheld: local health check failed (host=${this.parsedUrl.hostname})`
+            );
+          }
+          this.lastOk = false;
+          return false;
+        }
+      }
+
       const ok = await this.pingFn(this.parsedUrl, this.timeoutMs);
       if (!ok && this.lastOk !== false) {
         this.logger.warn(

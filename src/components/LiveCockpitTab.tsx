@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import {
   Activity,
   AlertOctagon,
@@ -17,8 +17,12 @@ import type {
   SleeveId,
   SleevePerfStats,
 } from '../shared/types.ts';
-import { TradeChartModal, type InspectedTrade } from './TradeChartModal.tsx';
+import type { InspectedTrade } from './TradeChartModal.tsx';
 import { InfoTip } from './InfoTip.tsx';
+
+const TradeChartModal = lazy(() =>
+  import('./TradeChartModal.tsx').then((m) => ({ default: m.TradeChartModal }))
+);
 
 interface LiveCockpitTabProps {
   state: ApiStateResponse | null;
@@ -706,28 +710,30 @@ export function LiveCockpitTab({
         </section>
       )}
 
-      <TradeChartModal
-        trade={
-          inspectedTrade
-            ? inspectedTrade.kind === 'position'
-              ? {
-                  kind: 'position',
-                  position:
-                    openPositions.find((p) => p.id === inspectedTrade.position.id) ??
-                    inspectedTrade.position,
-                }
-              : {
-                  kind: 'order',
-                  order:
-                    pendingOrders.find((o) => o.id === inspectedTrade.order.id) ??
-                    inspectedTrade.order,
-                }
-            : null
-        }
-        defaultTrailR={config.trailR}
-        defaultActivationR={config.activationR}
-        onClose={() => setInspectedTrade(null)}
-      />
+      {inspectedTrade && (
+        <Suspense fallback={null}>
+          <TradeChartModal
+            trade={
+              inspectedTrade.kind === 'position'
+                ? {
+                    kind: 'position',
+                    position:
+                      openPositions.find((p) => p.id === inspectedTrade.position.id) ??
+                      inspectedTrade.position,
+                  }
+                : {
+                    kind: 'order',
+                    order:
+                      pendingOrders.find((o) => o.id === inspectedTrade.order.id) ??
+                      inspectedTrade.order,
+                  }
+            }
+            defaultTrailR={config.trailR}
+            defaultActivationR={config.activationR}
+            onClose={() => setInspectedTrade(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

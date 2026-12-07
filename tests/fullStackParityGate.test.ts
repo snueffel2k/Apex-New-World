@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAJ10_SYMBOLS } from '../src/server/config/universe.ts';
+import { MAJ10_SYMBOLS } from '../src/shared/universe.ts';
 import { ONE_HOUR_MS } from '../src/server/quant/pureSensorV7.ts';
 import { runFullStackReplay } from '../src/server/verification/fullStackReplay.ts';
 import type { OhlcvBar } from '../src/shared/types.ts';

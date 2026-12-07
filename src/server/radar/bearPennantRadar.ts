@@ -9,7 +9,7 @@ import type {
   RadarSetupStatus,
   RuntimeConfig,
 } from '../../shared/types.ts';
-import { APEX_V7_UNIVERSE, BYBIT_BTC_ANCHOR_SYMBOL, normalizeBybitSymbol } from '../config/universe.ts';
+import { APEX_V7_UNIVERSE, BYBIT_BTC_ANCHOR_SYMBOL, normalizeBybitSymbol } from '../../shared/universe.ts';
 import type { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import type { BybitV5Client } from '../execution/bybitV5Client.ts';
 import { sendNtfyNotification } from '../execution/reconcilerWatchdog.ts';
@@ -235,7 +235,12 @@ export interface DetectBearPennantOptions {
   nowMs: number;
   /** Number of latest closed 4h bars to inspect (1 = live latest closed bar only, 84 = ~14 days lookback). */
   lookbackClosedBars?: number;
+  /** Latest previously persisted signal timestamp for this symbol (enforces 64h cooldown across live scans). */
+  lastKnownSignalTsMs?: number | null;
 }
+
+export const RADAR_COOLDOWN_BARS = 16;
+export const RADAR_COOLDOWN_MS = RADAR_COOLDOWN_BARS * FOUR_H_MS;
 
 /**
  * Strictly causal 4h Bear Pennant Detector (Verified Balanced Profile):
@@ -260,14 +265,16 @@ export function detectBearPennantSetupsOn4h(opts: DetectBearPennantOptions): Rad
   const { highs: pivHighs, lows: pivLows } = findCausalPivots(closed, 2);
 
   const lookback = Math.max(1, opts.lookbackClosedBars ?? 1);
-  const scanStartIdx = Math.max(65, closed.length - lookback);
+  const emitStartIdx = Math.max(65, closed.length - lookback);
+  // [P2-LF-04] Start evaluating cooldowns 16 bars earlier so live scans (lookback=2) honor recent 64h fires!
+  const evalStartIdx = Math.max(65, emitStartIdx - RADAR_COOLDOWN_BARS);
 
   let hPtr = 0;
   let lPtr = 0;
   const confirmedHighs: Pivot[] = [];
   const confirmedLows: Pivot[] = [];
   let lastFireIdx = -999;
-  const cooldownBars = 16;
+  const cooldownBars = RADAR_COOLDOWN_BARS;
 
   const detected: RadarSetupRecord[] = [];
 
@@ -279,8 +286,17 @@ export function detectBearPennantSetupsOn4h(opts: DetectBearPennantOptions): Rad
       confirmedLows.push(pivLows[lPtr++]);
     }
 
-    if (i < scanStartIdx) continue;
+    if (i < evalStartIdx) continue;
     if (lastFireIdx + cooldownBars > i) continue;
+    const barSignalTsMs = closed[i].open_time + FOUR_H_MS;
+    if (
+      typeof opts.lastKnownSignalTsMs === 'number' &&
+      Number.isFinite(opts.lastKnownSignalTsMs) &&
+      barSignalTsMs > opts.lastKnownSignalTsMs &&
+      barSignalTsMs - opts.lastKnownSignalTsMs < RADAR_COOLDOWN_MS
+    ) {
+      continue;
+    }
     if (confirmedHighs.length < 2 || confirmedLows.length < 2) continue;
 
     const atr = atr14[i];
@@ -431,6 +447,7 @@ export function detectBearPennantSetupsOn4h(opts: DetectBearPennantOptions): Rad
 
     const id = `BP4H_${opts.symbol}_${signalTsMs}`;
     lastFireIdx = i;
+    if (i < emitStartIdx) continue;
     detected.push({
       id,
       symbol: opts.symbol,
@@ -954,6 +971,11 @@ export class BearPennantRadarService {
             const dailyBars = this.dailyCache.get(sym) ?? [];
             const tier = tierMap.get(sym) ?? 2;
 
+            const lastKnownSignalTsMs =
+              lookbackDays === 0
+                ? this.store.getLatestRadarSignalTsMsBySymbol(sym, nowMs)
+                : null;
+
             const found = detectBearPennantSetupsOn4h({
               symbol: sym,
               bars4h,
@@ -964,10 +986,21 @@ export class BearPennantRadarService {
               apexOverlap: overlapSet.has(sym),
               nowMs,
               lookbackClosedBars: lookbackBars,
+              lastKnownSignalTsMs,
             });
 
             for (const cand of found) {
               if (this.store.getRadarSetupById(cand.id)) continue;
+              const prevPersistedTs = this.store.getLatestRadarSignalTsMsBySymbol(
+                sym,
+                cand.signalTsMs
+              );
+              if (
+                prevPersistedTs !== null &&
+                cand.signalTsMs - prevPersistedTs < RADAR_COOLDOWN_MS
+              ) {
+                continue;
+              }
 
               // Enrich live/recent signal with actual Bybit funding rate (1 lightweight public call)
               const isFreshSignal = nowMs - cand.signalTsMs <= 8 * HOUR_MS;

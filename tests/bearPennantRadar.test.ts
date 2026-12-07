@@ -665,4 +665,54 @@ test('[P1-LF-07] empty or partial 30m bars and 30m fetch failures never erase FI
   }
 });
 
+test('[P2-LF-04] 16-bar (64h) cooldown suppresses duplicate Bear Pennant triggers in live lookback=2 scans', () => {
+  const { bars4h, nowMs } = makeSynthetic4hPattern({ risingUpper: false });
+  const dailyStart = nowMs - 65 * DAY_MS;
+  const daily = makeDailyBars(65, dailyStart, 'BEAR');
+
+  const baseline = detectBearPennantSetupsOn4h({
+    symbol: 'SOLUSDT',
+    bars4h,
+    dailyBars: daily,
+    btcDailyBars: daily,
+    tier: 1,
+    fundingBp: 0,
+    apexOverlap: false,
+    nowMs,
+    lookbackClosedBars: 2,
+  });
+  assert.equal(baseline.length, 1, 'Baseline synthetic pattern should fire once');
+
+  // With a persisted signal 24h earlier (< 64h cooldown), live lookback=2 scan MUST suppress firing!
+  const suppressed = detectBearPennantSetupsOn4h({
+    symbol: 'SOLUSDT',
+    bars4h,
+    dailyBars: daily,
+    btcDailyBars: daily,
+    tier: 1,
+    fundingBp: 0,
+    apexOverlap: false,
+    nowMs,
+    lookbackClosedBars: 2,
+    lastKnownSignalTsMs: baseline[0].signalTsMs - 24 * HOUR_MS,
+  });
+  assert.equal(suppressed.length, 0, 'Signal within 64h cooldown window must be suppressed');
+
+  // With a persisted signal 68h earlier (>= 64h cooldown), live scan MUST allow firing again!
+  const allowed = detectBearPennantSetupsOn4h({
+    symbol: 'SOLUSDT',
+    bars4h,
+    dailyBars: daily,
+    btcDailyBars: daily,
+    tier: 1,
+    fundingBp: 0,
+    apexOverlap: false,
+    nowMs,
+    lookbackClosedBars: 2,
+    lastKnownSignalTsMs: baseline[0].signalTsMs - 68 * HOUR_MS,
+  });
+  assert.equal(allowed.length, 1, 'Signal after >=64h cooldown must be allowed');
+});
+
+
 
