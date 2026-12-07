@@ -429,7 +429,7 @@ export function LiveCockpitTab({
     if (!b) {
       return (
         <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-4 text-xs text-slate-400">
-          Noch kein 20d-EMA480 Marktbreiten-Snapshot vorhanden. Starte einen manuellen Scan im Tab „Signal- & Fill-Forensik“.
+          Noch kein 20d-EMA480 Marktbreiten-Snapshot vorhanden. Starte einen manuellen Scan im Tab „Signale“.
         </div>
       );
     }

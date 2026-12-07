@@ -338,15 +338,15 @@ export default function App() {
   const bybitEnv = state?.config.bybitEnvironment ?? 'TESTNET';
   const activeRadarCount = radar?.activeCount ?? 0;
   const tabs: Array<{ id: TabId; label: string; icon: typeof Terminal; badge?: number }> = [
-    { id: 'cockpit', label: 'Live-Cockpit', icon: Terminal },
-    { id: 'forensics', label: 'Signal- & Fill-Forensik', icon: Radar },
+    { id: 'cockpit', label: 'Cockpit', icon: Terminal },
+    { id: 'forensics', label: 'Signale', icon: Radar },
     {
       id: 'radar',
-      label: 'Pennant Radar',
+      label: 'Radar',
       icon: Crosshair,
       badge: activeRadarCount > 0 ? activeRadarCount : undefined,
     },
-    { id: 'safety', label: 'Sicherheits- & Betriebs-Konsole', icon: Shield },
+    { id: 'safety', label: 'Konsole', icon: Shield },
   ];
 
   return (
