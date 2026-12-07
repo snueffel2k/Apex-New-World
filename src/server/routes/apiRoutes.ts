@@ -923,8 +923,15 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   router.get('/radar', (req: Request, res: Response) => {
     const rawLimit = Number(req.query.limit ?? 80);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 80;
-    const setups = deps.store.listRadarSetups(limit);
-    const journalStats = computeRadarJournalStats(setups);
+    const isSummary = req.query.summary === '1' || req.query.summary === 'true';
+    const rawSetups = deps.store.listRadarSetups(limit);
+    const journalStats = computeRadarJournalStats(rawSetups);
+    const setups = isSummary
+      ? rawSetups.map((s) => ({
+          ...s,
+          geometry: { ...s.geometry, candles4h: [] },
+        }))
+      : rawSetups;
     const payload: ApiRadarResponse = {
       ok: true,
       timestampMs: Date.now(),
@@ -937,6 +944,20 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       journalStats,
     };
     res.json(payload);
+  });
+
+  router.get('/radar/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!/^[A-Za-z0-9_-]{4,80}$/.test(id)) {
+      res.status(400).json({ ok: false, error: 'Ungültige Setup-ID' });
+      return;
+    }
+    const setup = deps.store.getRadarSetupById(id);
+    if (!setup) {
+      res.status(404).json({ ok: false, error: 'Radar-Setup nicht gefunden' });
+      return;
+    }
+    res.json({ ok: true, setup });
   });
 
   router.post('/radar/scan', requireOwnerPin, async (req: Request, res: Response) => {

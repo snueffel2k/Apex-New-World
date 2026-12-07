@@ -15,6 +15,7 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { AlertTriangle, RefreshCw, RotateCcw, Target } from 'lucide-react';
+import { getChartOverlayPalette } from '../utils/chartThemePalette.ts';
 import { getDynamicPriceDecimals } from '../utils/pricePrecision.ts';
 import { TradingViewLinkControls, toTvIntervalCode } from '../utils/tradingviewLinks.tsx';
 
@@ -86,6 +87,7 @@ export interface CandlestickChartProps {
   hudRightExtra?: React.ReactNode;
   bottomLegend?: React.ReactNode;
   enableBtcShadow?: boolean;
+  enableLivePolling?: boolean;
 }
 
 const DEFAULT_TIMEFRAME_OPTIONS: Array<{ value: string; label: string }> = [
@@ -175,6 +177,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   hudRightExtra,
   bottomLegend,
   enableBtcShadow = false,
+  enableLivePolling = true,
 }) => {
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartInstanceRef = useRef<IChartApi | null>(null);
@@ -184,6 +187,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const isDisposedRef = useRef<boolean>(false);
+  const referencePriceRef = useRef<number | undefined>(referencePrice);
+  referencePriceRef.current = referencePrice;
 
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -216,6 +221,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   }, []);
 
   const getChartPalette = (themeId: string) => {
+    const overlay = getChartOverlayPalette(themeId);
     if (themeId === 'paper') {
       return {
         bg: '#FFFFFF',
@@ -223,8 +229,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         grid: 'rgba(203, 213, 225, 0.7)',
         border: '#CBD5E1',
         crosshairBg: '#E2E8F0',
-        up: '#059669',
-        down: '#E11D48',
+        up: '#047857',
+        down: '#BE123C',
+        btcShadow: overlay.btcShadow,
       };
     }
     if (themeId === 'terminal') {
@@ -236,6 +243,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         crosshairBg: '#16181D',
         up: '#00E676',
         down: '#FF5252',
+        btcShadow: overlay.btcShadow,
       };
     }
     if (themeId === 'nordic') {
@@ -247,6 +255,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         crosshairBg: '#101D32',
         up: '#5EEAD4',
         down: '#FB7185',
+        btcShadow: overlay.btcShadow,
       };
     }
     if (themeId === 'monolith') {
@@ -258,6 +267,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         crosshairBg: '#1A1A1E',
         up: '#34D399',
         down: '#F87171',
+        btcShadow: overlay.btcShadow,
       };
     }
     return {
@@ -268,6 +278,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       crosshairBg: '#1E293B',
       up: '#10B981',
       down: '#F43F5E',
+      btcShadow: overlay.btcShadow,
     };
   };
 
@@ -407,6 +418,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         wickUpColor: pal.up,
         wickDownColor: pal.down,
       });
+      if (btcShadowSeriesRef.current) {
+        btcShadowSeriesRef.current.applyOptions({
+          color: pal.btcShadow,
+        });
+      }
     } catch {
       // ignore
     }
@@ -420,6 +436,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   useEffect(() => {
     if (isDisposedRef.current || !chartInstanceRef.current || !seriesRef.current) return;
     let isCancelled = false;
+    const abortController = new AbortController();
 
     const chartOnStart = chartInstanceRef.current;
     const seriesOnStart = seriesRef.current;
@@ -459,16 +476,33 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     setLoading(true);
     setError(null);
 
+    const sleepAbortable = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (abortController.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          window.clearTimeout(t);
+          resolve();
+        };
+        const t = window.setTimeout(() => {
+          abortController.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        abortController.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
     const loadCandles = async () => {
       try {
         const tfInterval = toTvIntervalCode(activeTf);
         let data: { candles?: CandleBar[] } | null = null;
         for (let attempt = 0; attempt < 3; attempt++) {
-          if (isCancelled || isDisposedRef.current) return;
+          if (isCancelled || abortController.signal.aborted || isDisposedRef.current) return;
           try {
             const res = await fetch(
               `/api/market/klines/${encodeURIComponent(cleanSymbol)}?interval=${encodeURIComponent(tfInterval)}&limit=${candleLimit}`,
-              { headers: { Accept: 'application/json' } }
+              { headers: { Accept: 'application/json' }, signal: abortController.signal }
             );
             const contentType = res.headers.get('content-type') || '';
             if (res.ok && contentType.includes('application/json')) {
@@ -476,17 +510,25 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               break;
             }
           } catch {
+            if (abortController.signal.aborted) return;
             // transient network error
           }
           if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+            await sleepAbortable(700 * (attempt + 1));
           }
         }
+        if (isCancelled || abortController.signal.aborted || isDisposedRef.current) return;
         if (!data) {
           throw new Error('Kerzendaten aktuell nicht erreichbar');
         }
         const candles = data.candles || [];
-        if (isCancelled || isDisposedRef.current || !seriesRef.current || !chartInstanceRef.current) {
+        if (
+          isCancelled ||
+          abortController.signal.aborted ||
+          isDisposedRef.current ||
+          !seriesRef.current ||
+          !chartInstanceRef.current
+        ) {
           return;
         }
         if (candles.length === 0) {
@@ -496,7 +538,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         const series = seriesRef.current;
         const chart = chartInstanceRef.current;
 
-        const priceSample = referencePrice || candles[candles.length - 1]?.close || 1;
+        const priceSample = referencePriceRef.current || candles[candles.length - 1]?.close || 1;
         const chartDecimals = getDynamicPriceDecimals(priceSample);
         const minMove = Number((1 / Math.pow(10, chartDecimals)).toFixed(chartDecimals));
 
@@ -524,7 +566,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         setCandlesVersion((v) => v + 1);
         setLoading(false);
       } catch (err: unknown) {
-        if (!isCancelled && !isDisposedRef.current) {
+        if (!isCancelled && !abortController.signal.aborted && !isDisposedRef.current) {
           setError(err instanceof Error ? err.message : 'Fehler beim Laden des Charts');
           setLoading(false);
         }
@@ -535,8 +577,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
     return () => {
       isCancelled = true;
+      abortController.abort();
     };
-  }, [cleanSymbol, activeTf, candleLimit, defaultVisibleBars, retryCount, referencePrice]);
+  }, [cleanSymbol, activeTf, candleLimit, defaultVisibleBars, retryCount]);
 
   const serializedFocusWindow = JSON.stringify(focusWindow ?? null);
   const focusWindowRef = useRef<ChartFocusWindow | null | undefined>(focusWindow);
@@ -553,6 +596,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       return;
     }
     const parsedFocus = JSON.parse(serializedFocusWindow) as ChartFocusWindow | null;
+    chartInstanceRef.current.priceScale('right').applyOptions({ autoScale: true });
     applyFocusRange(chartInstanceRef.current, candles, defaultVisibleBars, parsedFocus);
   }, [candlesVersion, serializedFocusWindow, defaultVisibleBars]);
 
@@ -576,6 +620,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     }
 
     let isCancelled = false;
+    const abortController = new AbortController();
     const series = seriesRef.current;
     const chart = chartInstanceRef.current;
 
@@ -723,9 +768,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             btcCandles = btcCacheRef.current.candles;
           } else {
             const btcRes = await fetch(
-              `/api/market/klines/BTCUSDT?interval=${encodeURIComponent(tfInterval)}&limit=${candleLimit}`
+              `/api/market/klines/BTCUSDT?interval=${encodeURIComponent(tfInterval)}&limit=${candleLimit}`,
+              { signal: abortController.signal }
             );
-            if (!isCancelled && !isDisposedRef.current && btcRes.ok) {
+            if (!isCancelled && !abortController.signal.aborted && !isDisposedRef.current && btcRes.ok) {
               const btcJson = (await btcRes.json()) as { candles?: CandleBar[] };
               btcCandles = btcJson.candles || [];
               if (btcCandles.length > 0) {
@@ -736,6 +782,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
           if (
             isCancelled ||
+            abortController.signal.aborted ||
             isDisposedRef.current ||
             chartInstanceRef.current !== chart ||
             btcCandles.length <= 10 ||
@@ -764,8 +811,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               }
             }
             if (normalizedBtcPoints.length > 5 && chartInstanceRef.current === chart) {
+              const overlayPal = getChartOverlayPalette(
+                (typeof document !== 'undefined' && document.documentElement.dataset.theme) || 'quant'
+              );
               const btcShadowSeries = chart.addSeries(LineSeries, {
-                color: 'rgba(148, 163, 184, 0.45)',
+                color: overlayPal.btcShadow,
                 lineWidth: 2,
                 lineStyle: LineStyle.Dashed,
                 crosshairMarkerVisible: false,
@@ -783,7 +833,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             }
           }
         } catch {
-          // ignore secondary BTC shadow fetch issue
+          // ignore secondary BTC shadow fetch issue / abort
         }
       };
 
@@ -792,6 +842,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
     return () => {
       isCancelled = true;
+      abortController.abort();
     };
   }, [
     candlesVersion,
@@ -805,19 +856,41 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     enableBtcShadow,
   ]);
 
-  // 4. Nahtloses Live-6s-Polling der aktuellen Kerze
+  // 4. Nahtloses Live-6s-Polling der aktuellen Kerze (deaktiviert für geschlossene Trades / verborgenen Tab)
   useEffect(() => {
+    if (!enableLivePolling) return;
+    let isCancelled = false;
+    let inFlightController: AbortController | null = null;
+
     const updateInterval = window.setInterval(async () => {
-      if (isDisposedRef.current || !seriesRef.current || loading || error) return;
+      if (
+        isCancelled ||
+        (typeof document !== 'undefined' && document.hidden) ||
+        isDisposedRef.current ||
+        !seriesRef.current ||
+        loading ||
+        error
+      ) {
+        return;
+      }
+      inFlightController?.abort();
+      const controller = new AbortController();
+      inFlightController = controller;
       try {
         const tfInterval = toTvIntervalCode(activeTf);
         const res = await fetch(
           `/api/market/klines/${encodeURIComponent(cleanSymbol)}?interval=${encodeURIComponent(tfInterval)}&limit=3`,
-          { headers: { Accept: 'application/json' } }
+          {
+            headers: { Accept: 'application/json' },
+            signal: controller.signal,
+            ...({ priority: 'low' } as RequestInit),
+          }
         );
+        if (isCancelled || controller.signal.aborted) return;
         const contentType = res.headers.get('content-type') || '';
         if (!res.ok || !contentType.includes('application/json')) return;
         const data = (await res.json()) as { candles?: CandleBar[] };
+        if (isCancelled || controller.signal.aborted) return;
         const candles = data.candles || [];
         if (candles.length > 0 && seriesRef.current && !isDisposedRef.current) {
           const latest = candles[candles.length - 1];
@@ -830,12 +903,20 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           });
         }
       } catch {
-        // silent background poll
+        // silent background poll / abort
+      } finally {
+        if (inFlightController === controller) {
+          inFlightController = null;
+        }
       }
     }, 6000);
 
-    return () => window.clearInterval(updateInterval);
-  }, [cleanSymbol, activeTf, loading, error]);
+    return () => {
+      isCancelled = true;
+      window.clearInterval(updateInterval);
+      inFlightController?.abort();
+    };
+  }, [cleanSymbol, activeTf, loading, error, enableLivePolling]);
 
   const handleResetFocus = () => {
     if (!chartInstanceRef.current || candlesDataRef.current.length === 0) return;

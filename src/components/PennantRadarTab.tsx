@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -24,7 +24,9 @@ import type {
   RadarUserDecision,
 } from '../shared/types.ts';
 import { getInstrumentMinSpec } from '../server/config/universe.ts';
+import { getChartOverlayPalette, useActiveUiTheme } from '../utils/chartThemePalette.ts';
 import { formatDynamicPrice } from '../utils/pricePrecision.ts';
+import { computeManualRadarSizing, computePresetRiskUsd } from '../utils/radarSizing.ts';
 import { TradingViewLinkControls } from '../utils/tradingviewLinks.tsx';
 import {
   CandlestickChart,
@@ -124,21 +126,24 @@ function decisionLabel(d: RadarUserDecision): { text: string; cls: string } {
   }
 }
 
-function floorQtyToStep(qty: number, step: number): number {
-  if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(step) || step <= 0) return 0;
-  const decimals = Math.max(0, (String(step).split('.')[1] ?? '').length);
-  const floored = Math.floor(qty / step) * step;
-  return Number(floored.toFixed(decimals));
-}
-
-function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
+function PennantSvgChart({
+  setup,
+  loadingSnapshot = false,
+}: {
+  setup: RadarSetupRecord;
+  loadingSnapshot?: boolean;
+}) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const activeTheme = useActiveUiTheme();
+  const pal = getChartOverlayPalette(activeTheme);
   const candles = setup.geometry.candles4h;
 
   if (candles.length === 0) {
     return (
       <div className="flex h-64 items-center justify-center rounded-xl border border-slate-800 bg-slate-950/60 text-xs text-slate-400">
-        Keine 4h-Kerzendaten im Snapshot vorhanden.
+        {loadingSnapshot
+          ? 'Lade 4h-Signal-Snapshot...'
+          : 'Keine 4h-Kerzendaten im Snapshot vorhanden.'}
       </div>
     );
   }
@@ -255,14 +260,14 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
                 y1={y}
                 x2={lvlEndX}
                 y2={y}
-                stroke="#1e293b"
+                stroke={pal.gridLine}
                 strokeWidth="1"
                 strokeDasharray="3 3"
               />
               <text
                 x={lvlEndX + 4}
                 y={y + 3}
-                fill="#64748b"
+                fill={pal.axisText}
                 fontSize="9.5"
                 fontFamily="monospace"
               >
@@ -283,15 +288,15 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
                 y1={y}
                 x2={lvlEndX}
                 y2={y}
-                stroke="#a855f7"
+                stroke={pal.dailySupportLine}
                 strokeWidth="1.2"
                 strokeDasharray="5 4"
-                opacity="0.75"
+                opacity="0.85"
               />
               <text
                 x={padL + 4}
                 y={y - 3}
-                fill="#c084fc"
+                fill={pal.dailySupportText}
                 fontSize="9"
                 fontFamily="monospace"
               >
@@ -306,7 +311,7 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
           const cx = xAt(idx);
           const isUp = c.close >= c.open;
           const isBrk = idx === brkIdx;
-          const col = isBrk ? '#fb7185' : isUp ? '#10b981' : '#ef4444';
+          const col = isBrk ? pal.candleBreakout : isUp ? pal.candleUp : pal.candleDown;
           const yOpen = yAt(c.open);
           const yClose = yAt(c.close);
           const bodyY = Math.min(yOpen, yClose);
@@ -330,16 +335,16 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
                 height={bodyH}
                 fill={col}
                 rx="0.8"
-                stroke={isBrk ? '#fff1f2' : 'none'}
-                strokeWidth={isBrk ? 0.8 : 0}
+                stroke={isBrk ? pal.candleBreakoutStroke : 'none'}
+                strokeWidth={isBrk ? 1 : 0}
               />
               <rect
                 x={cx - barW / 2}
                 y={volTop + volH - vh}
                 width={barW}
                 height={vh}
-                fill={isBrk ? '#fb7185' : isUp ? '#065f46' : '#7f1d1d'}
-                opacity="0.85"
+                fill={isBrk ? pal.volBreakout : isUp ? pal.volUp : pal.volDown}
+                opacity="0.75"
               />
               {/* Invisible wide hit-area for smooth hover */}
               <rect
@@ -359,14 +364,14 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
             cx={xAt(poleIdx)}
             cy={yAt(setup.geometry.poleHighPrice)}
             r="3.5"
-            fill="#f43f5e"
-            stroke="#0f172a"
+            fill={pal.poleDotFill}
+            stroke={pal.poleDotStroke}
             strokeWidth="1"
           />
           <text
             x={Math.max(padL + 2, xAt(poleIdx) - 18)}
             y={Math.max(padT + 10, yAt(setup.geometry.poleHighPrice) - 6)}
-            fill="#fda4af"
+            fill={pal.poleText}
             fontSize="9"
             fontFamily="monospace"
           >
@@ -377,15 +382,15 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
         {/* Pennant Shaded Wedge + Trendlines */}
         <polygon
           points={`${xAt(h1Idx)},${yAt(setup.geometry.h1.price)} ${xAt(brkIdx)},${yAt(setup.geometry.upperLineAtBrk)} ${xAt(brkIdx)},${yAt(setup.geometry.lowerLineAtBrk)} ${xAt(l1Idx)},${yAt(setup.geometry.l1.price)}`}
-          fill="#38bdf8"
-          opacity="0.07"
+          fill={pal.wedgeFill}
+          opacity={pal.wedgeOpacity}
         />
         <line
           x1={xAt(h1Idx)}
           y1={yAt(setup.geometry.h1.price)}
           x2={xAt(brkIdx + 2)}
           y2={yAt(setup.geometry.upperLineAtBrk)}
-          stroke="#f59e0b"
+          stroke={pal.upperTrendLine}
           strokeWidth="2.2"
         />
         <line
@@ -393,7 +398,7 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
           y1={yAt(setup.geometry.l1.price)}
           x2={xAt(brkIdx + 2)}
           y2={yAt(setup.geometry.lowerLineAtBrk)}
-          stroke="#38bdf8"
+          stroke={pal.lowerTrendLine}
           strokeWidth="2.2"
         />
 
@@ -405,10 +410,10 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
             y1={yAt(setup.slPrice)}
             x2={lvlEndX}
             y2={yAt(setup.slPrice)}
-            stroke="#f43f5e"
+            stroke={pal.slLine}
             strokeWidth="1.6"
           />
-          <rect x={lvlEndX + 2} y={yAt(setup.slPrice) - 7} width="74" height="14" rx="3" fill="#be123c" />
+          <rect x={lvlEndX + 2} y={yAt(setup.slPrice) - 7} width="74" height="14" rx="3" fill={pal.slBadgeBg} />
           <text x={lvlEndX + 5} y={yAt(setup.slPrice) + 3} fill="#fff" fontSize="9" fontFamily="monospace">
             SL {formatDynamicPrice(setup.slPrice)}
           </text>
@@ -419,7 +424,7 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
             y1={yAt(setup.retestLimitPrice)}
             x2={lvlEndX}
             y2={yAt(setup.retestLimitPrice)}
-            stroke="#22d3ee"
+            stroke={pal.entryLine}
             strokeWidth="1.8"
           />
           <rect
@@ -428,7 +433,7 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
             width="74"
             height="14"
             rx="3"
-            fill="#0e7490"
+            fill={pal.limitBadgeBg}
           />
           <text
             x={lvlEndX + 5}
@@ -446,7 +451,7 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
             y1={yAt(setup.tp1Price)}
             x2={lvlEndX}
             y2={yAt(setup.tp1Price)}
-            stroke="#34d399"
+            stroke={pal.tp1Line}
             strokeWidth="1.6"
           />
           <rect
@@ -455,7 +460,7 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
             width="74"
             height="14"
             rx="3"
-            fill="#047857"
+            fill={pal.tp1BadgeBg}
           />
           <text
             x={lvlEndX + 5}
@@ -475,14 +480,14 @@ function PennantSvgChart({ setup }: { setup: RadarSetupRecord }) {
                 y1={yAt(setup.tp2RefPrice)}
                 x2={lvlEndX}
                 y2={yAt(setup.tp2RefPrice)}
-                stroke="#2dd4bf"
+                stroke={pal.tp2Line}
                 strokeWidth="1.2"
                 strokeDasharray="4 3"
               />
               <text
                 x={lvlEndX + 5}
                 y={yAt(setup.tp2RefPrice) + 3}
-                fill="#5eead4"
+                fill={pal.tp2Text}
                 fontSize="8.5"
                 fontFamily="monospace"
               >
@@ -505,34 +510,37 @@ function PennantLiveChart({
   showBtcShadow: boolean;
   onToggleBtc: () => void;
 }) {
+  const activeTheme = useActiveUiTheme();
+  const pal = getChartOverlayPalette(activeTheme);
   const isWin = (setup.shadowNetR ?? 0) >= 0;
+  const isSetupLive = setup.status === 'ACTIVE' || setup.status === 'FILLED_SHADOW';
 
   const priceLines = useMemo<ChartPriceLineSpec[]>(() => {
     const lines: ChartPriceLineSpec[] = [
       {
         price: setup.retestLimitPrice,
-        color: '#22D3EE',
+        color: pal.entryLine,
         lineWidth: 2,
         lineStyle: 'solid',
         title: 'RETEST LIMIT',
       },
       {
         price: setup.slPrice,
-        color: '#F43F5E',
+        color: pal.slLine,
         lineWidth: 2,
         lineStyle: 'dashed',
         title: 'SL',
       },
       {
         price: setup.tp1Price,
-        color: '#10B981',
+        color: pal.tp1Line,
         lineWidth: 2,
         lineStyle: 'dashed',
         title: 'TP1 2.0R',
       },
       {
         price: setup.tp2RefPrice,
-        color: '#34D399',
+        color: pal.tp2Line,
         lineWidth: 1,
         lineStyle: 'dotted',
         title: 'TP2 3.0R',
@@ -548,7 +556,7 @@ function PennantLiveChart({
     for (const sup of nearestSupports) {
       lines.push({
         price: sup,
-        color: '#A855F7',
+        color: pal.dailySupportLine,
         lineWidth: 1,
         lineStyle: 'dotted',
         title: '1D SUP',
@@ -559,7 +567,7 @@ function PennantLiveChart({
     if (setup.shadowExitPrice !== null && Number.isFinite(setup.shadowExitPrice)) {
       lines.push({
         price: setup.shadowExitPrice,
-        color: isWin ? '#10B981' : '#FB7185',
+        color: isWin ? pal.exitWinLine : pal.exitLossLine,
         lineWidth: 2,
         lineStyle: 'solid',
         title: 'SHADOW EXIT',
@@ -567,7 +575,7 @@ function PennantLiveChart({
     }
 
     return lines;
-  }, [setup, isWin]);
+  }, [setup, isWin, pal]);
 
   const trendLines = useMemo<ChartTrendLineSpec[]>(
     () => [
@@ -586,7 +594,7 @@ function PennantLiveChart({
             price: setup.geometry.upperLineAtBrk,
           },
         ],
-        color: '#FBBF24',
+        color: pal.upperTrendLine,
         lineWidth: 2,
         lineStyle: 'solid',
       },
@@ -605,12 +613,12 @@ function PennantLiveChart({
             price: setup.geometry.lowerLineAtBrk,
           },
         ],
-        color: '#38BDF8',
+        color: pal.lowerTrendLine,
         lineWidth: 2,
         lineStyle: 'solid',
       },
     ],
-    [setup]
+    [setup, pal]
   );
 
   const markers = useMemo<ChartMarkerSpec[]>(() => {
@@ -618,7 +626,7 @@ function PennantLiveChart({
       {
         timestamp: Math.floor(setup.geometry.breakdownTime / 1000),
         position: 'aboveBar',
-        color: '#FB7185',
+        color: pal.breakdownMarker,
         shape: 'arrowDown',
         text: 'BREAKDOWN',
       },
@@ -627,7 +635,7 @@ function PennantLiveChart({
       list.push({
         timestamp: Math.floor(setup.shadowEntryTsMs / 1000),
         position: 'aboveBar',
-        color: '#22D3EE',
+        color: pal.fillMarker,
         shape: 'arrowDown',
         text: 'FILL',
       });
@@ -636,7 +644,7 @@ function PennantLiveChart({
       list.push({
         timestamp: Math.floor(setup.shadowExitTsMs / 1000),
         position: 'belowBar',
-        color: isWin ? '#10B981' : '#F43F5E',
+        color: isWin ? pal.exitWinLine : pal.exitLossLine,
         shape: 'arrowUp',
         text:
           setup.shadowNetR !== null
@@ -645,7 +653,7 @@ function PennantLiveChart({
       });
     }
     return list;
-  }, [setup, isWin]);
+  }, [setup, isWin, pal]);
 
   const focusWindow = useMemo<ChartFocusWindow>(
     () => ({
@@ -720,6 +728,7 @@ function PennantLiveChart({
       canvasContainerClassName="h-[360px] sm:h-[420px]"
       showTradingViewLink={true}
       enableBtcShadow={showBtcShadow && setup.symbol !== 'BTCUSDT'}
+      enableLivePolling={isSetupLive}
       focusLabel="Setup-Fokus"
       badgeContent={
         <div className="hidden items-center gap-1.5 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-bold text-cyan-300 sm:flex">
@@ -747,18 +756,28 @@ export function PennantRadarTab({
   const [showBtcShadow, setShowBtcShadow] = useState<boolean>(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const userEditedRiskRef = useRef(false);
   const [riskUsdInput, setRiskUsdInput] = useState<string>(() =>
-    String(Math.max(5, Math.round((referenceEquityUsd || 1000) * 0.005)))
+    String(computePresetRiskUsd(referenceEquityUsd || 1000, 0.005))
   );
   const [entryMode, setEntryMode] = useState<'EXACT' | 'FRONTRUN'>('EXACT');
   const [noteDraft, setNoteDraft] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [snapshotCache, setSnapshotCache] = useState<Record<string, RadarSetupRecord>>({});
+  const [snapshotLoadingId, setSnapshotLoadingId] = useState<string | null>(null);
 
   useEffect(() => {
     const t = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(t);
   }, []);
+
+  // [P1-LF-10] Sync default 0.5% risk USD when live referenceEquityUsd loads (unless user edited it)
+  useEffect(() => {
+    if (userEditedRiskRef.current) return;
+    if (!Number.isFinite(referenceEquityUsd) || referenceEquityUsd <= 0) return;
+    setRiskUsdInput(String(computePresetRiskUsd(referenceEquityUsd, 0.005)));
+  }, [referenceEquityUsd]);
 
   const filteredSetups = useMemo(() => {
     return setups.filter((s) => {
@@ -778,6 +797,44 @@ export function PennantRadarTab({
     }
     return filteredSetups[0] ?? setups[0] ?? null;
   }, [filteredSetups, setups, selectedId]);
+
+  // [P1-EL-03] Lazy-load full geometry.candles4h only when Snapshot tab is opened on summary setups
+  useEffect(() => {
+    if (chartView !== 'snapshot' || !selected) return;
+    if (selected.geometry.candles4h.length > 0 || snapshotCache[selected.id]) return;
+
+    const controller = new AbortController();
+    const targetId = selected.id;
+    setSnapshotLoadingId(targetId);
+
+    void (async () => {
+      try {
+        const res = await fetch(`/api/radar/${encodeURIComponent(targetId)}`, {
+          credentials: 'include',
+          signal: controller.signal,
+        });
+        if (!res.ok || controller.signal.aborted) return;
+        const data = (await res.json()) as { ok?: boolean; setup?: RadarSetupRecord };
+        if (!controller.signal.aborted && data.ok && data.setup) {
+          setSnapshotCache((prev) => ({ ...prev, [targetId]: data.setup! }));
+        }
+      } catch {
+        // ignore abort / transient fetch error
+      } finally {
+        if (!controller.signal.aborted) {
+          setSnapshotLoadingId((cur) => (cur === targetId ? null : cur));
+        }
+      }
+    })();
+
+    return () => controller.abort();
+  }, [chartView, selected, snapshotCache]);
+
+  const snapshotSetup = useMemo(() => {
+    if (!selected) return null;
+    if (selected.geometry.candles4h.length > 0) return selected;
+    return snapshotCache[selected.id] ?? selected;
+  }, [selected, snapshotCache]);
 
   useEffect(() => {
     setNoteDraft(selected?.userNote ?? '');
@@ -889,39 +946,17 @@ export function PennantRadarTab({
     }
   };
 
-  // Compute live Bybit Order Cheat-Sheet for selected setup
+  // Compute live Bybit Order Cheat-Sheet for selected setup ($700-safe, no $5 clamp, no || 25 fallback)
   const orderCalc = useMemo(() => {
     if (!selected) return null;
     const entry = entryMode === 'EXACT' ? selected.retestLimitPrice : selected.frontRunLimitPrice;
-    const sl = selected.slPrice;
-    const slAbs = Math.max(1e-12, sl - entry);
-    const slPct = (slAbs / entry) * 100;
-    const riskUsd = Math.max(1, Number(riskUsdInput) || 25);
     const spec = getInstrumentMinSpec(selected.symbol);
-    const rawQty = riskUsd / slAbs;
-    const qty = floorQtyToStep(rawQty, spec.qtyStep);
-    const halfQty = floorQtyToStep(qty * 0.5, spec.qtyStep);
-    const notionalUsd = qty * entry;
-    const effectiveRiskUsd = qty * slAbs;
-    const safeMaxLev = Math.max(1, Math.min(10, Math.floor(65 / Math.max(1, slPct))));
-    const tp1 = Math.max(1e-9, entry - 2.0 * slAbs);
-    const tp2 = Math.max(1e-9, entry - 3.0 * slAbs);
-    const belowMinNotional = notionalUsd < spec.minNotionalUsd;
-
-    return {
+    return computeManualRadarSizing({
       entry,
-      sl,
-      slPct,
-      qty,
-      halfQty,
-      notionalUsd,
-      effectiveRiskUsd,
-      safeMaxLev,
-      tp1,
-      tp2,
-      belowMinNotional,
-      minNotionalUsd: spec.minNotionalUsd,
-    };
+      sl: selected.slPrice,
+      riskUsdRaw: riskUsdInput,
+      spec,
+    });
   }, [selected, riskUsdInput, entryMode]);
 
   const jStats = radar?.journalStats;
@@ -1293,7 +1328,10 @@ export function PennantRadarTab({
                       onToggleBtc={() => setShowBtcShadow((v) => !v)}
                     />
                   ) : (
-                    <PennantSvgChart setup={selected} />
+                    <PennantSvgChart
+                      setup={snapshotSetup ?? selected}
+                      loadingSnapshot={snapshotLoadingId === selected.id}
+                    />
                   )}
                 </div>
               </section>
@@ -1481,31 +1519,36 @@ export function PennantRadarTab({
                         Risiko ($):
                         <input
                           type="number"
-                          min="1"
-                          step="5"
+                          min="0.5"
+                          step="0.5"
                           value={riskUsdInput}
-                          onChange={(e) => setRiskUsdInput(e.target.value)}
+                          onChange={(e) => {
+                            userEditedRiskRef.current = true;
+                            setRiskUsdInput(e.target.value);
+                          }}
                           className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-right font-mono text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
                         />
                       </label>
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          userEditedRiskRef.current = true;
                           setRiskUsdInput(
-                            String(Math.max(5, Math.round((referenceEquityUsd || 1000) * 0.005)))
-                          )
-                        }
+                            String(computePresetRiskUsd(referenceEquityUsd || 1000, 0.005))
+                          );
+                        }}
                         className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-300 hover:bg-slate-800"
                       >
                         0.5% (1.0x)
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          userEditedRiskRef.current = true;
                           setRiskUsdInput(
-                            String(Math.max(5, Math.round((referenceEquityUsd || 1000) * 0.0025)))
-                          )
-                        }
+                            String(computePresetRiskUsd(referenceEquityUsd || 1000, 0.0025))
+                          );
+                        }}
                         className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-300 hover:bg-slate-800"
                       >
                         0.25% (0.5x)
@@ -1594,11 +1637,30 @@ export function PennantRadarTab({
                     ))}
                   </div>
 
+                  {orderCalc.invalidRiskInput && (
+                    <p className="mt-2 text-[11px] text-rose-300">
+                      Hinweis: Bitte gültiges Risiko &gt; $0 eingeben (kein automatischer Fallback).
+                    </p>
+                  )}
+                  {orderCalc.belowMinQty && (
+                    <p className="mt-2 text-[11px] text-amber-300">
+                      Hinweis: Berechnete Menge (Qty = {orderCalc.qty}) liegt unter Bybits
+                      Mindest-Menge ({orderCalc.minQty}) — Risiko ($) leicht anheben oder Setup
+                      überspringen.
+                    </p>
+                  )}
                   {orderCalc.belowMinNotional && (
                     <p className="mt-2 text-[11px] text-amber-300">
                       Hinweis: Berechnetes Notional liegt unter Bybits Minimum ($
                       {orderCalc.minNotionalUsd.toFixed(2)}) — Risiko ($) leicht anheben oder
                       Setup überspringen.
+                    </p>
+                  )}
+                  {orderCalc.halfQtyTooSmall && (
+                    <p className="mt-2 text-[11px] text-amber-300">
+                      Hinweis TP1 (50%): Halbe Menge (Qty = {orderCalc.halfQty}) liegt unter Bybits
+                      Mindest-Menge ({orderCalc.minQty}) — bei kleiner Kontogröße ggf. 100%-Exit
+                      (TP2) statt 50/50 Split planen.
                     </p>
                   )}
                 </section>
@@ -1648,7 +1710,7 @@ export function PennantRadarTab({
                     onClick={() => void saveDecision('TAKE_FULL')}
                     className={`inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
                       selected.userDecision === 'TAKE_FULL'
-                        ? 'border-emerald-400 bg-emerald-600 text-white'
+                        ? 'border-emerald-400 bg-emerald-700 text-white hover:bg-emerald-800'
                         : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
                     }`}
                   >
@@ -1660,7 +1722,7 @@ export function PennantRadarTab({
                     onClick={() => void saveDecision('TAKE_HALF')}
                     className={`inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
                       selected.userDecision === 'TAKE_HALF'
-                        ? 'border-sky-400 bg-sky-600 text-white'
+                        ? 'border-sky-400 bg-sky-700 text-white hover:bg-sky-800'
                         : 'border-sky-500/40 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
                     }`}
                   >
@@ -1672,7 +1734,7 @@ export function PennantRadarTab({
                     onClick={() => void saveDecision('SKIP')}
                     className={`inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
                       selected.userDecision === 'SKIP'
-                        ? 'border-slate-400 bg-slate-700 text-white'
+                        ? 'border-slate-500 bg-slate-200 text-slate-950'
                         : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
                     }`}
                   >

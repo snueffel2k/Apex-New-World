@@ -208,8 +208,16 @@ test('evaluateRadarSetupLifecycle30m enforces 24h TTL, Upper-Line Fakeout, 2R Ru
 
   assert.ok(setup);
 
-  // 1) EXPIRED_24H: no bar reaches retestLimitPrice within 24h
-  const expiredRes = evaluateRadarSetupLifecycle30m(setup, [], setup.expiryTsMs + 1000);
+  // 1) EXPIRED_24H: non-filling closed 30m bars covering the full 24h TTL without reaching retestLimitPrice
+  const nonFillingBars: OhlcvBar[] = Array.from({ length: 48 }, (_, idx) => ({
+    open_time: setup.signalTsMs + idx * HALF_H_MS,
+    open: setup.retestLimitPrice * 0.985,
+    high: setup.retestLimitPrice * 0.992,
+    low: Math.max(setup.runawayPrice * 1.02, setup.retestLimitPrice * 0.98),
+    close: setup.retestLimitPrice * 0.986,
+    volume: 100,
+  }));
+  const expiredRes = evaluateRadarSetupLifecycle30m(setup, nonFillingBars, setup.expiryTsMs + 1000);
   assert.equal(expiredRes.status, 'EXPIRED_24H');
 
   // 2) FILL BEFORE POST-CLOSE UPPER: if 30m bar trades through reqFillPrice and closes above upperInvalidatePrice (below SL),
@@ -571,4 +579,90 @@ test('BearPennantRadarService 30d lookback fetches 120 daily bars, 260 4h bars, 
     store.close();
   }
 });
+
+test('[P1-LF-07] empty or partial 30m bars and 30m fetch failures never erase FILLED_SHADOW or prematurely expire ACTIVE setups', async () => {
+  const { bars4h, nowMs } = makeSynthetic4hPattern({ risingUpper: false });
+  const dailyStart = nowMs - 65 * DAY_MS;
+  const setup = detectBearPennantSetupsOn4h({
+    symbol: 'ETHUSDT',
+    bars4h,
+    dailyBars: makeDailyBars(65, dailyStart, 'BEAR'),
+    btcDailyBars: makeDailyBars(65, dailyStart, 'BEAR'),
+    tier: 1,
+    fundingBp: 0.2,
+    apexOverlap: false,
+    nowMs,
+    lookbackClosedBars: 2,
+  })[0] as RadarSetupRecord;
+  assert.ok(setup);
+
+  const filledSetup: RadarSetupRecord = {
+    ...setup,
+    status: 'FILLED_SHADOW',
+    statusReason: 'Retest Limit gefüllt (Shadow aktiv)',
+    shadowEntryPrice: setup.retestLimitPrice,
+    shadowEntryTsMs: setup.signalTsMs + HALF_H_MS,
+    shadowStopPrice: setup.slPrice,
+    shadowTp1Hit: false,
+  };
+
+  // 1) Empty 30m bars past expiryTsMs must preserve FILLED_SHADOW untouched
+  const emptyFilledRes = evaluateRadarSetupLifecycle30m(filledSetup, [], setup.expiryTsMs + 6 * HOUR_MS);
+  assert.equal(emptyFilledRes.status, 'FILLED_SHADOW');
+  assert.equal(emptyFilledRes.shadowEntryPrice, setup.retestLimitPrice);
+  assert.equal(emptyFilledRes.shadowEntryTsMs, setup.signalTsMs + HALF_H_MS);
+
+  // 2) Incomplete 30m bar coverage stopping before expiryTsMs must NOT expire ACTIVE setup
+  const partialBars: OhlcvBar[] = Array.from({ length: 10 }, (_, idx) => ({
+    open_time: setup.signalTsMs + idx * HALF_H_MS,
+    open: setup.retestLimitPrice * 0.985,
+    high: setup.retestLimitPrice * 0.992,
+    low: Math.max(setup.runawayPrice * 1.02, setup.retestLimitPrice * 0.98),
+    close: setup.retestLimitPrice * 0.986,
+    volume: 100,
+  }));
+  const partialActiveRes = evaluateRadarSetupLifecycle30m(setup, partialBars, setup.expiryTsMs + 6 * HOUR_MS);
+  assert.equal(partialActiveRes.status, 'ACTIVE');
+
+  // 3) BearPennantRadarService.runScanCycle() preserves FILLED_SHADOW when 30m getKlines throws
+  const store = new SqliteStoreV7(':memory:');
+  try {
+    store.insertRadarSetupIfAbsent(filledSetup);
+    const cfg = loadRuntimeConfigFromEnv({
+      NODE_ENV: 'test',
+      BYBIT_ENV: 'DEMO',
+      EXECUTION_MODE: 'SHADOW',
+    });
+    const failingClient = {
+      getKlines: async (_symbol: string, interval: string): Promise<OhlcvBar[]> => {
+        if (interval === '30') {
+          throw new Error('Bybit 30m rate limit timeout');
+        }
+        return [];
+      },
+    } as unknown as BybitV5Client;
+
+    const service = new BearPennantRadarService({
+      store,
+      client: failingClient,
+      getConfig: () => cfg,
+      nowFn: () => setup.expiryTsMs + 6 * HOUR_MS,
+      env: {},
+    });
+
+    const scanRes = await service.runScanCycle({
+      force4hScan: false,
+      notifyFresh: false,
+    });
+    assert.ok(scanRes.warnings.some((w) => w.includes('30m Lifecycle ETHUSDT')));
+
+    const after = store.getRadarSetupById(filledSetup.id);
+    assert.ok(after);
+    assert.equal(after.status, 'FILLED_SHADOW', '30m fetch failure must NEVER overwrite FILLED_SHADOW');
+    assert.equal(after.shadowEntryPrice, setup.retestLimitPrice);
+  } finally {
+    store.close();
+  }
+});
+
 

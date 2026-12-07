@@ -88,6 +88,7 @@
   --color-rose-200: #881337;
   --color-rose-300: #9f1239;
   --color-rose-400: #be123c;
+  --color-rose-900: #fecdd3;
   --color-rose-950: #ffe4e6;
 
   --color-amber-200: #78350f;
@@ -106,6 +107,11 @@
   --color-cyan-200: #164e63;
   --color-cyan-300: #155e75;
   --color-cyan-400: #0e7490;
+  --color-cyan-500: #0e7490;
+
+  --color-teal-200: #115e59;
+  --color-teal-300: #0f766e;
+  --color-teal-400: #0f766e;
 
   --color-indigo-200: #312e81;
   --color-indigo-300: #3730a3;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Crosshair, Lock, LogOut, Palette, Radar, Shield, Terminal, Unlock } from 'lucide-react';
 import { LiveCockpitTab } from './components/LiveCockpitTab.tsx';
 import { PennantRadarTab } from './components/PennantRadarTab.tsx';
@@ -66,65 +66,119 @@ export default function App() {
     }
   }, [uiTheme]);
 
+  const activeTabRef = useRef<TabId>(activeTab);
+  activeTabRef.current = activeTab;
+  const refreshInFlightRef = useRef(false);
+  const initialRadarBadgeLoadedRef = useRef(false);
+
+  const bgFetchInit: RequestInit = {
+    credentials: 'include',
+    ...({ priority: 'low' } as RequestInit),
+  };
+
   const refreshRadar = useCallback(async () => {
     try {
-      const radarRes = await fetch('/api/radar?limit=80', { credentials: 'include' });
+      const radarRes = await fetch('/api/radar?limit=80&summary=1', {
+        credentials: 'include',
+        ...({ priority: 'low' } as RequestInit),
+      });
       if (radarRes.ok) {
-        setRadar((await radarRes.json()) as ApiRadarResponse);
+        const nextRadar = (await radarRes.json()) as ApiRadarResponse;
+        setRadar(nextRadar);
       }
     } catch {
       // ignore non-fatal radar refresh error
     }
   }, []);
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (opts?: { force?: boolean; tabOverride?: TabId }) => {
+    if (!opts?.force && refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     try {
-      const [stateRes, posRes, sigRes, authRes, attrRes, radarRes] = await Promise.all([
-        fetch('/api/state', { credentials: 'include' }),
-        fetch('/api/positions', { credentials: 'include' }),
-        fetch('/api/signals?limit=100', { credentials: 'include' }),
-        fetch('/api/auth/status', { credentials: 'include' }),
-        fetch('/api/attribution', { credentials: 'include' }),
-        fetch('/api/radar?limit=80', { credentials: 'include' }),
+      const tab = opts?.tabOverride ?? activeTabRef.current;
+      const needForensics = tab === 'forensics';
+      const needRadar = tab === 'radar' || !initialRadarBadgeLoadedRef.current;
+
+      const [stateRes, authRes, posRes, sigRes, attrRes, radarRes] = await Promise.all([
+        fetch('/api/state', bgFetchInit),
+        fetch('/api/auth/status', bgFetchInit),
+        needForensics ? fetch('/api/positions', bgFetchInit) : Promise.resolve(null),
+        needForensics ? fetch('/api/signals?limit=100', bgFetchInit) : Promise.resolve(null),
+        needForensics ? fetch('/api/attribution', bgFetchInit) : Promise.resolve(null),
+        needRadar ? fetch('/api/radar?limit=80&summary=1', bgFetchInit) : Promise.resolve(null),
       ]);
-      if (!stateRes.ok && !posRes.ok) {
-        setBackendOffline(true);
-      } else {
-        setBackendOffline(false);
+
+      const [nextState, nextAuth, nextPos, nextSig, nextAttr, nextRadar] = await Promise.all([
+        stateRes.ok ? ((await stateRes.json()) as ApiStateResponse) : null,
+        authRes.ok
+          ? ((await authRes.json()) as {
+              authenticated: boolean;
+              authConfigured: boolean;
+              totpEnabled?: boolean;
+            })
+          : null,
+        posRes?.ok ? ((await posRes.json()) as ApiPositionsResponse) : null,
+        sigRes?.ok
+          ? ((await sigRes.json()) as {
+              ok: boolean;
+              signals: PureSignalV7[];
+              rejectedSignals?: PureSignalV7[];
+            })
+          : null,
+        attrRes?.ok ? ((await attrRes.json()) as ApiAttributionResponse) : null,
+        radarRes?.ok ? ((await radarRes.json()) as ApiRadarResponse) : null,
+      ]);
+
+      if (nextRadar) {
+        initialRadarBadgeLoadedRef.current = true;
       }
-      if (stateRes.ok) setState((await stateRes.json()) as ApiStateResponse);
-      if (posRes.ok) setPositions((await posRes.json()) as ApiPositionsResponse);
-      if (attrRes.ok) setAttribution((await attrRes.json()) as ApiAttributionResponse);
-      if (radarRes.ok) setRadar((await radarRes.json()) as ApiRadarResponse);
-      if (sigRes.ok) {
-        const data = (await sigRes.json()) as {
-          ok: boolean;
-          signals: PureSignalV7[];
-          rejectedSignals?: PureSignalV7[];
-        };
-        setSignals(data.signals ?? []);
-        setRejectedSignals(data.rejectedSignals ?? []);
+
+      // Batch all React state updates synchronously after all JSON payloads are parsed
+      const isOffline = !stateRes.ok && (!posRes || !posRes.ok);
+      setBackendOffline(isOffline);
+      if (nextState) setState(nextState);
+      if (nextPos) setPositions(nextPos);
+      if (nextAttr) setAttribution(nextAttr);
+      if (nextRadar) setRadar(nextRadar);
+      if (nextSig) {
+        setSignals(nextSig.signals ?? []);
+        setRejectedSignals(nextSig.rejectedSignals ?? []);
       }
-      if (authRes.ok) {
-        const authData = (await authRes.json()) as {
-          authenticated: boolean;
-          authConfigured: boolean;
-          totpEnabled?: boolean;
-        };
-        setAuthenticated(authData.authenticated);
-        setAuthConfigured(authData.authConfigured);
-        setTotpEnabled(Boolean(authData.totpEnabled));
+      if (nextAuth) {
+        setAuthenticated(nextAuth.authenticated);
+        setAuthConfigured(nextAuth.authConfigured);
+        setTotpEnabled(Boolean(nextAuth.totpEnabled));
       }
     } catch {
       setBackendOffline(true);
+    } finally {
+      refreshInFlightRef.current = false;
     }
   }, []);
 
   useEffect(() => {
-    void refreshAll();
-    const timer = setInterval(() => void refreshAll(), 15_000);
-    return () => clearInterval(timer);
+    void refreshAll({ force: true });
+    const timer = setInterval(() => {
+      if (document.hidden) return;
+      void refreshAll();
+    }, 15_000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void refreshAll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (activeTab === 'forensics' || activeTab === 'radar') {
+      void refreshAll({ force: true, tabOverride: activeTab });
+    }
+  }, [activeTab, refreshAll]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -477,7 +531,7 @@ export default function App() {
               <button
                 type="submit"
                 disabled={busyAction === 'login' || !pinInput || (totpEnabled && totpInput.length < 6)}
-                className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
               >
                 {busyAction === 'login' ? 'Prüfe...' : 'Entsperren'}
               </button>

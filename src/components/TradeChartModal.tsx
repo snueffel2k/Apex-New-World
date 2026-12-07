@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Activity, Clock, ShieldCheck, X } from 'lucide-react';
 import type { OrderRecord, PositionRecord } from '../shared/types.ts';
+import { getChartOverlayPalette, useActiveUiTheme } from '../utils/chartThemePalette.ts';
 import { formatDynamicPrice } from '../utils/pricePrecision.ts';
 import {
   CandlestickChart,
@@ -37,6 +38,8 @@ export function TradeChartModal({
   onClose,
 }: TradeChartModalProps) {
   const [showBtcShadow, setShowBtcShadow] = useState(false);
+  const activeTheme = useActiveUiTheme();
+  const overlayPal = getChartOverlayPalette(activeTheme);
 
   useEffect(() => {
     if (!trade) return;
@@ -100,21 +103,21 @@ export function TradeChartModal({
   const priceLines: ChartPriceLineSpec[] = [
     {
       price: entryPrice,
-      color: isPosition ? '#06B6D4' : '#F59E0B',
+      color: isPosition ? overlayPal.entryLine : overlayPal.limitLine,
       lineWidth: 2,
       lineStyle: 'solid',
       title: isPosition ? 'ENTRY' : 'LIMIT',
     },
     {
       price: slPrice,
-      color: '#F43F5E',
+      color: overlayPal.slLine,
       lineWidth: 2,
       lineStyle: 'dashed',
       title: isS4b ? 'S4B SL' : 'SL',
     },
     {
       price: activationPrice,
-      color: '#10B981',
+      color: overlayPal.trailActLine,
       lineWidth: 2,
       lineStyle: 'dashed',
       title: `TRAIL +${effectiveActR.toFixed(1)}R`,
@@ -124,7 +127,7 @@ export function TradeChartModal({
   if (liveTrailExitPrice !== null) {
     priceLines.push({
       price: liveTrailExitPrice,
-      color: '#F59E0B',
+      color: overlayPal.trailExitLine,
       lineWidth: 2,
       lineStyle: 'solid',
       title: 'TRAIL EXIT',
@@ -134,7 +137,7 @@ export function TradeChartModal({
   if (closedPos && closedPos.exitPrice !== null) {
     priceLines.push({
       price: closedPos.exitPrice,
-      color: isWin ? '#10B981' : '#FB7185',
+      color: isWin ? overlayPal.exitWinLine : overlayPal.exitLossLine,
       lineWidth: 2,
       lineStyle: 'solid',
       title: 'EXIT',
@@ -145,7 +148,7 @@ export function TradeChartModal({
     {
       timestamp: Math.floor(openedAtMs / 1000),
       position: isLong ? 'belowBar' : 'aboveBar',
-      color: isLong ? '#10B981' : '#F43F5E',
+      color: isLong ? overlayPal.longMarker : overlayPal.shortMarker,
       shape: isLong ? 'arrowUp' : 'arrowDown',
       text: isPosition ? `${sleeveShort} ${item.side}` : `${sleeveShort} LIMIT`,
     },
@@ -159,7 +162,7 @@ export function TradeChartModal({
     markers.push({
       timestamp: Math.floor(closedPos.closedAtMs / 1000),
       position: isLong ? 'aboveBar' : 'belowBar',
-      color: isWin ? '#34D399' : '#FB7185',
+      color: isWin ? overlayPal.exitWinLine : overlayPal.exitLossLine,
       shape: isLong ? 'arrowDown' : 'arrowUp',
       text: `EXIT ${rText}`,
     });
@@ -366,6 +369,7 @@ export function TradeChartModal({
             hudRightExtra={hudRightExtra}
             bottomLegend={bottomLegend}
             enableBtcShadow={showBtcShadow}
+            enableLivePolling={!isClosedPosition}
           />
         </div>
       </div>

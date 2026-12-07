@@ -509,9 +509,26 @@ export function evaluateRadarSetupLifecycle30m(
   bars30m: readonly OhlcvBar[],
   nowMs: number
 ): RadarLifecycleUpdate {
+  const preserveCurrent = (): RadarLifecycleUpdate => ({
+    status: setup.status,
+    statusReason: setup.statusReason,
+    shadowEntryPrice: setup.shadowEntryPrice,
+    shadowEntryTsMs: setup.shadowEntryTsMs,
+    shadowTp1Hit: setup.shadowTp1Hit,
+    shadowStopPrice: setup.shadowStopPrice,
+    shadowExitPrice: setup.shadowExitPrice,
+    shadowExitTsMs: setup.shadowExitTsMs,
+    shadowNetR: setup.shadowNetR,
+  });
+
   const closed30m = bars30m
     .filter((b) => b.open_time >= setup.signalTsMs && b.open_time + HALF_H_MS <= nowMs)
     .sort((a, b) => a.open_time - b.open_time);
+
+  // [P1-LF-07] Never mutate or expire an ACTIVE/FILLED_SHADOW setup when no closed 30m bars were fetched!
+  if (closed30m.length === 0) {
+    return preserveCurrent();
+  }
 
   const reqFillPrice = setup.retestLimitPrice * 1.001; // 10 bps realistic queue fill
   let fillIdx = -1;
@@ -520,6 +537,9 @@ export function evaluateRadarSetupLifecycle30m(
   for (let i = 0; i < closed30m.length; i++) {
     const b = closed30m[i];
     if (b.open_time >= setup.expiryTsMs) {
+      if (setup.status === 'FILLED_SHADOW') {
+        return preserveCurrent();
+      }
       return {
         status: 'EXPIRED_24H',
         statusReason: 'Kein Retest innerhalb von 24h (Setup abgelaufen)',
@@ -540,6 +560,9 @@ export function evaluateRadarSetupLifecycle30m(
       break;
     }
     if (b.close > setup.upperInvalidatePrice) {
+      if (setup.status === 'FILLED_SHADOW') {
+        return preserveCurrent();
+      }
       return {
         status: 'INVALIDATED_UPPER',
         statusReason: '30m-Close über oberer Wimpel-Linie (Bear Trap / Fakeout)',
@@ -553,6 +576,9 @@ export function evaluateRadarSetupLifecycle30m(
       };
     }
     if (b.low <= setup.runawayPrice) {
+      if (setup.status === 'FILLED_SHADOW') {
+        return preserveCurrent();
+      }
       return {
         status: 'RAN_AWAY_2R',
         statusReason: 'Preis fiel >= 2.0R vor Retest (Setup ohne Fill gelaufen)',
@@ -568,7 +594,12 @@ export function evaluateRadarSetupLifecycle30m(
   }
 
   if (fillIdx === -1) {
-    if (nowMs >= setup.expiryTsMs) {
+    if (setup.status === 'FILLED_SHADOW') {
+      return preserveCurrent();
+    }
+    // [P1-LF-07] Require actual closed 30m bar coverage up to expiryTsMs before expiring ACTIVE setups
+    const latestClosedEndMs = closed30m[closed30m.length - 1].open_time + HALF_H_MS;
+    if (nowMs >= setup.expiryTsMs && latestClosedEndMs >= setup.expiryTsMs) {
       return {
         status: 'EXPIRED_24H',
         statusReason: 'Kein Retest innerhalb von 24h (Setup abgelaufen)',
@@ -986,7 +1017,8 @@ export class BearPennantRadarService {
       }
 
       for (const setup of openSetups) {
-        const b30 = bars30mBySym.get(setup.symbol) ?? [];
+        const b30 = bars30mBySym.get(setup.symbol);
+        if (!b30 || b30.length === 0) continue;
         const next = evaluateRadarSetupLifecycle30m(setup, b30, nowMs);
         if (
           next.status !== setup.status ||

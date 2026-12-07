@@ -1079,5 +1079,123 @@ test('P0-04 Regression: Scoped /api/kill-switch and /api/config unlocks NEVER wi
   }
 });
 
+test('[P1-EL-03] GET /api/radar?summary=1 strips geometry.candles4h and GET /api/radar/:id returns full detail', async () => {
+  const srv = await createApexV7Server({
+    dbPath: ':memory:',
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+    env: { NODE_ENV: 'test', BYBIT_ENV: 'DEMO', EXECUTION_MODE: 'SHADOW' },
+  });
+  const httpSrv = await srv.start(0);
+  const baseUrl = `http://127.0.0.1:${(httpSrv.address() as AddressInfo).port}`;
+  try {
+    const nowMs = Date.now();
+    const setupId = 'ETHUSDT_1796000000000';
+    srv.store.insertRadarSetupIfAbsent({
+      id: setupId,
+      symbol: 'ETHUSDT',
+      timeframe: '4h',
+      side: 'SHORT',
+      signalTsMs: nowMs - 3_600_000,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      grade: 'A',
+      score: 4,
+      retestLimitPrice: 2000,
+      frontRunLimitPrice: 1995,
+      slPrice: 2060,
+      slDistPct: 3.0,
+      tp1Price: 1880,
+      tp2RefPrice: 1820,
+      runawayPrice: 1880,
+      upperInvalidatePrice: 2030,
+      expiryTsMs: nowMs + 20 * 3_600_000,
+      atr14: 35,
+      status: 'ACTIVE',
+      statusReason: null,
+      shadowEntryPrice: null,
+      shadowEntryTsMs: null,
+      shadowTp1Hit: false,
+      shadowStopPrice: 2060,
+      shadowExitPrice: null,
+      shadowExitTsMs: null,
+      shadowNetR: null,
+      userDecision: 'UNDECIDED',
+      userNote: null,
+      userDecidedAtMs: null,
+      factors: {
+        btcBear: true,
+        coinBelowDailySma20: true,
+        tier12: true,
+        strongPole: true,
+        tightSl: true,
+        tier: 1,
+        poleAtr: 3.4,
+        convergeRatio: 0.45,
+        rvol: 1.8,
+        clv: 0.85,
+        volDry: 0.65,
+        fundingBp: 0.5,
+        crowdedFundingWarn: false,
+        apexOverlap: false,
+        strictContained: true,
+      },
+      geometry: {
+        poleHighTime: nowMs - 24 * 3_600_000,
+        poleHighPrice: 2150,
+        h1: { openTime: nowMs - 12 * 3_600_000, price: 2050 },
+        h2: { openTime: nowMs - 8 * 3_600_000, price: 2035 },
+        l1: { openTime: nowMs - 12 * 3_600_000, price: 1990 },
+        l2: { openTime: nowMs - 8 * 3_600_000, price: 1995 },
+        breakdownTime: nowMs - 4 * 3_600_000,
+        breakdownClose: 1985,
+        upperLineAtBrk: 2028,
+        lowerLineAtBrk: 2000,
+        dailySupportLevels: [1850],
+        candles4h: [
+          { openTime: nowMs - 8 * 3_600_000, open: 2010, high: 2035, low: 1995, close: 2020, volume: 1000 },
+          { openTime: nowMs - 4 * 3_600_000, open: 2020, high: 2025, low: 1980, close: 1985, volume: 1500 },
+        ],
+      },
+      aiReview: null,
+    });
+
+    // 1) summary=1 strips candles4h to [] while keeping activeCount and journalStats intact
+    const sumRes = await fetch(`${baseUrl}/api/radar?limit=20&summary=1`);
+    assert.equal(sumRes.status, 200);
+    const sumJson = (await sumRes.json()) as {
+      ok: boolean;
+      activeCount: number;
+      setups: Array<{ id: string; geometry: { candles4h: unknown[] } }>;
+    };
+    assert.equal(sumJson.ok, true);
+    assert.equal(sumJson.activeCount, 1);
+    assert.equal(sumJson.setups.length, 1);
+    assert.equal(sumJson.setups[0].id, setupId);
+    assert.equal(sumJson.setups[0].geometry.candles4h.length, 0);
+
+    // 2) Full detail endpoint returns full candles4h
+    const detailRes = await fetch(`${baseUrl}/api/radar/${encodeURIComponent(setupId)}`);
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as {
+      ok: boolean;
+      setup: { id: string; geometry: { candles4h: unknown[] } };
+    };
+    assert.equal(detailJson.ok, true);
+    assert.equal(detailJson.setup.id, setupId);
+    assert.equal(detailJson.setup.geometry.candles4h.length, 2);
+
+    // 3) Invalid ID returns 400; missing ID returns 404
+    const badRes = await fetch(`${baseUrl}/api/radar/bad!id`);
+    assert.equal(badRes.status, 400);
+    const missingRes = await fetch(`${baseUrl}/api/radar/MISSING_1234567890`);
+    assert.equal(missingRes.status, 404);
+  } finally {
+    await srv.shutdown();
+  }
+});
+
+
 
 
