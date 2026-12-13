@@ -299,6 +299,7 @@ export class ReconcilerWatchdog {
   private readonly selfHealAlertLastSentByPos = new Map<string, number>();
   private readonly safe04AlertLastSentByKey = new Map<string, number>();
   private readonly fallbackBars1hCache = new Map<string, { hourBucket: number; bars: OhlcvBar[] }>();
+  private readonly markPriceBars1hCache = new Map<string, { hourBucket: number; bars: OhlcvBar[] }>();
   private readonly claimedClosedPnlIds = new Set<string>();
   private claimedIdsLoaded = false;
   private accountingMatchedCount = 0;
@@ -672,19 +673,61 @@ export class ReconcilerWatchdog {
     }
     const hourBucket = Math.floor(nowMs / ONE_HOUR_MS);
     const fallbackCached = this.fallbackBars1hCache.get(norm);
-    if (fallbackCached && fallbackCached.hourBucket === hourBucket && fallbackCached.bars.length > 0) {
+    if (
+      fallbackCached &&
+      fallbackCached.hourBucket === hourBucket &&
+      fallbackCached.bars.length > 0 &&
+      fallbackCached.bars[fallbackCached.bars.length - 1].open_time >= expectedLatestClosedOpen
+    ) {
       return fallbackCached.bars;
     }
     try {
       const bars = await this.client.getKlines(norm, '60', 200);
       if (bars.length > 0) {
-        this.fallbackBars1hCache.set(norm, { hourBucket, bars });
+        if (bars[bars.length - 1].open_time >= expectedLatestClosedOpen) {
+          this.fallbackBars1hCache.set(norm, { hourBucket, bars });
+        }
         return bars;
       }
     } catch {
       // fall back to stale cache if available rather than returning empty
     }
     return cached && cached.length > 0 ? cached : [];
+  }
+
+  private async getMarkPriceBars1h(
+    symbol: string,
+    bars1hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>,
+    nowMs = Date.now()
+  ): Promise<readonly OhlcvBar[]> {
+    const norm = normalizeBybitSymbol(symbol);
+    const provided = bars1hBySymbol?.get(norm);
+    if (provided) return provided;
+    const expectedLatestClosedOpen = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS - ONE_HOUR_MS;
+    const hourBucket = Math.floor(nowMs / ONE_HOUR_MS);
+    const markCached = this.markPriceBars1hCache.get(norm);
+    if (
+      markCached &&
+      markCached.hourBucket === hourBucket &&
+      markCached.bars.length > 0 &&
+      markCached.bars[markCached.bars.length - 1].open_time >= expectedLatestClosedOpen
+    ) {
+      return markCached.bars;
+    }
+    if (typeof this.client.getMarkPriceKlines === 'function') {
+      try {
+        const bars = await this.client.getMarkPriceKlines(norm, '60', 200);
+        if (bars.length > 0) {
+          if (bars[bars.length - 1].open_time >= expectedLatestClosedOpen) {
+            this.markPriceBars1hCache.set(norm, { hourBucket, bars });
+          }
+          return bars;
+        }
+      } catch {
+        // fall through to standard closed-bar cache fallback
+      }
+    }
+    return this.getBars1h(norm, undefined, nowMs);
   }
 
   private computeClosed1hExtremeSinceEntry(
@@ -2339,7 +2382,7 @@ export class ReconcilerWatchdog {
             const isBar1hMode = config.chandelierMode === 'BAR_1H_MARK';
             let closed1hExtreme = pos.entryPrice;
             if (isBar1hMode) {
-              const bars1h = await this.getBars1h(pos.symbol, options.bars1hBySymbol, nowMs);
+              const bars1h = await this.getMarkPriceBars1h(pos.symbol, options.bars1hBySymbol, nowMs);
               closed1hExtreme = this.computeClosed1hExtremeSinceEntry(
                 bars1h,
                 pos.side,
@@ -2466,6 +2509,34 @@ export class ReconcilerWatchdog {
                   result.hardwareStopsHealed.push(pos.id);
                 }
               } else {
+                if (
+                  isBar1hMode &&
+                  bar1hRatchetAdvancesSl &&
+                  (heal.retCode === 10001 || /StopLoss|MarkPrice|10001/i.test(heal.error ?? heal.retMsg ?? ''))
+                ) {
+                  const bbo = await this.client.getTickerBbo(pos.symbol).catch(() => null);
+                  const freshMark = bbo?.markPrice ?? 0;
+                  const threshold =
+                    pos.side === 'LONG'
+                      ? candidateChandelierSl + 3 * tickSize
+                      : candidateChandelierSl - 3 * tickSize;
+                  const alreadyBreached =
+                    freshMark > 0 && (pos.side === 'LONG' ? freshMark <= threshold : freshMark >= threshold);
+                  if (alreadyBreached) {
+                    await this.executeForcedReduceOnlyExit({
+                      pos,
+                      livePos,
+                      spec,
+                      prefix: 'ch',
+                      closeReason: formatChandelierCloseReason(resolvePosTrailR(pos, config)),
+                      nowMs,
+                      graceMs,
+                      envScope,
+                      result,
+                    });
+                    return;
+                  }
+                }
                 const warnMsg = `Self-heal chandelier failed for ${pos.symbol} (${pos.id}): ${heal.error ?? heal.retMsg ?? 'unknown'}`;
                 result.warnings.push(warnMsg);
                 const lastAlertMs = this.selfHealAlertLastSentByPos.get(pos.id) ?? -Infinity;

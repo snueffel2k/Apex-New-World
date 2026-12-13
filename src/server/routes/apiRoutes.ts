@@ -595,6 +595,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const closedPositions = deps.store.getClosedPositions(2_000, modeFilter, envFilter);
     const filledOrders = deps.store.getFilledOrdersForAttribution(500, modeFilter, envFilter);
     const sleeveStats = deps.store.getSleevePerfStats(modeFilter, envFilter);
+    const missedFillStatsBySleeve = deps.store.getMissedFillStatsBySleeve(modeFilter, envFilter);
     const diag = deps.watchdog?.getRuntimeDiagnostics();
 
     const driftReport = evaluateLiveDrift({
@@ -606,6 +607,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       accountingMatchedCount: diag?.accountingMatchedCount ?? 0,
       accountingFallbackCount: diag?.accountingFallbackCount ?? 0,
       missedFillStats,
+      missedFillStatsBySleeve,
       nowMs,
     });
 

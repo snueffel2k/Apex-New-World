@@ -822,3 +822,72 @@ test('P1-GAP-05 Regression: DigitalTwin openOnly=1 excludes active New orders, a
   }
 });
 
+test('Gate 1 Digital Twin Contract: /v5/market/mark-price-kline separation & exitOnlyWick entry-wick isolation', async () => {
+  const bar0 = Date.UTC(2026, 10, 26, 10, 0, 0);
+  const bar1 = bar0 + ONE_HOUR_MS;
+  const twin = new BybitV5DigitalTwin({
+    initialEquityUsd: 10_000,
+    nowMs: bar1 + 10_000,
+    postOnlyQueueCrossBps: 0,
+  });
+
+  const lastBars: OhlcvBar[] = [
+    { open_time: bar0, open: 100, high: 108, low: 98, close: 100, volume: 500 },
+    { open_time: bar1, open: 100, high: 100, low: 100, close: 100, volume: 100 },
+  ];
+  const markBars: OhlcvBar[] = [
+    { open_time: bar0, open: 100, high: 102, low: 99, close: 100, volume: 0 },
+    { open_time: bar1, open: 100, high: 100, low: 100, close: 100, volume: 0 },
+  ];
+
+  twin.setKlines('BTCUSDT', '60', lastBars);
+  twin.setKlines('ETHUSDT', '60', lastBars);
+  twin.setMarkPriceKlines('BTCUSDT', markBars);
+
+  const client = new BybitV5Client({
+    apiKey: twin.apiKey,
+    apiSecret: twin.apiSecret,
+    environment: 'DEMO',
+    transport: twin.createTransport(),
+    nowFn: () => twin.nowMs,
+    retryDelayMs: 0,
+  });
+
+  // 1. Separate MarkPrice klines vs LastPrice klines (and fallback to LastPrice when markKlines not explicitly set)
+  const btcMark = await client.getMarkPriceKlines('BTCUSDT', '60', 10);
+  const btcLast = await client.getKlines('BTCUSDT', '60', 10);
+  const ethMarkFallback = await client.getMarkPriceKlines('ETHUSDT', '60', 10);
+
+  assert.equal(btcMark.length, 2);
+  assert.equal(btcMark[0].high, 102);
+  assert.equal(btcMark[0].volume, 0);
+  assert.equal(btcLast[0].high, 108);
+  assert.equal(ethMarkFallback[0].high, 108, 'Unset mark klines should fall back cleanly to 1h klines');
+
+  // 2. exitOnlyWick=true must NOT fill passive POST_ONLY entry via synthetic LastPrice entry wick (whereas exitOnlyWick=false fills)
+  twin.setPriceQuote('BTCUSDT', 100, 100);
+  await client.placeEntryOrder({
+    symbol: 'BTCUSDT',
+    side: 'Buy',
+    qty: '1',
+    price: '99.7',
+    timeInForce: 'PostOnly',
+    orderLinkId: 'v7-entry-no-wick-check',
+  });
+
+  const flatBar: OhlcvBar = { open_time: bar1, open: 100, high: 100, low: 100, close: 100, volume: 100 };
+  twin.stepSymbolBar('BTCUSDT', flatBar, { lastPriceWickBps: 50, exitOnlyWick: true });
+  assert.equal(
+    twin.positions.has('BTCUSDT'),
+    false,
+    'exitOnlyWick=true must keep resting POST_ONLY BUY unfilled when bar has no real touch (only synthetic exit wick)'
+  );
+
+  twin.stepSymbolBar('BTCUSDT', flatBar, { lastPriceWickBps: 50, exitOnlyWick: false });
+  assert.equal(
+    twin.positions.has('BTCUSDT'),
+    true,
+    'exitOnlyWick=false applies symmetric synthetic wick to entry points and fills 99.7 LIMIT BUY'
+  );
+});
+

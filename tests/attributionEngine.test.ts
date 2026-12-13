@@ -443,3 +443,134 @@ test('Track 1 Regression: Missed-fill phantoms, winner_miss_rate, computeStopSli
   assert.equal(slipP95Alert.executionPhysics.find((c) => c.id === 'stop_slippage')?.severity, 'ALERT');
 });
 
+test('Sleeve-split live telemetry: getMissedFillStatsBySleeve env isolation & per-sleeve Winner-Miss / Stop-Slippage', () => {
+  const store = new SqliteStoreV7(':memory:');
+  const baseTs = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+  try {
+    const mkMissed = (
+      id: string,
+      sleeve: 'E1_PURE' | 'S4B_XSEC',
+      mode: 'AUTO_LIVE' | 'SHADOW',
+      bybitEnv: 'DEMO' | 'ALL',
+      trueR: number
+    ) => ({
+      ...createMissedFillPhantomFromOrder({
+        order: {
+          signalId: `sig-${id}`,
+          orderLinkId: `v7-${id}`,
+          sleeve,
+          symbol: sleeve === 'E1_PURE' ? 'BTCUSDT' : 'SOLUSDT',
+          side: 'LONG',
+          limitPrice: 100,
+          slPrice: 98,
+          trailR: sleeve === 'S4B_XSEC' ? 1.6 : 1.4,
+          activationR: sleeve === 'S4B_XSEC' ? 0.6 : 0.4,
+          limitTtlMs: (sleeve === 'S4B_XSEC' ? 120 : 45) * 60_000,
+          timeStopHours: sleeve === 'S4B_XSEC' ? 120 : 140,
+          createdAtMs: baseTs + 25_000,
+          mode,
+          bybitEnv,
+        },
+        bybitEnv: bybitEnv === 'ALL' ? undefined : bybitEnv,
+        gateKey: 'EXEC_POSTONLY_EXPIRED',
+        detail: 'LIMIT_TTL_EXPIRED',
+        nowMs: baseTs + 46 * 60_000,
+      })!,
+      id,
+      status: 'CLOSED' as const,
+      openedAtMs: baseTs,
+      closedAtMs: baseTs + 4 * ONE_HOUR_MS,
+      lastBarOpenMs: baseTs + 3 * ONE_HOUR_MS,
+      extremePrice: trueR > 0 ? 105 : 100,
+      trailingActive: trueR > 0,
+      currentStop: trueR > 0 ? 102.2 : 98,
+      fillPrice: 100,
+      exitPrice: trueR > 0 ? 102.2 : 98,
+      trueR,
+      closeReason: trueR > 0 ? 'CHANDELIER' : 'STOP_LOSS',
+      updatedAtMs: baseTs + 4 * ONE_HOUR_MS,
+    });
+
+    store.insertPhantomTradesBatch([
+      // AUTO_LIVE DEMO: E1_PURE has 2 missed wins / 3 closed; S4B_XSEC has 1 missed win / 2 closed
+      mkMissed('ph-e1-w1', 'E1_PURE', 'AUTO_LIVE', 'DEMO', 1.5),
+      mkMissed('ph-e1-w2', 'E1_PURE', 'AUTO_LIVE', 'DEMO', 0.8),
+      mkMissed('ph-e1-l1', 'E1_PURE', 'AUTO_LIVE', 'DEMO', -1.0),
+      mkMissed('ph-s4b-w1', 'S4B_XSEC', 'AUTO_LIVE', 'DEMO', 2.0),
+      mkMissed('ph-s4b-l1', 'S4B_XSEC', 'AUTO_LIVE', 'DEMO', -1.0),
+      // SHADOW row must NEVER leak into AUTO_LIVE DEMO
+      mkMissed('ph-shadow-leak', 'S4B_XSEC', 'SHADOW', 'ALL', 5.0),
+    ]);
+
+    const bySleeve = store.getMissedFillStatsBySleeve('AUTO_LIVE', 'DEMO');
+    assert.deepEqual(bySleeve.E1_PURE, { closedCount: 3, winCount: 2, sumTrueR: 1.3 });
+    assert.deepEqual(bySleeve.S4B_XSEC, { closedCount: 2, winCount: 1, sumTrueR: 1.0 });
+
+    const closedPositions: PositionRecord[] = [
+      // E1_PURE: 4 live wins (missed 2 -> W-Miss = 2/6 = 33.3%), 1 live loss (missed 1 -> L-Miss = 1/2 = 50%), slips [2, 4, 8, 12, 20] -> Med 8, P95 20
+      { ...makeClosedPos('e1-1', 'E1_PURE', 1.2), stopSlippageBps: 2 },
+      { ...makeClosedPos('e1-2', 'E1_PURE', 1.1), stopSlippageBps: 4 },
+      { ...makeClosedPos('e1-3', 'E1_PURE', 0.9), stopSlippageBps: 8 },
+      { ...makeClosedPos('e1-4', 'E1_PURE', 2.1), stopSlippageBps: 12 },
+      { ...makeClosedPos('e1-5', 'E1_PURE', -1.0), stopSlippageBps: 20 },
+      // S4B_XSEC: 9 live wins (missed 1 -> W-Miss = 1/10 = 10.0%), 1 live loss (missed 1 -> L-Miss = 1/2 = 50%), slips [-1, 3, 5] -> Med 3, P95 5
+      { ...makeClosedPos('s4b-1', 'S4B_XSEC', 1.0), stopSlippageBps: -1 },
+      { ...makeClosedPos('s4b-2', 'S4B_XSEC', 1.4), stopSlippageBps: 3 },
+      { ...makeClosedPos('s4b-3', 'S4B_XSEC', -1.0), stopSlippageBps: 5 },
+      { ...makeClosedPos('s4b-4', 'S4B_XSEC', 0.7), stopSlippageBps: null },
+      { ...makeClosedPos('s4b-5', 'S4B_XSEC', 1.8), stopSlippageBps: null },
+      { ...makeClosedPos('s4b-6', 'S4B_XSEC', 0.5), stopSlippageBps: null },
+      { ...makeClosedPos('s4b-7', 'S4B_XSEC', 2.2), stopSlippageBps: null },
+      { ...makeClosedPos('s4b-8', 'S4B_XSEC', 0.6), stopSlippageBps: null },
+      { ...makeClosedPos('s4b-9', 'S4B_XSEC', 1.1), stopSlippageBps: null },
+      { ...makeClosedPos('s4b-10', 'S4B_XSEC', 1.3), stopSlippageBps: null },
+    ];
+
+    const driftReport = evaluateLiveDrift({
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+      closedPositions,
+      filledOrders: [],
+      sleeveStats: makeSleeveStats(15, 2),
+      accountingMatchedCount: 15,
+      accountingFallbackCount: 0,
+      missedFillStatsBySleeve: bySleeve,
+    });
+
+    const allRow = driftReport.sleeves.find((s) => s.scope === 'ALL')!;
+    const e1Row = driftReport.sleeves.find((s) => s.scope === 'E1_PURE')!;
+    const s4bRow = driftReport.sleeves.find((s) => s.scope === 'S4B_XSEC')!;
+
+    // Global ALL: 3 missed wins / 16 potential wins = 18.8% -> ALERT
+    assert.equal(allRow.missedWinsCount, 3);
+    assert.equal(allRow.potentialWinsCount, 16);
+    assert.equal(allRow.winnerMissRatePct, 18.8);
+    assert.equal(driftReport.executionPhysics.find((c) => c.id === 'winner_miss_rate')?.severity, 'ALERT');
+
+    // E1_PURE split
+    assert.equal(e1Row.missedWinsCount, 2);
+    assert.equal(e1Row.potentialWinsCount, 6);
+    assert.equal(e1Row.winnerMissRatePct, 33.3);
+    assert.equal(e1Row.loserMissRatePct, 50);
+    assert.equal(e1Row.stopSlippageSampleSize, 5);
+    assert.equal(e1Row.stopSlippageMedianBps, 8);
+    assert.equal(e1Row.stopSlippageP95Bps, 20);
+
+    // S4B_XSEC split
+    assert.equal(s4bRow.missedWinsCount, 1);
+    assert.equal(s4bRow.potentialWinsCount, 10);
+    assert.equal(s4bRow.winnerMissRatePct, 10);
+    assert.equal(s4bRow.stopSlippageSampleSize, 3);
+    assert.equal(s4bRow.stopSlippageMedianBps, 3);
+    assert.equal(s4bRow.stopSlippageP95Bps, 5);
+
+    const text = formatWeeklyQuantReportText({ driftReport, gateScorecard: [] });
+    assert.ok(text.includes('W-Miss 33.3% (2/6)'));
+    assert.ok(text.includes('Stop-Slip Med +8.0/P95 +20.0bp (N=5)'));
+    assert.ok(text.includes('W-Miss 10.0% (1/10)'));
+  } finally {
+    store.close();
+  }
+});
+

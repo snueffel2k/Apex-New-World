@@ -824,6 +824,68 @@ const SEVERITY_RANK: Record<HealthSeverity, number> = {
   ALERT: 3,
 };
 
+interface MissedFillStatsInput {
+  closedCount: number;
+  winCount: number;
+  sumTrueR: number;
+}
+
+function computeMissStats(
+  subsetClosed: readonly PositionRecord[],
+  missed?: MissedFillStatsInput
+): {
+  liveWins: number;
+  liveLosses: number;
+  missedWinsCount: number;
+  missedLossesCount: number;
+  potentialWinsCount: number;
+  potentialLossesCount: number;
+  winnerMissRatePct: number | null;
+  loserMissRatePct: number | null;
+} {
+  const liveWins = subsetClosed.filter((p) => (p.trueR ?? 0) > 0).length;
+  const liveLosses = subsetClosed.length - liveWins;
+  const missedWinsCount = missed?.winCount ?? 0;
+  const missedClosed = missed?.closedCount ?? 0;
+  const missedLossesCount = Math.max(0, missedClosed - missedWinsCount);
+  const potentialWinsCount = liveWins + missedWinsCount;
+  const potentialLossesCount = liveLosses + missedLossesCount;
+  const winnerMissRatePct =
+    potentialWinsCount > 0 ? Number(((missedWinsCount / potentialWinsCount) * 100).toFixed(1)) : null;
+  const loserMissRatePct =
+    potentialLossesCount > 0 ? Number(((missedLossesCount / potentialLossesCount) * 100).toFixed(1)) : null;
+  return {
+    liveWins,
+    liveLosses,
+    missedWinsCount,
+    missedLossesCount,
+    potentialWinsCount,
+    potentialLossesCount,
+    winnerMissRatePct,
+    loserMissRatePct,
+  };
+}
+
+function computeStopSlippageQuantiles(positions: readonly PositionRecord[]): {
+  sampleSize: number;
+  medianBps: number | null;
+  p95Bps: number | null;
+} {
+  const samples = positions
+    .map((p) => p.stopSlippageBps)
+    .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v))
+    .sort((a, b) => a - b);
+  const n = samples.length;
+  if (n === 0) {
+    return { sampleSize: 0, medianBps: null, p95Bps: null };
+  }
+  const mid = n >>> 1;
+  const rawMed = n % 2 === 1 ? samples[mid] : (samples[mid - 1] + samples[mid]) / 2;
+  const medianBps = Number(rawMed.toFixed(2));
+  const p95Bps = Number(samples[Math.min(n - 1, Math.ceil(0.95 * n) - 1)].toFixed(2));
+  return { sampleSize: n, medianBps, p95Bps };
+}
+
 export function evaluateLiveDrift(params: {
   mode: ExecutionMode;
   bybitEnv?: BybitEnvironment;
@@ -832,7 +894,8 @@ export function evaluateLiveDrift(params: {
   sleeveStats: Record<SleeveId, SleevePerfStats>;
   accountingMatchedCount: number;
   accountingFallbackCount: number;
-  missedFillStats?: { closedCount: number; winCount: number; sumTrueR: number };
+  missedFillStats?: MissedFillStatsInput;
+  missedFillStatsBySleeve?: Partial<Record<SleeveId, MissedFillStatsInput>>;
   nowMs?: number;
 }): DriftAttributionReport {
   const nowMs = params.nowMs ?? Date.now();
@@ -941,15 +1004,29 @@ export function evaluateLiveDrift(params: {
   }
 
   // Asymmetric Winner-Miss Rate (Counterfactual PostOnly Adverse Selection / Winner's Curse)
-  const liveWins = validClosed.filter((p) => (p.trueR ?? 0) > 0).length;
-  const liveLosses = validClosed.length - liveWins;
-  const missedWins = params.missedFillStats?.winCount ?? 0;
-  const missedClosed = params.missedFillStats?.closedCount ?? 0;
-  const missedLosses = Math.max(0, missedClosed - missedWins);
-  const potWins = liveWins + missedWins;
-  const potLosses = liveLosses + missedLosses;
-  const winnerMissPct = potWins > 0 ? Number(((missedWins / potWins) * 100).toFixed(1)) : null;
-  const loserMissPct = potLosses > 0 ? Number(((missedLosses / potLosses) * 100).toFixed(1)) : null;
+  const resolvedGlobalMissed: MissedFillStatsInput | undefined =
+    params.missedFillStats ??
+    (params.missedFillStatsBySleeve
+      ? {
+          closedCount:
+            (params.missedFillStatsBySleeve.E1_PURE?.closedCount ?? 0) +
+            (params.missedFillStatsBySleeve.S4B_XSEC?.closedCount ?? 0),
+          winCount:
+            (params.missedFillStatsBySleeve.E1_PURE?.winCount ?? 0) +
+            (params.missedFillStatsBySleeve.S4B_XSEC?.winCount ?? 0),
+          sumTrueR:
+            (params.missedFillStatsBySleeve.E1_PURE?.sumTrueR ?? 0) +
+            (params.missedFillStatsBySleeve.S4B_XSEC?.sumTrueR ?? 0),
+        }
+      : undefined);
+
+  const globalMiss = computeMissStats(validClosed, resolvedGlobalMissed);
+  const missedWins = globalMiss.missedWinsCount;
+  const missedLosses = globalMiss.missedLossesCount;
+  const potWins = globalMiss.potentialWinsCount;
+  const potLosses = globalMiss.potentialLossesCount;
+  const winnerMissPct = globalMiss.winnerMissRatePct;
+  const loserMissPct = globalMiss.loserMissRatePct;
 
   let winnerMissSeverity: HealthSeverity = 'CALIBRATING';
   let winnerMissDetail =
@@ -971,25 +1048,26 @@ export function evaluateLiveDrift(params: {
   }
 
   // Market-Stop Slippage (exec exitPrice vs. last active triggerStopPrice; post-RPI Dec 2026 health)
-  const stopSlipSamples = validClosed
-    .map((p) => p.stopSlippageBps)
-    .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v))
-    .sort((a, b) => a - b);
-  let stopSlipMedian: number | null = null;
-  let stopSlipP95: number | null = null;
+  const globalStopSlip =
+    params.mode === 'AUTO_LIVE'
+      ? computeStopSlippageQuantiles(validClosed)
+      : { sampleSize: 0, medianBps: null, p95Bps: null };
+  const stopSlipMedian: number | null = globalStopSlip.medianBps;
+  const stopSlipP95: number | null = globalStopSlip.p95Bps;
   let stopSlipSeverity: HealthSeverity = params.mode === 'SHADOW' ? 'OK' : 'CALIBRATING';
   let stopSlipDetail =
     params.mode === 'SHADOW'
       ? 'SHADOW-Modus (keine reale Orderbuch-Stop-Slippage).'
-      : `Benötigt ≥ 5 Stop-/Chandelier-Exits (aktuell ${stopSlipSamples.length}).`;
+      : `Benötigt ≥ 5 Stop-/Chandelier-Exits (aktuell ${globalStopSlip.sampleSize}).`;
   let stopSlipFormatted = params.mode === 'SHADOW' ? 'N/A (Shadow)' : '—';
 
-  if (params.mode === 'AUTO_LIVE' && stopSlipSamples.length >= 5) {
-    const n = stopSlipSamples.length;
-    const mid = n >>> 1;
-    const rawMed = n % 2 === 1 ? stopSlipSamples[mid] : (stopSlipSamples[mid - 1] + stopSlipSamples[mid]) / 2;
-    stopSlipMedian = Number(rawMed.toFixed(2));
-    stopSlipP95 = Number(stopSlipSamples[Math.min(n - 1, Math.ceil(0.95 * n) - 1)].toFixed(2));
+  if (
+    params.mode === 'AUTO_LIVE' &&
+    globalStopSlip.sampleSize >= 5 &&
+    stopSlipMedian !== null &&
+    stopSlipP95 !== null
+  ) {
+    const n = globalStopSlip.sampleSize;
     stopSlipFormatted = `Med ${stopSlipMedian >= 0 ? '+' : ''}${stopSlipMedian.toFixed(1)} / P95 ${stopSlipP95 >= 0 ? '+' : ''}${stopSlipP95.toFixed(1)} bp`;
     if (stopSlipMedian > 10 || stopSlipP95 > 35) {
       stopSlipSeverity = 'ALERT';
@@ -1065,7 +1143,7 @@ export function evaluateLiveDrift(params: {
     {
       id: 'stop_slippage',
       label: 'Market-Stop-Slippage',
-      sampleSize: stopSlipSamples.length,
+      sampleSize: globalStopSlip.sampleSize,
       minSample: 5,
       actualValue: params.mode === 'SHADOW' ? null : stopSlipMedian,
       actualFormatted: stopSlipFormatted,
@@ -1096,6 +1174,14 @@ export function evaluateLiveDrift(params: {
     const sleeveFillRate =
       scope === 'ALL' ? fillRatePct : params.sleeveStats[scope].fillRatePct;
 
+    const missedInput =
+      scope === 'ALL' ? resolvedGlobalMissed : params.missedFillStatsBySleeve?.[scope];
+    const missStats = computeMissStats(subset, missedInput);
+    const stopSlip =
+      params.mode === 'AUTO_LIVE'
+        ? computeStopSlippageQuantiles(subset)
+        : { sampleSize: 0, medianBps: null, p95Bps: null };
+
     const band = interpolateDriftBand(ref.bands, n);
     let status: SleeveDriftReport['status'] = 'CALIBRATING';
     let summary = `Sammle Stichprobe (${n}/15 Trades) — noch keine statistische Aussage.`;
@@ -1122,6 +1208,13 @@ export function evaluateLiveDrift(params: {
       totalTrueR: Object.is(totalTrueR, -0) ? 0 : totalTrueR,
       avgFundingR,
       fillRatePct: sleeveFillRate,
+      winnerMissRatePct: missStats.winnerMissRatePct,
+      loserMissRatePct: missStats.loserMissRatePct,
+      missedWinsCount: missStats.missedWinsCount,
+      potentialWinsCount: missStats.potentialWinsCount,
+      stopSlippageMedianBps: stopSlip.medianBps,
+      stopSlippageP95Bps: stopSlip.p95Bps,
+      stopSlippageSampleSize: stopSlip.sampleSize,
       referenceAvgR: ref.avgTrueR,
       referenceWinRatePct: ref.winRatePct,
       referenceFillRatePct: ref.fillRatePct,
@@ -1183,8 +1276,16 @@ export function formatWeeklyQuantReportText(params: {
     const avg = s.avgTrueR !== null ? `${s.avgTrueR >= 0 ? '+' : ''}${s.avgTrueR.toFixed(3)}R` : '—';
     const wr = s.winRatePct !== null ? `${s.winRatePct.toFixed(1)}%` : '—';
     const band = s.band ? `[${s.band.p05AvgR.toFixed(2)}R .. +${s.band.p90AvgR.toFixed(2)}R]` : '[N<15]';
+    const missTxt =
+      s.winnerMissRatePct !== null
+        ? ` | W-Miss ${s.winnerMissRatePct.toFixed(1)}% (${s.missedWinsCount}/${s.potentialWinsCount})`
+        : '';
+    const slipTxt =
+      s.stopSlippageMedianBps !== null && s.stopSlippageP95Bps !== null
+        ? ` | Stop-Slip Med ${s.stopSlippageMedianBps >= 0 ? '+' : ''}${s.stopSlippageMedianBps.toFixed(1)}/P95 ${s.stopSlippageP95Bps >= 0 ? '+' : ''}${s.stopSlippageP95Bps.toFixed(1)}bp (N=${s.stopSlippageSampleSize})`
+        : '';
     lines.push(
-      `  • ${s.label}: N=${s.closedCount} | Total ${s.totalTrueR >= 0 ? '+' : ''}${s.totalTrueR.toFixed(2)}R | Ø ${avg} (Ref +${s.referenceAvgR.toFixed(2)}R, 90%-Band ${band}) | WR ${wr} → ${s.status}`
+      `  • ${s.label}: N=${s.closedCount} | Total ${s.totalTrueR >= 0 ? '+' : ''}${s.totalTrueR.toFixed(2)}R | Ø ${avg} (Ref +${s.referenceAvgR.toFixed(2)}R, 90%-Band ${band}) | WR ${wr}${missTxt}${slipTxt} → ${s.status}`
     );
   }
   lines.push('');

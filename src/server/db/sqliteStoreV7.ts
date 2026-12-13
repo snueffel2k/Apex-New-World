@@ -1761,6 +1761,51 @@ export class SqliteStoreV7 {
     return pruned;
   }
 
+  public getMissedFillStatsBySleeve(
+    mode?: ExecutionMode,
+    bybitEnv?: BybitEnvironment
+  ): Record<SleeveId, { closedCount: number; winCount: number; sumTrueR: number }> {
+    const out: Record<SleeveId, { closedCount: number; winCount: number; sumTrueR: number }> = {
+      E1_PURE: { closedCount: 0, winCount: 0, sumTrueR: 0 },
+      S4B_XSEC: { closedCount: 0, winCount: 0, sumTrueR: 0 },
+    };
+    const envScope = this.normalizeEnvScope(mode, bybitEnv);
+    const baseSelect = `SELECT
+        COALESCE(sleeve, 'E1_PURE') AS sleeve,
+        COUNT(*) AS closed_count,
+        SUM(CASE WHEN COALESCE(true_r, 0) > 0 THEN 1 ELSE 0 END) AS win_count,
+        COALESCE(SUM(COALESCE(true_r, 0)), 0) AS sum_true_r
+      FROM phantom_trades
+      WHERE status = 'CLOSED'
+        AND true_r IS NOT NULL
+        AND gate_key IN ('EXEC_POSTONLY_EXPIRED', 'EXEC_POSTONLY_REJECTED')`;
+    const rows =
+      mode && envScope
+        ? (this.db
+            .prepare(`${baseSelect} AND mode = ? AND bybit_env = ? GROUP BY COALESCE(sleeve, 'E1_PURE')`)
+            .all(mode, envScope) as Array<Record<string, unknown>>)
+        : mode
+          ? (this.db
+              .prepare(
+                `${baseSelect} AND mode = ? ${this.modeOnlyEnvFilterSql(mode)} GROUP BY COALESCE(sleeve, 'E1_PURE')`
+              )
+              .all(mode) as Array<Record<string, unknown>>)
+          : (this.db
+              .prepare(`${baseSelect} GROUP BY COALESCE(sleeve, 'E1_PURE')`)
+              .all() as Array<Record<string, unknown>>);
+
+    for (const r of rows) {
+      const sleeve = String(r.sleeve ?? 'E1_PURE');
+      if (sleeve !== 'E1_PURE' && sleeve !== 'S4B_XSEC') continue;
+      out[sleeve] = {
+        closedCount: Number(r.closed_count ?? 0),
+        winCount: Number(r.win_count ?? 0),
+        sumTrueR: Number(r.sum_true_r ?? 0),
+      };
+    }
+    return out;
+  }
+
   public getFilledOrdersForAttribution(
     limit = 500,
     mode?: ExecutionMode,

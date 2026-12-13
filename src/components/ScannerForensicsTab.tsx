@@ -559,6 +559,21 @@ export function ScannerForensicsTab({
                         : 'ab N=15'}
                     </span>
                   </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/60 pt-1.5 text-[10px] text-slate-400">
+                    <span>
+                      W-Miss:{' '}
+                      {sl.winnerMissRatePct !== null
+                        ? `${sl.winnerMissRatePct.toFixed(1)}% (${sl.missedWinsCount}/${sl.potentialWinsCount})`
+                        : '—'}
+                      {sl.loserMissRatePct !== null ? ` · L ${sl.loserMissRatePct.toFixed(1)}%` : ''}
+                    </span>
+                    <span>
+                      Stop-Slip:{' '}
+                      {sl.stopSlippageMedianBps !== null && sl.stopSlippageP95Bps !== null
+                        ? `Med ${sl.stopSlippageMedianBps >= 0 ? '+' : ''}${sl.stopSlippageMedianBps.toFixed(1)} / P95 ${sl.stopSlippageP95Bps >= 0 ? '+' : ''}${sl.stopSlippageP95Bps.toFixed(1)} bp (N=${sl.stopSlippageSampleSize})`
+                        : '—'}
+                    </span>
+                  </div>
                   <div className="text-[10px] text-slate-400">{sl.summary}</div>
                 </div>
               );

@@ -1585,3 +1585,141 @@ test('Track 1 Regression: TTL expiry creates OPEN EXEC_POSTONLY_EXPIRED phantom 
   }
 });
 
+test('[Phase 0B] BAR_1H_MARK uses /v5/market/mark-price-kline, refreshes stale pre-roll cache, and handles 10001 TOCTOU forced exit', async () => {
+  const bar0Open = Date.UTC(2026, 10, 25, 12, 0, 0);
+  const bar1Open = bar0Open + ONE_HOUR_MS; // 13:00
+  const bar2Open = bar1Open + ONE_HOUR_MS; // 14:00 (fill hour)
+  const bar3Open = bar2Open + ONE_HOUR_MS; // 15:00
+  const fillTimeMs = bar2Open + 10_000;
+
+  const twin = new BybitV5DigitalTwin({
+    initialEquityUsd: 10_000,
+    nowMs: fillTimeMs,
+    closedPnlSettlementDelayMs: 0,
+    marketSlippageBps: 0,
+  });
+
+  // Initial state: bar0 (12:00) present in mark klines, bar1 (13:00) not yet rolled (simulates pre-roll at 14:00:10)
+  const markPreRoll: OhlcvBar[] = [
+    { open_time: bar0Open, open: 89_800, high: 90_100, low: 89_700, close: 90_000, volume: 0 },
+  ];
+  const lastKlinesWild: OhlcvBar[] = [
+    { open_time: bar0Open, open: 89_800, high: 90_100, low: 89_700, close: 90_000, volume: 100 },
+    { open_time: bar1Open, open: 90_000, high: 99_500, low: 89_900, close: 90_000, volume: 200 },
+    { open_time: bar2Open, open: 90_000, high: 99_500, low: 90_000, close: 93_000, volume: 250 },
+  ];
+  twin.setKlines('BTCUSDT', '60', lastKlinesWild);
+  twin.setMarkPriceKlines('BTCUSDT', markPreRoll);
+  twin.setPriceQuote('BTCUSDT', 90_000, 90_000);
+
+  let triggerToctouTickOnStop = false;
+  const baseTransport = twin.createTransport();
+  const wrappedTransport: BybitTransport = async (req: BybitHttpRequest) => {
+    if (triggerToctouTickOnStop && req.url.includes('/v5/position/trading-stop')) {
+      triggerToctouTickOnStop = false;
+      // Simulate millisecond race: mark drops below candidateChandelierSl (92_480) right before setTradingStop
+      twin.stepPriceTick('BTCUSDT', 92_400, 92_400);
+    }
+    return baseTransport(req);
+  };
+
+  const store = new SqliteStoreV7(':memory:');
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
+    liveExecutionPermitted: true,
+    bybitEnvironment: 'DEMO',
+    entryOrderType: 'IOC_LIMIT',
+    chandelierMode: 'BAR_1H_MARK',
+    riskPct: 1.0,
+  };
+  const client = new BybitV5Client({
+    apiKey: twin.apiKey,
+    apiSecret: twin.apiSecret,
+    environment: 'DEMO',
+    transport: wrappedTransport,
+    nowFn: () => twin.nowMs,
+    retryDelayMs: 0,
+  });
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+  const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+  const oracle = new FormalInvariantOracle();
+
+  try {
+    // 1. Place IOC_LIMIT entry at 90_000 (SL=88_200, slAbs=1800, 1.4R trailDist=2520)
+    const placed = await engine.placeOneShotEntry({
+      signal: makeSignal({
+        id: `BTCUSDT_${bar2Open}_H-BULL`,
+        symbol: 'BTCUSDT',
+        entryPrice: 90_000,
+        swing16SlPrice: 88_200,
+        slDistPct: 2.0,
+        entryTsMs: bar2Open,
+      }),
+      equityUsd: 10_000,
+      nowMs: fillTimeMs,
+      postOnlyVerifyDelayMs: 0,
+    });
+    assert.equal(placed.placed, true);
+
+    // Populate markPriceBars1hCache with stale pre-roll bar0 (12:00 < expectedLatestClosedOpen 13:00)
+    twin.nowMs = bar2Open + 15_000;
+    await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+
+    // Now bar1 (13:00) & bar2 (14:00, mark high=93_500 vs wild LastPrice high=99_500) become closed at 15:00:30
+    twin.setMarkPriceKlines('BTCUSDT', [
+      ...markPreRoll,
+      { open_time: bar1Open, open: 90_000, high: 90_200, low: 89_800, close: 90_000, volume: 0 },
+      { open_time: bar2Open, open: 90_000, high: 93_500, low: 89_900, close: 93_000, volume: 0 },
+    ]);
+    twin.setPriceQuote('BTCUSDT', 93_000, 93_000);
+    twin.nowMs = bar3Open + 30_000;
+
+    // Must invalidate pre-roll cache, read mark-price-kline (high=93_500), and ratchet SL to 93_500 - 2_520 = 90_980 (NOT LastPrice 99_500!)
+    const recMark = await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+    assert.equal(recMark.warnings.length, 0);
+    const liveSlAfterMark = twin.positions.get('BTCUSDT')?.stopLoss ?? 0;
+    assert.ok(
+      Math.abs(liveSlAfterMark - 90_980) < 1e-6,
+      `Expected BAR_1H_MARK SL from MarkPrice kline (90980), got ${liveSlAfterMark}`
+    );
+
+    // 2. Next hour (16:00:30): closed bar3 (15:00) has mark high = 95_000 -> candidate SL = 92_480.
+    // Price starts at 92_600 (> 92_480) during position check, then drops to 92_400 on setTradingStop -> triggers Bybit 10001 TOCTOU!
+    twin.setMarkPriceKlines('BTCUSDT', [
+      ...markPreRoll,
+      { open_time: bar1Open, open: 90_000, high: 90_200, low: 89_800, close: 90_000, volume: 0 },
+      { open_time: bar2Open, open: 90_000, high: 93_500, low: 89_900, close: 93_000, volume: 0 },
+      { open_time: bar3Open, open: 93_000, high: 95_000, low: 92_500, close: 92_600, volume: 0 },
+    ]);
+    twin.stepPriceTick('BTCUSDT', 92_600, 92_600);
+    twin.nowMs = bar3Open + ONE_HOUR_MS + 30_000;
+    triggerToctouTickOnStop = true;
+
+    const recToctou = await watchdog.reconcileOnce({ nowMs: twin.nowMs, closedPnlGraceMs: 0 });
+    assert.equal(
+      recToctou.closedPositionIds.length,
+      1,
+      `Expected immediate forced exit on 10001 TOCTOU breach, closed=${JSON.stringify(recToctou)}`
+    );
+    assert.equal(twin.positions.has('BTCUSDT'), false);
+    const closed = store.getClosedPositions(10, 'AUTO_LIVE', 'DEMO')[0];
+    assert.ok(closed);
+    assert.equal(closed.closeReason, 'TRAILING_CHANDELIER_1_4R');
+    assert.deepEqual(
+      oracle.assertPostReconcileInvariants({
+        twin,
+        store,
+        watchdog,
+        config,
+        initialEquityUsd: 10_000,
+        checkExactPnlConservation: true,
+      }),
+      []
+    );
+  } finally {
+    store.close();
+  }
+});
+

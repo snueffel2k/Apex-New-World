@@ -743,6 +743,7 @@ export async function attachHardwareChandelier(params: {
       stopLoss,
       activePrice: mode === 'BAR_1H_MARK' ? candidateActivePrice : null,
       trailingStop: mode === 'BAR_1H_MARK' ? 0 : trailingDist,
+      ...(err instanceof BybitApiError ? { retCode: err.retCode, retMsg: err.retMsg } : {}),
       error: err instanceof Error ? err.message : String(err),
     };
   }

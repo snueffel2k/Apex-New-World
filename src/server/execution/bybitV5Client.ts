@@ -509,6 +509,39 @@ export class BybitV5Client {
     return bars;
   }
 
+  public async getMarkPriceKlines(
+    symbol: string,
+    interval: '1' | '3' | '5' | '15' | '30' | '60' | '120' | '240' | '720' | 'D' | 'W',
+    limit = 200,
+    start?: number,
+    end?: number
+  ): Promise<OhlcvBar[]> {
+    const res = await this.rawRequest<{ list?: string[][] }>(
+      'GET',
+      '/v5/market/mark-price-kline',
+      {
+        category: 'linear',
+        symbol,
+        interval,
+        limit,
+        start,
+        end,
+      },
+      false
+    );
+    const list = res.result?.list ?? [];
+    const bars: OhlcvBar[] = list.map((row) => ({
+      open_time: Number(row[0]),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: 0,
+    }));
+    bars.sort((a, b) => a.open_time - b.open_time);
+    return bars;
+  }
+
   public async getInstrumentsInfo(symbol?: string): Promise<BybitInstrumentSpec[]> {
     const res = await this.rawRequest<{
       list?: Array<{

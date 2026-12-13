@@ -58,6 +58,7 @@ async function main(): Promise<void> {
     const closedPositions = store.getClosedPositions(2_000, mode, envScope);
     const filledOrders = store.getFilledOrdersForAttribution(500, mode, envScope);
     const sleeveStats = store.getSleevePerfStats(mode, envScope);
+    const missedFillStatsBySleeve = store.getMissedFillStatsBySleeve(mode, envScope);
 
     const driftReport = evaluateLiveDrift({
       mode,
@@ -68,6 +69,7 @@ async function main(): Promise<void> {
       accountingMatchedCount: 0,
       accountingFallbackCount: 0,
       missedFillStats,
+      missedFillStatsBySleeve,
     });
 
     const reportText = formatWeeklyQuantReportText({ driftReport, gateScorecard });

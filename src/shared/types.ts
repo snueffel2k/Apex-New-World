@@ -459,6 +459,13 @@ export interface SleeveDriftReport {
   totalTrueR: number;
   avgFundingR: number | null;
   fillRatePct: number | null;
+  winnerMissRatePct: number | null;
+  loserMissRatePct: number | null;
+  missedWinsCount: number;
+  potentialWinsCount: number;
+  stopSlippageMedianBps: number | null;
+  stopSlippageP95Bps: number | null;
+  stopSlippageSampleSize: number;
   referenceAvgR: number;
   referenceWinRatePct: number;
   referenceFillRatePct: number;

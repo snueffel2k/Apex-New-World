@@ -183,6 +183,7 @@ export class BybitV5DigitalTwin {
   public readonly fundingRates = new Map<string, number>();
   public readonly klines1h = new Map<string, OhlcvBar[]>();
   public readonly klines4h = new Map<string, OhlcvBar[]>();
+  public readonly markKlines1h = new Map<string, OhlcvBar[]>();
   public readonly leverageBySymbol = new Map<string, number>();
   public readonly tradeModeBySymbol = new Map<string, 0 | 1>();
 
@@ -283,6 +284,12 @@ export class BybitV5DigitalTwin {
     } else {
       this.klines4h.set(norm, copy);
     }
+  }
+
+  public setMarkPriceKlines(symbol: string, bars: readonly OhlcvBar[]): void {
+    const norm = normalizeBybitSymbol(symbol);
+    const copy = [...bars].sort((a, b) => a.open_time - b.open_time);
+    this.markKlines1h.set(norm, copy);
   }
 
   private ensureInstrument(symbol: string, refPrice: number): BybitInstrumentSpec {
@@ -393,7 +400,7 @@ export class BybitV5DigitalTwin {
   public stepSymbolBar(
     symbol: string,
     bar: OhlcvBar,
-    opts?: { lastPriceWickBps?: number; endTimeMs?: number; highFirst?: boolean }
+    opts?: { lastPriceWickBps?: number; endTimeMs?: number; highFirst?: boolean; exitOnlyWick?: boolean }
   ): void {
     const norm = normalizeBybitSymbol(symbol);
     const endTimeMs = opts?.endTimeMs ?? bar.open_time + 30 * 60_000;
@@ -410,21 +417,28 @@ export class BybitV5DigitalTwin {
     const dt = Math.max(1, Math.floor((endTimeMs - bar.open_time) / 4));
     for (let k = 0; k < 4; k++) {
       this.nowMs = Math.max(this.nowMs, bar.open_time + (k + 1) * dt);
-      this.stepPriceTick(norm, markPoints[k], lastPoints[k]);
+      const entryFillRef = opts?.exitOnlyWick ? markPoints[k] : lastPoints[k];
+      this.stepPriceTick(norm, markPoints[k], lastPoints[k], entryFillRef);
     }
     this.nowMs = Math.max(this.nowMs, endTimeMs);
   }
 
-  public stepPriceTick(symbol: string, markPriceRaw: number, lastPriceRaw = markPriceRaw): void {
+  public stepPriceTick(
+    symbol: string,
+    markPriceRaw: number,
+    lastPriceRaw = markPriceRaw,
+    entryFillPriceRaw = lastPriceRaw
+  ): void {
     const norm = normalizeBybitSymbol(symbol);
     const spec = this.ensureInstrument(norm, markPriceRaw);
     const tick = spec.tickSize ?? defaultTickSizeForPrice(markPriceRaw);
     const prevQuote = this.quotes.get(norm);
     const markPrice = roundStep(Math.max(tick, markPriceRaw), tick);
     const lastPrice = roundStep(Math.max(tick, lastPriceRaw), tick);
+    const entryFillPrice = roundStep(Math.max(tick, entryFillPriceRaw), tick);
     this.setPriceQuote(norm, markPrice, lastPrice);
 
-    // 1. Check resting Limit orders for fill (requires lastPrice crossing limitPrice by queueCrossBps)
+    // 1. Check resting Limit orders for fill (requires price crossing limitPrice by queueCrossBps)
     const crossFrac = this.postOnlyQueueCrossBps / 10_000;
     for (const ord of Array.from(this.orders.values())) {
       if (ord.symbol !== norm || ord.stopOrderType !== '') continue;
@@ -433,7 +447,8 @@ export class BybitV5DigitalTwin {
 
       const triggerFillPrice =
         ord.side === 'Buy' ? ord.price * (1 - crossFrac) : ord.price * (1 + crossFrac);
-      const crossed = ord.side === 'Buy' ? lastPrice <= triggerFillPrice : lastPrice >= triggerFillPrice;
+      const crossed =
+        ord.side === 'Buy' ? entryFillPrice <= triggerFillPrice : entryFillPrice >= triggerFillPrice;
       if (!crossed) continue;
 
       let fillQty = ord.leavesQty;
@@ -823,6 +838,8 @@ export class BybitV5DigitalTwin {
 
         case '/v5/market/kline':
           return this.handleGetKline(req.method, url);
+        case '/v5/market/mark-price-kline':
+          return this.handleGetMarkPriceKline(req.method, url);
 
         case '/v5/market/instruments-info':
           return this.handleGetInstruments(req.method, url);
@@ -984,6 +1001,58 @@ export class BybitV5DigitalTwin {
       ]);
     }
     return this.reply(method, '/v5/market/kline', 0, 'OK', { category: 'linear', symbol: sym, list });
+  }
+
+  private handleGetMarkPriceKline(method: string, url: URL): BybitHttpResponse {
+    const sym = (url.searchParams.get('symbol') ?? '').trim().toUpperCase();
+    const interval = (url.searchParams.get('interval') ?? '60').trim();
+    if (interval !== '60') {
+      return this.reply(
+        method,
+        '/v5/market/mark-price-kline',
+        10001,
+        `DigitalTwin only supports 60m mark klines (got ${interval})`,
+        {}
+      );
+    }
+    const rawStart = url.searchParams.get('start');
+    const rawEnd = url.searchParams.get('end');
+    const rawLimit = url.searchParams.get('limit');
+    const startMs =
+      rawStart !== null && rawStart !== '' && Number.isFinite(Number(rawStart)) ? Number(rawStart) : 0;
+    const endMs =
+      rawEnd !== null && rawEnd !== '' && Number.isFinite(Number(rawEnd))
+        ? Number(rawEnd)
+        : Number.MAX_SAFE_INTEGER;
+    const limit =
+      rawLimit !== null && rawLimit !== '' && Number.isFinite(Number(rawLimit))
+        ? Math.min(1000, Math.max(1, Math.floor(Number(rawLimit))))
+        : 200;
+    const src = this.markKlines1h.get(sym) ?? this.klines1h.get(sym) ?? [];
+    let endIdx = -1;
+    for (let i = src.length - 1; i >= 0; i--) {
+      if (src[i].open_time <= endMs) {
+        endIdx = i;
+        break;
+      }
+    }
+    const list: string[][] = [];
+    for (let i = endIdx; i >= 0 && list.length < limit; i--) {
+      const b = src[i];
+      if (b.open_time < startMs) break;
+      list.push([
+        String(b.open_time),
+        String(b.open),
+        String(b.high),
+        String(b.low),
+        String(b.close),
+      ]);
+    }
+    return this.reply(method, '/v5/market/mark-price-kline', 0, 'OK', {
+      category: 'linear',
+      symbol: sym,
+      list,
+    });
   }
 
   private handleGetInstruments(method: string, url: URL): BybitHttpResponse {
