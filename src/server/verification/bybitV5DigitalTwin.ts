@@ -994,7 +994,9 @@ export class BybitV5DigitalTwin {
 
     const list = specs.map((s) => ({
       symbol: s!.symbol,
-      status: 'Trading',
+      status: s!.contractStatus ?? 'Trading',
+      fundingInterval: s!.fundingIntervalMin ?? 480,
+      isPreListing: Boolean(s!.isPreListing),
       lotSizeFilter: {
         minOrderQty: String(s!.minQty),
         qtyStep: String(s!.qtyStep),
@@ -1014,6 +1016,10 @@ export class BybitV5DigitalTwin {
 
   private handleGetTickers(method: string, url: URL): BybitHttpResponse {
     const symParam = url.searchParams.get('symbol')?.trim();
+    const resolveFundingIntervalHour = (symbol: string): string => {
+      const intervalMin = this.instruments.get(symbol)?.fundingIntervalMin ?? 480;
+      return String(Math.max(1, Math.round(intervalMin / 60)));
+    };
     const serializeQuote = (q: TwinQuote) => ({
       symbol: q.symbol,
       bid1Price: String(q.bid1Price),
@@ -1021,6 +1027,7 @@ export class BybitV5DigitalTwin {
       lastPrice: String(q.lastPrice),
       markPrice: String(q.markPrice),
       fundingRate: String(this.fundingRates.get(q.symbol) ?? 0.0001),
+      fundingIntervalHour: resolveFundingIntervalHour(q.symbol),
     });
 
     if (symParam) {
@@ -1048,6 +1055,7 @@ export class BybitV5DigitalTwin {
           lastPrice: '0',
           markPrice: '0',
           fundingRate: String(rate),
+          fundingIntervalHour: resolveFundingIntervalHour(sym),
         });
       }
     }

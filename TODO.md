@@ -22,11 +22,17 @@
   - Kostenlosen 5-Minuten-Check (Grace: 10 Min) auf `healthchecks.io` (oder UptimeRobot Heartbeat) anlegen und Ping-URL in `/opt/apex-v7/.env` eintragen.
 - [ ] **Go-Live-Vorbereitung (ca. \$700 Startkapital)**
   - Nach ausreichender Demo-Laufzeit: Mainnet-API-Key (mit IP-Whitelist `<VPS_IPV4>`, Isolated Margin, One-Way Mode) anlegen, `.env` auf `BYBIT_ENV=MAINNET` umstellen, `CPPI` (`OFF` vs. `STD`) und Risk/Slot (`0.75%`–`1.0%`) final festlegen.
+- [ ] **Modularer MiFID-Venue-Adapter (Hinterkopf / Go-Live-Option für DE/EWR)**
+  - Da Bybit EU unter MiCA Stand Ende 2026 primär Spot/Spot-Margin und keine Perpetuals anbietet, Venue-Zugang vor Mainnet-Skalierung neu bewerten; bei Bedarf modularen Adapter (z. B. Kraken Derivatives / One Trading / OKX X-Perps) unter Beibehaltung derselben `SafetyKernel`- & Orakel-Invarianten ergänzen.
 
 ---
 
 ## 3. Quant Research (Pflicht: echter 22,3M `runFullStackReplay` + Paired Decomposition!)
 
+- [ ] **Audit Phase 0B: 36–48M Point-in-Time-Erweiterung & Survivorship-Bias-Audit (`status=Closed`)**
+  - Abfrage von `/v5/market/instruments-info?category=linear&status=Closed` auf Umgebung mit Public-API-Zugriff, Bau eines monatlich rollierenden kausalen Point-in-Time Top-40-Universums (inkl. delisteter Kontrakte) und Historien-Erweiterung auf 36–48 Monate zur Reduktion des Sharpe-Standardfehlers.
+- [ ] **Audit Phase 1: Präregistrierte Einzel-Hypothesen (H2–H6, strikt 1-DOF nach Phase-0A-Auswertung)**
+  - Erst nach Abschluss von Phase 0A/0B gegen Point-in-Time-Baseline testen: disjunkte S4B-Gewichte (`H2`), `fundingInterval < 480`- & Extrem-Funding-Veto + `50%`-Breadth (`H3`), Tangency-Gewichtung + `CPPI=STD` + SAFE-04 Equity-Normierung (`H4`), deterministischer S4B Rank-3/4-Fallback (`H5`), `BAR_1H_MARK` + DST-London-Fenster (`H6`).
 - [ ] **Range- / Mean-Reversion-Sleeve (kurzfristige Bodenbildungs-Setups) prüfen**
   - Hypothese: Eigenständiges, unkorreliertes 3. Sleeve für `ADX < 20` / Range-Bound-Phasen (kurzfristige Mean-Reversion mit fixem TP statt weitem Chandelier), um die Seitwärts-Schwäche von `E1_PURE` & `S4B_XSEC` abzufedern.
   - Pflicht-Abnahme: Echter 23M Full-Stack-Replay (Train + OOS, `TOUGH`-Slippage, echte 15m-Kerzen & 8h-Funding) inkl. Portfolio-Korrelation & Drawdown-Beitrag; erst bei klarem OOS-Plateau weiterverfolgen (sonst im ADR-Log in `AGENTS.md` verwerfen).
@@ -36,6 +42,7 @@
 
 ## 4. Erledigt (Verlauf)
 
+- [x] **2026-12-13** — **Track 1 Audit-Hardening, Bybit-2026-Guards, Live-Telemetrie & DAC8-CSV-Export**: `HOURLY_SCAN_DELAY_SEC=25` Post-Burst-Scan-Delay gegen den 10s-Kerzengrenzen-Burst; Bybit-V5-`fundingInterval`-, `contractStatus`- & `isPreListing`-Parsing inkl. N/8-Funding-Skalierung in `GUARD-2` + Preflight-Check; automatisches Counterfactual-Tracking abgelaufener/abgelehnter `POST_ONLY`-Orders (`EXEC_POSTONLY_EXPIRED`/`EXEC_POSTONLY_REJECTED`) + Tier-1-Monitor für `Asymmetrische Winner-Miss-Rate`; Persistenz von `last_active_stop_price` (ohne `sl_price`/`INV_01`-Mutation) & `stop_slippage_bps` inkl. Tier-1-Median/P95-Monitor (`Med ≤ 10 / P95 ≤ 35 bp`) sowie PIN-geschützter DAC8-/Steuer-CSV-Export (`GET /api/export/trades.csv` + Button in `Konsole`).
 - [x] **2026-12-06** — **Phase 1 Mainnet-Blocker-Fixes (`P0-01..04`) & Verification Blind Spots (`P1-GAP-05`, Issue `#4`)**: Stale-Snapshot-Race mit SQLite-`placement_intents`-Barrier & `openOnly=0`/`orderStatus`-Guards behoben (`P0-01`); Filled+Closed-Orders bei `>65s` `closed-pnl`-Lag oder HTTP-`500` Fail-Safe gegen `CANCELLED`-Drop geschützt inkl. Fallback-Accounting + Urgent-Alert (`P0-02`); Forced-Exit (`TIME_STOP` & `BAR_1H_MARK`) um Pflicht-Flat-Check (`size === 0`) und Retry-Loop mit Attempt-Suffix (`_a1`/`_a2`) bei Teil-Fills ergänzt (`P0-03`); Cross-Env Kill-Switch-Wipe durch explizites `(mode, bybitEnv)`-Scoping + `scope: 'GLOBAL'`-Guard geschlossen (`P0-04`); `BybitV5DigitalTwin` (`openOnly=1`-Treue, Partial-ReduceOnly, `HTTP_500`) & `FormalInvariantOracle` (`INV_01`/`INV_03`/`INV_04` `tickSize`-aware/`INV_09` `ALL`-Guard) gehärtet + deterministische Regressionstests ergänzt.
 - [x] **2026-12-06** — **Phase 0 OpSec-Härtung (`NTFY_TOPIC`-Rotation, Repo-Redaktion & Hygiene-Guard)**: Geleaktes `NTFY_TOPIC` auf dem VPS gegen kryptographisch zufälliges Topic rotiert (`.env` & Host-Skripte verifiziert), echte Infrastruktur-Metadaten (`<NTFY_TOPIC>`, `<VPS_IPV4>`, `<BYBIT_DEMO_KEY_ID>`, Tailscale-URL) aus `TODO.md` redigiert, `.agents/` in `.gitignore`/`.dockerignore` ausgeschlossen sowie automatischen OpSec-Hygiene-Guard (`src/server/verification/opsecHygiene.ts`, `tests/opsecHygiene.test.ts`, `scripts/verify-all.ts`) ergänzt.
 - [x] **2026-12-06** — **Outbound Heartbeat-Pinger (`HEARTBEAT_URL`, UptimeRobot / Healthchecks.io)**: Eingebauter IPv4-HTTPS-Pinger (`src/server/execution/heartbeatPinger.ts`, verdrahtet in `server.ts`, `.env.example`, `deploy/DEPLOY.md` + 4 Unit-Tests in `tests/heartbeatPinger.test.ts`), token-sicher im Log und ohne offenen Inbound-Port.

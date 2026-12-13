@@ -21,6 +21,7 @@ import { isLiveExecutionPermitted } from '../config/runtimeConfig.ts';
 import { APEX_V7_UNIVERSE, getInstrumentMinSpec, normalizeBybitSymbol } from '../../shared/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import {
+  createMissedFillPhantomFromSignal,
   createPhantomFromSignal,
   PHANTOM_PRUNE_AGE_MS,
   stepPhantomTrade,
@@ -1177,17 +1178,29 @@ export class ExecutionEngineV7 {
       const sigSleeve: SleeveId = sig.sleeve ?? 'E1_PURE';
       if (sigSleeve === 'E1_PURE' && config.e1AdverseFundingVetoBps > 0) {
         let fundingRateDecimal = options.fundingRateBySymbol?.get(sig.symbol);
+        let bboForFunding: BybitTickerBbo | null = prefetchedBboBySymbol.get(sig.symbol) ?? null;
         if (fundingRateDecimal === undefined) {
-          const bbo = await this.client.getTickerBbo(sig.symbol).catch(() => null);
+          const bbo = bboForFunding ?? (await this.client.getTickerBbo(sig.symbol).catch(() => null));
           if (bbo) {
+            bboForFunding = bbo;
             prefetchedBboBySymbol.set(sig.symbol, bbo);
             fundingRateDecimal = bbo.fundingRate;
           }
         }
+        const normSym = normalizeBybitSymbol(sig.symbol);
+        const specIntervalMin =
+          options.instrumentOverrides?.get(normSym)?.fundingIntervalMin ??
+          this.instrumentCache.get(normSym)?.fundingIntervalMin;
+        const fundingIntervalMin =
+          bboForFunding?.fundingIntervalHour !== undefined && bboForFunding.fundingIntervalHour > 0
+            ? bboForFunding.fundingIntervalHour * 60
+            : (specIntervalMin ?? 480);
+
         const veto = evaluateAdverseFundingVeto({
           side: sig.action,
           fundingRateDecimal,
           thresholdBps: config.e1AdverseFundingVetoBps,
+          fundingIntervalMin,
         });
         if (veto.fundingRateBps !== null) {
           sig.fundingRateBps = veto.fundingRateBps;
@@ -1439,6 +1452,24 @@ export class ExecutionEngineV7 {
           prefetchedBbo: prefetchedBboBySymbol.get(sig.symbol),
         });
         outcomes.push(outcome);
+        if (!outcome.placed && outcome.reason.startsWith('POST_ONLY_REJECTED')) {
+          try {
+            const ph = createMissedFillPhantomFromSignal({
+              signal: sig,
+              mode: config.executionMode,
+              bybitEnv: envScope,
+              gateKey: 'EXEC_POSTONLY_REJECTED',
+              detail: outcome.reason,
+              config,
+              nowMs,
+            });
+            if (ph) {
+              this.store.insertPhantomTradesBatch([ph]);
+            }
+          } catch {
+            // Counterfactual attribution is strictly observational
+          }
+        }
         if (outcome.placed && outcome.order) {
           ordersPlaced.push(outcome.order);
           if (typeof remainingAvailableBalanceUsd === 'number') {

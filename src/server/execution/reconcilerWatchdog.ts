@@ -10,7 +10,9 @@ import type {
   RuntimeDiagnostics,
 } from '../../shared/types.ts';
 import { normalizeBybitSymbol } from '../../shared/universe.ts';
+import { clampHourlyScanDelaySec, DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
+import { computeStopSlippageBps, createMissedFillPhantomFromOrder } from '../quant/attributionEngine.ts';
 import { ONE_HOUR_MS } from '../quant/pureSensorV7.ts';
 import {
   BybitApiError,
@@ -190,10 +192,15 @@ export async function sendNtfyNotification(params: NtfyNotificationParams): Prom
 }
 
 /**
- * Computes milliseconds until the next `XX:00:05 UTC` hourly candle-close scan.
+ * Computes milliseconds until the next `XX:00:<hourlyScanDelaySec> UTC` hourly candle-close scan
+ * (default 25s past the hour to clear the 10s candle-boundary algo burst and 1h kline roll).
  */
-export function computeNextHourlyScanDelayMs(nowMs = Date.now()): number {
-  const nextHourMs = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS + ONE_HOUR_MS + 5_000;
+export function computeNextHourlyScanDelayMs(
+  nowMs = Date.now(),
+  delaySec = DEFAULT_RUNTIME_CONFIG.hourlyScanDelaySec
+): number {
+  const offsetMs = clampHourlyScanDelaySec(delaySec) * 1_000;
+  const nextHourMs = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS + ONE_HOUR_MS + offsetMs;
   return Math.max(1_000, nextHourMs - nowMs);
 }
 
@@ -570,7 +577,7 @@ export class ReconcilerWatchdog {
     if (options.onHourlyScan && !this.hourlyTimer) {
       const scheduleNext = () => {
         if (this.shuttingDown) return;
-        const delay = computeNextHourlyScanDelayMs();
+        const delay = computeNextHourlyScanDelayMs(Date.now(), this.getConfig().hourlyScanDelaySec);
         this.hourlyTimer = setTimeout(() => {
           this.hourlyTimer = null;
           if (this.shuttingDown) return;
@@ -860,12 +867,24 @@ export class ReconcilerWatchdog {
       .filter((o) => nowMs - o.createdAtMs >= resolveOrderLimitTtlMs(o, config));
     for (const order of staleShadow) {
       const ttlMin = Math.round(resolveOrderLimitTtlMs(order, config) / 60_000);
+      const cancelReason = `LIMIT_TTL_${ttlMin}M_EXPIRED`;
       this.store.updateOrderStatus({
         orderLinkId: order.orderLinkId,
         status: 'EXPIRED',
         updatedAtMs: nowMs,
-        cancelReason: `LIMIT_TTL_${ttlMin}M_EXPIRED`,
+        cancelReason,
       });
+      try {
+        const phantom = createMissedFillPhantomFromOrder({
+          order,
+          gateKey: 'EXEC_POSTONLY_EXPIRED',
+          detail: cancelReason,
+          nowMs,
+        });
+        if (phantom) this.store.insertPhantomTradesBatch([phantom]);
+      } catch {
+        // Observational counterfactual tracking must never disrupt reconcile
+      }
       result.expiredOrderIds.push(order.orderLinkId);
     }
 
@@ -1013,12 +1032,25 @@ export class ReconcilerWatchdog {
           }
 
           const ttlMin = Math.round(resolveOrderLimitTtlMs(order, config) / 60_000);
+          const cancelReason = `LIMIT_TTL_${ttlMin}M_EXPIRED`;
           this.store.updateOrderStatus({
             orderLinkId: order.orderLinkId,
             status: 'EXPIRED',
             updatedAtMs: nowMs,
-            cancelReason: `LIMIT_TTL_${ttlMin}M_EXPIRED`,
+            cancelReason,
           });
+          try {
+            const phantom = createMissedFillPhantomFromOrder({
+              order,
+              bybitEnv: envScope,
+              gateKey: 'EXEC_POSTONLY_EXPIRED',
+              detail: cancelReason,
+              nowMs,
+            });
+            if (phantom) this.store.insertPhantomTradesBatch([phantom]);
+          } catch {
+            // Observational counterfactual tracking must never disrupt reconcile
+          }
           result.expiredOrderIds.push(order.orderLinkId);
         });
       } catch (err) {
@@ -1130,6 +1162,7 @@ export class ReconcilerWatchdog {
     if (attach.ok) {
       this.store.markHardwareStopVerified(pos.id, true);
       this.store.updatePositionSlPrice(pos.id, attach.stopLoss);
+      this.store.updatePositionLastActiveStop(pos.id, attach.stopLoss);
       result.hardwareStopsAttached.push(pos.id);
     } else {
       const warnMsg = `Initial hardware chandelier failed for ${pos.symbol} (${pos.id}), will self-heal: ${attach.error ?? attach.retMsg ?? 'unknown'}`;
@@ -1264,6 +1297,7 @@ export class ReconcilerWatchdog {
           fundingUsd: 0,
           trueR,
           closeReason: 'STOP_LOSS',
+          stopSlippageBps: computeStopSlippageBps(pos.side, order.slPrice, exitPrice, 'STOP_LOSS'),
         });
         this.updateShadowEquity(realisedPnlUsd, config);
         result.closedPositionIds.push(pos.id);
@@ -1354,6 +1388,7 @@ export class ReconcilerWatchdog {
           fundingUsd: 0,
           trueR,
           closeReason,
+          stopSlippageBps: computeStopSlippageBps(pos.side, currentStop, exitPrice, closeReason),
         });
         this.updateShadowEquity(realisedPnlUsd, config);
         result.closedPositionIds.push(pos.id);
@@ -1481,6 +1516,7 @@ export class ReconcilerWatchdog {
     if (acct.matchedExchange) this.accountingMatchedCount++;
     else this.accountingFallbackCount++;
 
+    const triggerStopRef = pos.lastActiveStopPrice ?? pos.slPrice;
     this.store.closePosition({
       id: pos.id,
       closedAtMs: nowMs,
@@ -1490,6 +1526,7 @@ export class ReconcilerWatchdog {
       fundingUsd: acct.fundingUsd,
       trueR: acct.trueR,
       closeReason,
+      stopSlippageBps: computeStopSlippageBps(pos.side, triggerStopRef, acct.exitPrice, closeReason),
     });
     result.closedPositionIds.push(pos.id);
   }
@@ -2022,6 +2059,12 @@ export class ReconcilerWatchdog {
               fundingUsd,
               trueR,
               closeReason: 'BYBIT_HARDWARE_EXIT',
+              stopSlippageBps: computeStopSlippageBps(
+                pos.side,
+                order.slPrice,
+                exitPrice,
+                'BYBIT_HARDWARE_EXIT'
+              ),
             });
             this.accountingMatchedCount++;
             result.closedPositionIds.push(posId);
@@ -2142,6 +2185,12 @@ export class ReconcilerWatchdog {
               fundingUsd,
               trueR,
               closeReason: 'BYBIT_HARDWARE_EXIT_FALLBACK',
+              stopSlippageBps: computeStopSlippageBps(
+                pos.side,
+                order.slPrice,
+                fallbackExitPrice,
+                'BYBIT_HARDWARE_EXIT_FALLBACK'
+              ),
             });
             this.accountingFallbackCount++;
             result.closedPositionIds.push(posId);
@@ -2228,6 +2277,8 @@ export class ReconcilerWatchdog {
             if (acct.matchedExchange) this.accountingMatchedCount++;
             else this.accountingFallbackCount++;
 
+            const closeReason = forcedState?.reason ?? 'BYBIT_HARDWARE_EXIT';
+            const triggerStopRef = pos.lastActiveStopPrice ?? pos.slPrice;
             this.store.closePosition({
               id: pos.id,
               closedAtMs: nowMs,
@@ -2236,7 +2287,13 @@ export class ReconcilerWatchdog {
               feesUsd: acct.feesUsd,
               fundingUsd: acct.fundingUsd,
               trueR: acct.trueR,
-              closeReason: forcedState?.reason ?? 'BYBIT_HARDWARE_EXIT',
+              closeReason,
+              stopSlippageBps: computeStopSlippageBps(
+                pos.side,
+                triggerStopRef,
+                acct.exitPrice,
+                closeReason
+              ),
             });
             result.closedPositionIds.push(pos.id);
             return;
@@ -2246,6 +2303,35 @@ export class ReconcilerWatchdog {
           // ONLY if no forced reduceOnly exit is actively retrying on residual size (P0-03)!
           if (!this.forcedExitStateByPos.has(pos.id)) {
             this.pendingExitSinceByPos.delete(pos.id);
+          }
+
+          // Track tightest active hardware/trailing stop price separately from slPrice (INV_01 parity)
+          const matchingTrailOrder = stopOrders.find(
+            (so) =>
+              normalizeBybitSymbol(so.symbol) === pos.symbol &&
+              so.stopOrderType === 'TrailingStop' &&
+              typeof so.triggerPrice === 'number' &&
+              Number.isFinite(so.triggerPrice) &&
+              so.triggerPrice > 0
+          );
+          const exchangeCandidates = [
+            livePos.stopLoss > 0 ? livePos.stopLoss : null,
+            matchingTrailOrder?.triggerPrice ?? null,
+          ].filter((v): v is number => v !== null && Number.isFinite(v) && v > 0);
+          if (exchangeCandidates.length > 0) {
+            const tightestExchangeStop =
+              pos.side === 'LONG'
+                ? Math.max(...exchangeCandidates)
+                : Math.min(...exchangeCandidates);
+            const prevActiveStop = pos.lastActiveStopPrice ?? pos.slPrice;
+            const isStrictlyTighter =
+              pos.side === 'LONG'
+                ? tightestExchangeStop > prevActiveStop + 1e-9
+                : tightestExchangeStop < prevActiveStop - 1e-9;
+            if (isStrictlyTighter || pos.lastActiveStopPrice == null) {
+              this.store.updatePositionLastActiveStop(pos.id, tightestExchangeStop);
+              pos.lastActiveStopPrice = tightestExchangeStop;
+            }
           }
 
           // 1. Hardware Stop Self-Heal & BAR_1H_MARK Closed-1h-Bar Chandelier Ratchet / Immediate Breach Exit
@@ -2367,6 +2453,15 @@ export class ReconcilerWatchdog {
               if (heal.ok) {
                 this.store.markHardwareStopVerified(pos.id, true);
                 this.store.updatePositionSlPrice(pos.id, heal.stopLoss);
+                const curActive = pos.lastActiveStopPrice ?? pos.slPrice;
+                const healTighter =
+                  pos.side === 'LONG'
+                    ? heal.stopLoss > curActive + 1e-9
+                    : heal.stopLoss < curActive - 1e-9;
+                if (healTighter || pos.lastActiveStopPrice == null) {
+                  this.store.updatePositionLastActiveStop(pos.id, heal.stopLoss);
+                  pos.lastActiveStopPrice = heal.stopLoss;
+                }
                 if (!heal.skippedUnchanged) {
                   result.hardwareStopsHealed.push(pos.id);
                 }

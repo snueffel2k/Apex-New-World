@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { loadRuntimeConfigFromEnv } from '../src/server/config/runtimeConfig.ts';
 import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
 import { BybitV5Client, type BybitHttpRequest } from '../src/server/execution/bybitV5Client.ts';
 import {
@@ -15,6 +16,7 @@ import {
   computeTrueR,
   computeZeroLiqLeverage,
   ensureIsolatedMarginFailClosed,
+  evaluateAdverseFundingVeto,
   evaluateSafe04,
   SymbolOrderMutex,
 } from '../src/server/execution/safetyKernel.ts';
@@ -766,4 +768,119 @@ test('P0-04 Regression: SqliteStoreV7 scoped kill-switch unlock NEVER wipes othe
     store.close();
   }
 });
+
+test('Track 1 Regression: GUARD-2 N/8 funding normalization, Bybit 2026 microstructure parsing, and HOURLY_SCAN_DELAY_SEC', async () => {
+  // 1. 480m (8h) funding unchanged: +3.0 bp LONG -> adverse +2.0 bp -> blocked; +2.0 bp LONG -> allowed
+  const stdBlocked = evaluateAdverseFundingVeto({
+    side: 'LONG',
+    fundingRateDecimal: 0.0003,
+    thresholdBps: 2.0,
+    fundingIntervalMin: 480,
+  });
+  assert.equal(stdBlocked.blocked, true);
+  assert.equal(stdBlocked.fundingRateBps, 3.0);
+  assert.equal(stdBlocked.adverseFundingBps, 2.0);
+  assert.equal(stdBlocked.fundingIntervalMin, 480);
+
+  const stdAllowed = evaluateAdverseFundingVeto({
+    side: 'LONG',
+    fundingRateDecimal: 0.0002,
+    thresholdBps: 2.0,
+    fundingIntervalMin: 480,
+  });
+  assert.equal(stdAllowed.blocked, false);
+  assert.equal(stdAllowed.fundingRateBps, 2.0);
+
+  // 2. 240m (4h) interval scales 2x to 8h equivalent: 1.5 bp per 4h = 3.0 bp / 8h -> blocked!
+  const h4Scaled = evaluateAdverseFundingVeto({
+    side: 'LONG',
+    fundingRateDecimal: 0.00015,
+    thresholdBps: 2.0,
+    fundingIntervalMin: 240,
+  });
+  assert.equal(h4Scaled.blocked, true);
+  assert.equal(h4Scaled.fundingRateBps, 3.0);
+  assert.equal(h4Scaled.adverseFundingBps, 2.0);
+  assert.equal(h4Scaled.fundingIntervalMin, 240);
+
+  // 3. 60m (1h) interval scales 8x to 8h equivalent: 0.5 bp per 1h = 4.0 bp / 8h -> blocked!
+  const h1Scaled = evaluateAdverseFundingVeto({
+    side: 'LONG',
+    fundingRateDecimal: 0.00005,
+    thresholdBps: 2.0,
+    fundingIntervalMin: 60,
+  });
+  assert.equal(h1Scaled.blocked, true);
+  assert.equal(h1Scaled.fundingRateBps, 4.0);
+  assert.equal(h1Scaled.adverseFundingBps, 3.0);
+
+  // 4. BybitV5Client parses fundingInterval, status, isPreListing, and fundingIntervalHour
+  const client = new BybitV5Client({
+    environment: 'DEMO',
+    retryDelayMs: 0,
+    transport: async (req: BybitHttpRequest) => {
+      const u = new URL(req.url);
+      if (u.pathname === '/v5/market/instruments-info') {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({
+            retCode: 0,
+            retMsg: 'OK',
+            result: {
+              list: [
+                {
+                  symbol: 'TIAUSDT',
+                  status: 'Settling',
+                  fundingInterval: 60,
+                  isPreListing: true,
+                  lotSizeFilter: { minOrderQty: '0.1', qtyStep: '0.1', minNotionalValue: '5' },
+                  priceFilter: { tickSize: '0.0001' },
+                  leverageFilter: { maxLeverage: '50' },
+                },
+              ],
+            },
+          }),
+        };
+      }
+      return {
+        statusCode: 200,
+        body: JSON.stringify({
+          retCode: 0,
+          retMsg: 'OK',
+          result: {
+            list: [
+              {
+                symbol: 'TIAUSDT',
+                bid1Price: '5.00',
+                ask1Price: '5.01',
+                lastPrice: '5.005',
+                markPrice: '5.004',
+                fundingRate: '0.0002',
+                fundingIntervalHour: '1',
+              },
+            ],
+          },
+        }),
+      };
+    },
+  });
+
+  const specs = await client.getInstrumentsInfo('TIAUSDT');
+  assert.equal(specs.length, 1);
+  assert.equal(specs[0].fundingIntervalMin, 60);
+  assert.equal(specs[0].contractStatus, 'Settling');
+  assert.equal(specs[0].isPreListing, true);
+
+  const bbo = await client.getTickerBbo('TIAUSDT');
+  assert.ok(bbo);
+  assert.equal(bbo.fundingIntervalHour, 1);
+  assert.equal(bbo.fundingRate, 0.0002);
+
+  // 5. HOURLY_SCAN_DELAY_SEC parsing & clamping [5..300]
+  assert.equal(loadRuntimeConfigFromEnv({}).hourlyScanDelaySec, 25);
+  assert.equal(loadRuntimeConfigFromEnv({ HOURLY_SCAN_DELAY_SEC: '45' }).hourlyScanDelaySec, 45);
+  assert.equal(loadRuntimeConfigFromEnv({ HOURLY_SCAN_DELAY_SEC: '1' }).hourlyScanDelaySec, 5);
+  assert.equal(loadRuntimeConfigFromEnv({ HOURLY_SCAN_DELAY_SEC: '999' }).hourlyScanDelaySec, 300);
+});
+
 

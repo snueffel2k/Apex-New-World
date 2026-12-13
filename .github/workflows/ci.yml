@@ -14,6 +14,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ai-studio-sandbox:
+    name: AI Studio Sandbox Path Guard (`ai-studio/*` PRs)
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'ai-studio/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout full history for PR diff
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce AI Studio allowed path allowlist
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          CHANGED_FILES=$(git diff --name-only "origin/$BASE_REF...HEAD")
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "No changed files detected."
+            exit 0
+          fi
+          VIOLATIONS=0
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            if ! printf '%s\n' "$file" | grep -Eq '^(src/components/|src/styles/|src/utils/|src/App\.tsx$|docs/research/)'; then
+              echo "::error::AI Studio sandbox violation: '$file' is outside the allowed allowlist (src/components/, src/styles/, src/utils/, src/App.tsx, docs/research/). See docs/AI_STUDIO_CONTRACT.md."
+              VIOLATIONS=$((VIOLATIONS + 1))
+            fi
+          done <<< "$CHANGED_FILES"
+          if [ "$VIOLATIONS" -gt 0 ]; then
+            echo "Blocked PR: $VIOLATIONS forbidden path(s) modified on an ai-studio/* branch."
+            exit 1
+          fi
+          echo "AI Studio sandbox check passed: all changed files are within allowed paths."
+
   verify:
     name: Zero-Upsie Gates & Deploy Script Check (Node 22)
     runs-on: ubuntu-latest

@@ -152,7 +152,9 @@ export class SqliteStoreV7 {
         funding_usd REAL NOT NULL DEFAULT 0,
         true_r REAL,
         close_reason TEXT,
-        hardware_stop_verified INTEGER NOT NULL DEFAULT 0
+        hardware_stop_verified INTEGER NOT NULL DEFAULT 0,
+        last_active_stop_price REAL,
+        stop_slippage_bps REAL
       );
       CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
       CREATE INDEX IF NOT EXISTS idx_positions_closed_at ON positions(closed_at_ms DESC);
@@ -281,6 +283,8 @@ export class SqliteStoreV7 {
     this.ensureColumnExists('positions', 'time_stop_hours', 'INTEGER NOT NULL DEFAULT 140');
     this.ensureColumnExists('positions', 'trail_r', 'REAL NOT NULL DEFAULT 1.4');
     this.ensureColumnExists('positions', 'activation_r', 'REAL NOT NULL DEFAULT 0.4');
+    this.ensureColumnExists('positions', 'last_active_stop_price', 'REAL');
+    this.ensureColumnExists('positions', 'stop_slippage_bps', 'REAL');
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_orders_mode_env_status ON orders(mode, bybit_env, status);
@@ -793,6 +797,17 @@ export class SqliteStoreV7 {
         ? position.activationR
         : 0.4;
 
+    const lastActiveStop =
+      typeof position.lastActiveStopPrice === 'number' &&
+      Number.isFinite(position.lastActiveStopPrice) &&
+      position.lastActiveStopPrice > 0
+        ? position.lastActiveStopPrice
+        : position.slPrice;
+    const stopSlippageBps =
+      typeof position.stopSlippageBps === 'number' && Number.isFinite(position.stopSlippageBps)
+        ? position.stopSlippageBps
+        : null;
+
     const stmt = this.db.prepare(`
       INSERT INTO positions (
         id, order_link_id, signal_id, sleeve, symbol, side, qty, entry_price, sl_price,
@@ -800,8 +815,8 @@ export class SqliteStoreV7 {
         risk_usd, sl_dist_pct, leverage,
         margin_mode, mode, bybit_env, status, opened_at_ms, closed_at_ms, exit_price,
         realised_pnl_usd, fees_usd, funding_usd, true_r, close_reason,
-        hardware_stop_verified
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        hardware_stop_verified, last_active_stop_price, stop_slippage_bps
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       position.id,
@@ -833,7 +848,9 @@ export class SqliteStoreV7 {
       position.fundingUsd,
       position.trueR,
       position.closeReason,
-      position.hardwareStopVerified ? 1 : 0
+      position.hardwareStopVerified ? 1 : 0,
+      lastActiveStop,
+      stopSlippageBps
     );
   }
 
@@ -850,6 +867,13 @@ export class SqliteStoreV7 {
       .run(newSlPrice, positionId);
   }
 
+  public updatePositionLastActiveStop(positionId: string, activeStopPrice: number): void {
+    if (!Number.isFinite(activeStopPrice) || activeStopPrice <= 0) return;
+    this.db
+      .prepare('UPDATE positions SET last_active_stop_price = ? WHERE id = ?')
+      .run(activeStopPrice, positionId);
+  }
+
   public closePosition(params: {
     id: string;
     closedAtMs: number;
@@ -859,10 +883,15 @@ export class SqliteStoreV7 {
     fundingUsd: number;
     trueR: number;
     closeReason: string;
+    stopSlippageBps?: number | null;
   }): void {
     if (!Number.isFinite(params.trueR)) {
       throw new Error(`closePosition ${params.id} rejected: trueR must be finite`);
     }
+    const stopSlippage =
+      typeof params.stopSlippageBps === 'number' && Number.isFinite(params.stopSlippageBps)
+        ? params.stopSlippageBps
+        : null;
     const stmt = this.db.prepare(`
       UPDATE positions
       SET status = 'CLOSED',
@@ -872,7 +901,8 @@ export class SqliteStoreV7 {
           fees_usd = ?,
           funding_usd = ?,
           true_r = ?,
-          close_reason = ?
+          close_reason = ?,
+          stop_slippage_bps = ?
       WHERE id = ?
     `);
     stmt.run(
@@ -883,6 +913,7 @@ export class SqliteStoreV7 {
       params.fundingUsd,
       params.trueR,
       params.closeReason,
+      stopSlippage,
       params.id
     );
   }
@@ -930,6 +961,14 @@ export class SqliteStoreV7 {
       trueR: row.true_r === null ? null : Number(row.true_r),
       closeReason: row.close_reason === null ? null : String(row.close_reason),
       hardwareStopVerified: Number(row.hardware_stop_verified) === 1,
+      lastActiveStopPrice:
+        row.last_active_stop_price === null || row.last_active_stop_price === undefined
+          ? null
+          : Number(row.last_active_stop_price),
+      stopSlippageBps:
+        row.stop_slippage_bps === null || row.stop_slippage_bps === undefined
+          ? null
+          : Number(row.stop_slippage_bps),
     };
   }
 
@@ -1006,6 +1045,34 @@ export class SqliteStoreV7 {
       rows = this.db
         .prepare("SELECT * FROM positions WHERE status = 'CLOSED' AND closed_at_ms >= ? ORDER BY closed_at_ms ASC")
         .all(sinceMs) as Array<Record<string, unknown>>;
+    }
+    return rows.map((r) => this.mapPositionRow(r));
+  }
+
+  public getAllClosedPositionsForExport(
+    mode?: ExecutionMode,
+    bybitEnv?: BybitEnvironment
+  ): PositionRecord[] {
+    const envScope = this.normalizeEnvScope(mode, bybitEnv);
+    let rows: Array<Record<string, unknown>>;
+    if (mode && envScope) {
+      rows = this.db
+        .prepare(
+          "SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? AND bybit_env = ? ORDER BY COALESCE(closed_at_ms, opened_at_ms) ASC, opened_at_ms ASC"
+        )
+        .all(mode, envScope) as Array<Record<string, unknown>>;
+    } else if (mode) {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM positions WHERE status = 'CLOSED' AND mode = ? ${this.modeOnlyEnvFilterSql(mode)} ORDER BY COALESCE(closed_at_ms, opened_at_ms) ASC, opened_at_ms ASC`
+        )
+        .all(mode) as Array<Record<string, unknown>>;
+    } else {
+      rows = this.db
+        .prepare(
+          "SELECT * FROM positions WHERE status = 'CLOSED' ORDER BY COALESCE(closed_at_ms, opened_at_ms) ASC, opened_at_ms ASC"
+        )
+        .all() as Array<Record<string, unknown>>;
     }
     return rows.map((r) => this.mapPositionRow(r));
   }

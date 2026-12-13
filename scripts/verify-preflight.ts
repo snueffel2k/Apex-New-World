@@ -382,6 +382,41 @@ async function runPreflight(): Promise<void> {
           : `Missing symbols on ${bybitEnv}: ${missing.join(', ')}`,
       fatal: missing.length > 0,
     });
+
+    const nonTrading: string[] = [];
+    const preListing: string[] = [];
+    const shortFunding: string[] = [];
+    for (const sym of APEX_V7_UNIVERSE) {
+      const spec = specsBySym.get(sym);
+      const ticker = tickersBySym.get(sym);
+      if (spec?.contractStatus && spec.contractStatus !== 'Trading') {
+        nonTrading.push(`${sym}:${spec.contractStatus}`);
+      }
+      if (spec?.isPreListing) {
+        preListing.push(sym);
+      }
+      const tickerIntervalMin =
+        ticker?.fundingIntervalHour !== undefined && ticker.fundingIntervalHour > 0
+          ? ticker.fundingIntervalHour * 60
+          : undefined;
+      const effectiveIntervalMin = tickerIntervalMin ?? spec?.fundingIntervalMin;
+      if (effectiveIntervalMin !== undefined && effectiveIntervalMin < 480) {
+        shortFunding.push(`${sym}:${effectiveIntervalMin}m`);
+      }
+    }
+    const microOk = nonTrading.length === 0 && preListing.length === 0 && shortFunding.length === 0;
+    const microParts: string[] = [];
+    if (nonTrading.length > 0) microParts.push(`nonTrading=[${nonTrading.join(', ')}]`);
+    if (preListing.length > 0) microParts.push(`preListing(2xFee)=[${preListing.join(', ')}]`);
+    if (shortFunding.length > 0) microParts.push(`funding<480m=[${shortFunding.join(', ')}]`);
+    checks.push({
+      gate: 'Bybit 2026 Microstructure (Funding & Status)',
+      ok: microOk,
+      detail: microOk
+        ? `All ${APEX_V7_UNIVERSE.length} coins Trading, standard fees (no pre-listing), 480m funding`
+        : microParts.join(' | '),
+      fatal: nonTrading.length > 0,
+    });
   } catch (err) {
     checks.push({
       gate: `Bybit ${bybitEnv} Public API`,

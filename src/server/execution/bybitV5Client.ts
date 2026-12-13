@@ -72,6 +72,7 @@ export interface BybitTickerBbo {
   lastPrice: number;
   markPrice: number;
   fundingRate?: number;
+  fundingIntervalHour?: number;
 }
 
 export interface BybitClosedPnlItem {
@@ -512,6 +513,9 @@ export class BybitV5Client {
     const res = await this.rawRequest<{
       list?: Array<{
         symbol: string;
+        status?: string;
+        fundingInterval?: string | number;
+        isPreListing?: boolean;
         lotSizeFilter?: { minOrderQty?: string; qtyStep?: string; minNotionalValue?: string };
         priceFilter?: { tickSize?: string };
         leverageFilter?: { maxLeverage?: string };
@@ -525,6 +529,9 @@ export class BybitV5Client {
 
     return (res.result?.list ?? []).map((item) => {
       const parsedMinNotional = parseBybitPositiveNumber(item.lotSizeFilter?.minNotionalValue) ?? 5;
+      const fundingIntervalMin = parseBybitPositiveNumber(item.fundingInterval) ?? undefined;
+      const contractStatus = typeof item.status === 'string' && item.status.trim() !== '' ? item.status.trim() : undefined;
+      const isPreListing = typeof item.isPreListing === 'boolean' ? item.isPreListing : undefined;
       return {
         symbol: item.symbol,
         minQty: parseBybitPositiveNumber(item.lotSizeFilter?.minOrderQty) ?? 0,
@@ -532,6 +539,9 @@ export class BybitV5Client {
         tickSize: parseBybitPositiveNumber(item.priceFilter?.tickSize) ?? 0,
         minNotionalUsd: Math.max(5.5, parsedMinNotional),
         maxLeverage: parseBybitPositiveNumber(item.leverageFilter?.maxLeverage) ?? 10,
+        ...(fundingIntervalMin !== undefined ? { fundingIntervalMin } : {}),
+        ...(contractStatus !== undefined ? { contractStatus } : {}),
+        ...(isPreListing !== undefined ? { isPreListing } : {}),
       };
     });
   }
@@ -799,6 +809,7 @@ export class BybitV5Client {
     const lastPrice = parseBybitPositiveNumber(item.lastPrice) ?? 0;
     const markPrice = parseBybitPositiveNumber(item.markPrice) ?? 0;
     const fundingRate = parseBybitNumber(item.fundingRate);
+    const fundingIntervalHour = parseBybitPositiveNumber(item.fundingIntervalHour);
     if (bid1Price <= 0 || ask1Price <= 0) return null;
     return {
       symbol: String(item.symbol ?? symbol),
@@ -807,6 +818,7 @@ export class BybitV5Client {
       lastPrice,
       markPrice,
       ...(fundingRate !== null ? { fundingRate } : {}),
+      ...(fundingIntervalHour !== null ? { fundingIntervalHour } : {}),
     };
   }
 
@@ -819,6 +831,7 @@ export class BybitV5Client {
         lastPrice?: string;
         markPrice?: string;
         fundingRate?: string;
+        fundingIntervalHour?: string | number;
       }>;
     }>('GET', '/v5/market/tickers', { category: 'linear' }, false);
 
@@ -831,6 +844,7 @@ export class BybitV5Client {
       const lastPrice = parseBybitPositiveNumber(item.lastPrice) ?? 0;
       const markPrice = parseBybitPositiveNumber(item.markPrice) ?? 0;
       const fundingRate = parseBybitNumber(item.fundingRate);
+      const fundingIntervalHour = parseBybitPositiveNumber(item.fundingIntervalHour);
       if (bid1Price <= 0 && ask1Price <= 0 && lastPrice <= 0 && markPrice <= 0) continue;
       out.set(sym, {
         symbol: sym,
@@ -839,6 +853,7 @@ export class BybitV5Client {
         lastPrice: lastPrice > 0 ? lastPrice : markPrice || bid1Price,
         markPrice: markPrice > 0 ? markPrice : lastPrice || bid1Price,
         ...(fundingRate !== null ? { fundingRate } : {}),
+        ...(fundingIntervalHour !== null ? { fundingIntervalHour } : {}),
       });
     }
     return out;

@@ -579,6 +579,17 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
     const aggregates = deps.store.getPhantomGateAggregates(modeFilter, envFilter);
     const gateScorecard = buildGateScorecard(aggregates);
+    const missedFillStats = aggregates.reduce(
+      (acc, a) => {
+        if (a.gateKey === 'EXEC_POSTONLY_EXPIRED' || a.gateKey === 'EXEC_POSTONLY_REJECTED') {
+          acc.closedCount += a.closedCount;
+          acc.winCount += a.winCount;
+          acc.sumTrueR += a.sumTrueR;
+        }
+        return acc;
+      },
+      { closedCount: 0, winCount: 0, sumTrueR: 0 }
+    );
     const openPhantomsCount = aggregates.reduce((acc, a) => acc + a.pendingOrOpenCount, 0);
     const recentPhantoms = deps.store.getRecentPhantomTrades(40, modeFilter, envFilter);
     const closedPositions = deps.store.getClosedPositions(2_000, modeFilter, envFilter);
@@ -594,6 +605,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       sleeveStats,
       accountingMatchedCount: diag?.accountingMatchedCount ?? 0,
       accountingFallbackCount: diag?.accountingFallbackCount ?? 0,
+      missedFillStats,
       nowMs,
     });
 
@@ -608,6 +620,125 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       driftReport,
     };
     res.json(payload);
+  });
+
+  router.get('/export/trades.csv', requireOwnerPin, (req: Request, res: Response) => {
+    const config = deps.getConfig();
+    const rawMode = typeof req.query.mode === 'string' ? req.query.mode.trim().toUpperCase() : '';
+    const modeFilter: ExecutionMode | undefined =
+      rawMode === 'ALL'
+        ? undefined
+        : rawMode === 'SHADOW' || rawMode === 'AUTO_LIVE'
+          ? rawMode
+          : config.executionMode;
+
+    const rawEnv = typeof req.query.env === 'string' ? req.query.env.trim().toUpperCase() : '';
+    const explicitEnv: BybitEnvironment | undefined =
+      rawEnv === 'DEMO' || rawEnv === 'TESTNET' || rawEnv === 'MAINNET' ? rawEnv : undefined;
+    const envFilter: BybitEnvironment | undefined =
+      modeFilter === 'SHADOW'
+        ? undefined
+        : modeFilter === 'AUTO_LIVE'
+          ? rawEnv === 'ALL'
+            ? undefined
+            : (explicitEnv ?? config.bybitEnvironment)
+          : undefined;
+
+    const rawYear = typeof req.query.year === 'string' ? req.query.year.trim() : '';
+    if (rawYear !== '' && !/^\d{4}$/.test(rawYear)) {
+      res.status(400).json({ ok: false, error: 'Ungültiges year-Format (erwartet YYYY)' });
+      return;
+    }
+    const yearFilter = rawYear !== '' ? Number(rawYear) : null;
+
+    let rows = deps.store.getAllClosedPositionsForExport(modeFilter, envFilter);
+    if (modeFilter === undefined && explicitEnv) {
+      rows = rows.filter((p) => (p.bybitEnv ?? 'ALL') === explicitEnv);
+    }
+    if (yearFilter !== null) {
+      rows = rows.filter((p) => new Date(p.closedAtMs ?? p.openedAtMs).getUTCFullYear() === yearFilter);
+    }
+
+    const csvStr = (val: string | null | undefined): string => {
+      const raw = val ?? '';
+      const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const csvNum = (val: number | null | undefined): string =>
+      val !== null && val !== undefined && Number.isFinite(val) ? String(val) : '';
+
+    const header = [
+      'position_id',
+      'order_link_id',
+      'signal_id',
+      'mode',
+      'bybit_env',
+      'sleeve',
+      'symbol',
+      'side',
+      'opened_at_utc',
+      'closed_at_utc',
+      'qty',
+      'entry_price',
+      'exit_price',
+      'sl_price',
+      'last_active_stop_price',
+      'stop_slippage_bps',
+      'risk_usd',
+      'leverage',
+      'gross_pnl_usd',
+      'fees_usd',
+      'funding_usd',
+      'realised_pnl_usd',
+      'true_r',
+      'close_reason',
+    ].join(',');
+
+    const lines = rows.map((p) => {
+      const grossPnlUsd =
+        p.exitPrice !== null && Number.isFinite(p.exitPrice)
+          ? Number(
+              ((p.side === 'LONG' ? p.exitPrice - p.entryPrice : p.entryPrice - p.exitPrice) * p.qty).toFixed(4)
+            )
+          : null;
+      return [
+        csvStr(p.id),
+        csvStr(p.orderLinkId),
+        csvStr(p.signalId),
+        csvStr(p.mode),
+        csvStr(p.bybitEnv ?? 'ALL'),
+        csvStr(p.sleeve ?? 'E1_PURE'),
+        csvStr(p.symbol),
+        csvStr(p.side),
+        csvStr(new Date(p.openedAtMs).toISOString()),
+        csvStr(p.closedAtMs !== null ? new Date(p.closedAtMs).toISOString() : ''),
+        csvNum(p.qty),
+        csvNum(p.entryPrice),
+        csvNum(p.exitPrice),
+        csvNum(p.slPrice),
+        csvNum(p.lastActiveStopPrice ?? null),
+        csvNum(p.stopSlippageBps ?? null),
+        csvNum(p.riskUsd),
+        csvNum(p.leverage),
+        csvNum(grossPnlUsd),
+        csvNum(p.feesUsd),
+        csvNum(p.fundingUsd),
+        csvNum(p.realisedPnlUsd),
+        csvNum(p.trueR),
+        csvStr(p.closeReason ?? ''),
+      ].join(',');
+    });
+
+    const scopeParts = [
+      (modeFilter ?? 'all').toLowerCase(),
+      ...(envFilter ? [envFilter.toLowerCase()] : explicitEnv ? [explicitEnv.toLowerCase()] : []),
+      ...(yearFilter !== null ? [String(yearFilter)] : []),
+    ];
+    const scopeLabel = scopeParts.join('-').replace(/[^a-z0-9_-]/g, '');
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="apex-v7-trades-${scopeLabel}.csv"`);
+    res.send([header, ...lines].join('\n'));
   });
 
   router.post('/scan', requireOwnerPin, async (req: Request, res: Response) => {

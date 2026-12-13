@@ -5,6 +5,9 @@ import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
 import {
   buildGateScorecard,
   classifyGateReason,
+  computeStopSlippageBps,
+  createMissedFillPhantomFromOrder,
+  createMissedFillPhantomFromSignal,
   createPhantomFromSignal,
   evaluateLiveDrift,
   formatWeeklyQuantReportText,
@@ -269,3 +272,174 @@ test('Feature 3: 2-Tier Drift Monitor prevents small-N false alarms while catchi
   assert.ok(text.includes('DRIFT_ALERT'));
   assert.ok(text.includes('Execution-Physik'));
 });
+
+test('Track 1 Regression: Missed-fill phantoms, winner_miss_rate, computeStopSlippageBps & stop_slippage check', () => {
+  const t0 = Date.UTC(2026, 11, 1, 10, 0, 0);
+  // 1. INV_09 guard: AUTO_LIVE missed-fill phantom without explicit bybitEnv must return null
+  const invalidLive = createMissedFillPhantomFromOrder({
+    order: {
+      signalId: 'BTCUSDT_1_H-BULL',
+      orderLinkId: 'v7-d_BTCUSDT_1',
+      sleeve: 'E1_PURE',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      limitPrice: 100,
+      slPrice: 98,
+      createdAtMs: t0 + 25_000,
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'ALL',
+    },
+    gateKey: 'EXEC_POSTONLY_EXPIRED',
+    detail: 'LIMIT_TTL_45M_EXPIRED',
+    nowMs: t0 + 46 * 60_000,
+  });
+  assert.equal(invalidLive, null);
+
+  // 2. Missed-fill order starts OPEN at signal/order hour and steps causally to CLOSED on 1h bars
+  const missedExpired = createMissedFillPhantomFromOrder({
+    order: {
+      signalId: 'BTCUSDT_1_H-BULL',
+      orderLinkId: 'v7-d_BTCUSDT_1',
+      sleeve: 'E1_PURE',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      limitPrice: 100,
+      slPrice: 98,
+      trailR: 1.4,
+      activationR: 0.4,
+      limitTtlMs: 45 * 60_000,
+      timeStopHours: 140,
+      createdAtMs: t0 + 25_000,
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+    },
+    bybitEnv: 'DEMO',
+    gateKey: 'EXEC_POSTONLY_EXPIRED',
+    detail: 'LIMIT_TTL_45M_EXPIRED',
+    nowMs: t0 + 46 * 60_000,
+  });
+  assert.ok(missedExpired);
+  assert.equal(missedExpired.status, 'OPEN');
+  assert.equal(missedExpired.openedAtMs, t0);
+  assert.equal(missedExpired.lastBarOpenMs, null);
+  assert.equal(missedExpired.bybitEnv, 'DEMO');
+
+  const bars: OhlcvBar[] = [
+    { open_time: t0, open: 100.1, high: 103.5, low: 99.5, close: 103.0, volume: 100 }, // peak 103.5 -> trail = 100.7
+    { open_time: t0 + ONE_HOUR_MS, open: 103.0, high: 103.1, low: 100.2, close: 100.4, volume: 100 }, // hits 100.7 trail!
+  ];
+  const stepped = stepPhantomTrade(missedExpired, bars, t0 + 2 * ONE_HOUR_MS + 10_000);
+  assert.equal(stepped.changed, true);
+  assert.equal(stepped.updated.status, 'CLOSED');
+  assert.ok((stepped.updated.trueR ?? 0) > 0.25);
+
+  const missedRejected = createMissedFillPhantomFromSignal({
+    signal: makeSignal({ entryTsMs: t0 }),
+    mode: 'SHADOW',
+    gateKey: 'EXEC_POSTONLY_REJECTED',
+    detail: 'POST_ONLY_REJECTED_AFTER_3_ATTEMPTS',
+    config: DEFAULT_RUNTIME_CONFIG,
+    nowMs: t0 + 25_000,
+  });
+  assert.ok(missedRejected);
+  assert.equal(missedRejected.status, 'OPEN');
+  assert.equal(missedRejected.bybitEnv, 'ALL');
+
+  assert.equal(classifyGateReason('E1_PURE', 'LIMIT_TTL_45M_EXPIRED'), 'EXEC_POSTONLY_EXPIRED');
+  assert.equal(classifyGateReason('E1_PURE', 'POST_ONLY_REJECTED_AFTER_3_ATTEMPTS'), 'EXEC_POSTONLY_REJECTED');
+
+  // 3. Winner-Miss Rate thresholds: <= 12% OK, > 12% WARN, > 15% ALERT
+  const tenWins = Array.from({ length: 10 }, (_, i) => makeClosedPos(`w_${i}`, 'E1_PURE', 1.2, -0.01));
+  const twelveWins = Array.from({ length: 12 }, (_, i) => makeClosedPos(`w2_${i}`, 'E1_PURE', 1.2, -0.01));
+  const eightWins = Array.from({ length: 8 }, (_, i) => makeClosedPos(`w3_${i}`, 'E1_PURE', 1.2, -0.01));
+
+  const missOk = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: tenWins,
+    filledOrders: [],
+    sleeveStats: makeSleeveStats(10, 1),
+    accountingMatchedCount: 10,
+    accountingFallbackCount: 0,
+    missedFillStats: { closedCount: 1, winCount: 1, sumTrueR: 1.0 }, // 1 / 11 = 9.1% -> OK
+  });
+  assert.equal(missOk.executionPhysics.find((c) => c.id === 'winner_miss_rate')?.severity, 'OK');
+
+  const missWarn = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: twelveWins,
+    filledOrders: [],
+    sleeveStats: makeSleeveStats(12, 2),
+    accountingMatchedCount: 12,
+    accountingFallbackCount: 0,
+    missedFillStats: { closedCount: 2, winCount: 2, sumTrueR: 2.0 }, // 2 / 14 = 14.3% -> WARN
+  });
+  assert.equal(missWarn.executionPhysics.find((c) => c.id === 'winner_miss_rate')?.severity, 'WARN');
+
+  const missAlert = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: eightWins,
+    filledOrders: [],
+    sleeveStats: makeSleeveStats(8, 2),
+    accountingMatchedCount: 8,
+    accountingFallbackCount: 0,
+    missedFillStats: { closedCount: 2, winCount: 2, sumTrueR: 2.0 }, // 2 / 10 = 20.0% -> ALERT
+  });
+  assert.equal(missAlert.executionPhysics.find((c) => c.id === 'winner_miss_rate')?.severity, 'ALERT');
+
+  // 4. Stop-slippage calculation & Tier-1 Median/P95 thresholds
+  assert.equal(computeStopSlippageBps('LONG', 100, 99.8, 'STOP_LOSS'), 20);
+  assert.equal(computeStopSlippageBps('LONG', 100, 100.1, 'CHANDELIER_1_4R'), -10);
+  assert.equal(computeStopSlippageBps('SHORT', 100, 100.2, 'STOP_LOSS'), 20);
+  assert.equal(computeStopSlippageBps('LONG', 100, 95, 'TIME_STOP_140H'), null);
+
+  const shadowRep = evaluateLiveDrift({
+    mode: 'SHADOW',
+    closedPositions: tenWins,
+    filledOrders: [],
+    sleeveStats: makeSleeveStats(10, 0),
+    accountingMatchedCount: 0,
+    accountingFallbackCount: 0,
+  });
+  assert.equal(shadowRep.executionPhysics.find((c) => c.id === 'stop_slippage')?.severity, 'OK');
+  assert.equal(shadowRep.executionPhysics.find((c) => c.id === 'stop_slippage')?.actualFormatted, 'N/A (Shadow)');
+
+  const withStopSlips = (slips: number[]) =>
+    slips.map((s, i) => ({ ...makeClosedPos(`sl_${i}`, 'E1_PURE', -1.0, -0.01), stopSlippageBps: s }));
+
+  const slipOk = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: withStopSlips([2, 4, 5, 6, 8]),
+    filledOrders: [],
+    sleeveStats: makeSleeveStats(5, 0),
+    accountingMatchedCount: 5,
+    accountingFallbackCount: 0,
+  });
+  assert.equal(slipOk.executionPhysics.find((c) => c.id === 'stop_slippage')?.severity, 'OK');
+
+  const slipMedAlert = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: withStopSlips([5, 8, 12, 14, 15]), // Med 12 > 10 -> ALERT
+    filledOrders: [],
+    sleeveStats: makeSleeveStats(5, 0),
+    accountingMatchedCount: 5,
+    accountingFallbackCount: 0,
+  });
+  assert.equal(slipMedAlert.executionPhysics.find((c) => c.id === 'stop_slippage')?.severity, 'ALERT');
+
+  const slipP95Alert = evaluateLiveDrift({
+    mode: 'AUTO_LIVE',
+    bybitEnv: 'DEMO',
+    closedPositions: withStopSlips([1, 2, 3, 4, 40]), // Med 3, P95 40 > 35 -> ALERT
+    filledOrders: [],
+    sleeveStats: makeSleeveStats(5, 0),
+    accountingMatchedCount: 5,
+    accountingFallbackCount: 0,
+  });
+  assert.equal(slipP95Alert.executionPhysics.find((c) => c.id === 'stop_slippage')?.severity, 'ALERT');
+});
+

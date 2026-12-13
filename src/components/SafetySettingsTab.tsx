@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Activity, AlertTriangle, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
+import { Activity, AlertTriangle, CheckCircle2, Download, Lock, ShieldCheck } from 'lucide-react';
 import { InfoTip } from './InfoTip.tsx';
 import type {
   ApiConfigUpdateRequest,
@@ -45,6 +45,7 @@ export function SafetySettingsTab({
   const [isDirty, setIsDirty] = useState(false);
   const [initialized, setInitialized] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   useEffect(() => {
     if (!state) return;
@@ -140,6 +141,41 @@ export function SafetySettingsTab({
       setIsDirty(false);
       setResetPeakEquity(false);
       setFeedback({ type: 'ok', text: 'Konfiguration gespeichert & persistiert.' });
+    }
+  };
+
+  const handleExportCsv = async () => {
+    if (!authenticated) {
+      onOpenPinModal();
+      return;
+    }
+    setExportingCsv(true);
+    try {
+      const res = await fetch('/api/export/trades.csv', { credentials: 'include' });
+      if (res.status === 401) {
+        onOpenPinModal();
+        return;
+      }
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: `CSV-Export fehlgeschlagen (HTTP ${res.status})` });
+        return;
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get('content-disposition') ?? '';
+      const fnMatch = /filename="([^"]+)"/.exec(disp);
+      const filename = fnMatch?.[1] ?? 'apex-v7-trades.csv';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setFeedback({ type: 'err', text: 'Netzwerkfehler beim CSV-Export' });
+    } finally {
+      setExportingCsv(false);
     }
   };
 
@@ -651,6 +687,18 @@ export function SafetySettingsTab({
                 {diagnostics.lastInvariantWarning}
               </div>
             )}
+            <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-3">
+              <span className="text-[11px] text-slate-400">DAC8 / Steuer-Export (CSV)</span>
+              <button
+                type="button"
+                onClick={() => void handleExportCsv()}
+                disabled={exportingCsv}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 font-mono text-[11px] font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5 text-sky-400" />
+                {exportingCsv ? 'Exportiere...' : 'Trades CSV'}
+              </button>
+            </div>
           </aside>
         )}
       </div>

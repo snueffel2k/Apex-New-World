@@ -8,10 +8,12 @@ import type {
   GateScorecardRow,
   HealthSeverity,
   OhlcvBar,
+  OrderRecord,
   PhantomTradeRecord,
   PositionRecord,
   PureSignalV7,
   RuntimeConfig,
+  SignalDirection,
   SleeveDriftReport,
   SleeveId,
   SleevePerfStats,
@@ -37,6 +39,8 @@ export const GATE_LABELS: Readonly<Record<AttributionGateKey, string>> = {
   PORTFOLIO_SLOT_CAP: 'Portfolio · Slot-Limit',
   MACRO_STAND_DOWN: 'GATE-01 · US-Makro Stand-Down',
   SAFE04_HALT: 'SAFE-04 · 24h-Cap / Kill-Switch',
+  EXEC_POSTONLY_EXPIRED: 'Exec · PostOnly TTL abgelaufen (Missed-Fill)',
+  EXEC_POSTONLY_REJECTED: 'Exec · PostOnly abgelehnt (BBO-Runaway)',
   OTHER_GATE: 'Sonstiges Gate',
 };
 
@@ -134,6 +138,12 @@ export function classifyGateReason(sleeve: SleeveId, rawReason: string): Attribu
     if (upper.includes('SAME-DIRECTION')) return 'PORTFOLIO_SAME_DIR';
     return 'PORTFOLIO_SLOT_CAP';
   }
+  if (upper.startsWith('LIMIT_TTL_') || upper.includes('EXEC_POSTONLY_EXPIRED')) {
+    return 'EXEC_POSTONLY_EXPIRED';
+  }
+  if (upper.startsWith('POST_ONLY_REJECTED') || upper.includes('EXEC_POSTONLY_REJECTED')) {
+    return 'EXEC_POSTONLY_REJECTED';
+  }
   return 'OTHER_GATE';
 }
 
@@ -150,6 +160,8 @@ const GATE_PIPELINE_ORDER: readonly AttributionGateKey[] = [
   'PORTFOLIO_SYMBOL_LOCK',
   'PORTFOLIO_SAME_DIR',
   'PORTFOLIO_SLOT_CAP',
+  'EXEC_POSTONLY_EXPIRED',
+  'EXEC_POSTONLY_REJECTED',
   'OTHER_GATE',
 ];
 
@@ -241,6 +253,198 @@ export function createPhantomFromSignal(params: {
     closedAtMs: null,
     lastBarOpenMs: null,
     extremePrice: null,
+    trailingActive: false,
+    currentStop: slPrice,
+    exitPrice: null,
+    trueR: null,
+    closeReason: null,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+  };
+}
+
+export function computeStopSlippageBps(
+  side: SignalDirection,
+  triggerStopPrice: number | null | undefined,
+  exitPrice: number | null | undefined,
+  closeReason?: string | null
+): number | null {
+  if (closeReason && closeReason.toUpperCase().startsWith('TIME_STOP')) {
+    return null;
+  }
+  if (
+    triggerStopPrice === null ||
+    triggerStopPrice === undefined ||
+    !Number.isFinite(triggerStopPrice) ||
+    triggerStopPrice <= 0 ||
+    exitPrice === null ||
+    exitPrice === undefined ||
+    !Number.isFinite(exitPrice) ||
+    exitPrice <= 0
+  ) {
+    return null;
+  }
+  const rawBps =
+    side === 'LONG'
+      ? ((triggerStopPrice - exitPrice) / triggerStopPrice) * 10_000
+      : ((exitPrice - triggerStopPrice) / triggerStopPrice) * 10_000;
+  return Number(rawBps.toFixed(2));
+}
+
+export function createMissedFillPhantomFromOrder(params: {
+  order: Pick<
+    OrderRecord,
+    | 'signalId'
+    | 'orderLinkId'
+    | 'sleeve'
+    | 'symbol'
+    | 'side'
+    | 'limitPrice'
+    | 'slPrice'
+    | 'trailR'
+    | 'activationR'
+    | 'limitTtlMs'
+    | 'timeStopHours'
+    | 'createdAtMs'
+    | 'mode'
+    | 'bybitEnv'
+  >;
+  bybitEnv?: BybitEnvironment;
+  gateKey: 'EXEC_POSTONLY_EXPIRED' | 'EXEC_POSTONLY_REJECTED';
+  detail: string;
+  nowMs: number;
+}): PhantomTradeRecord | null {
+  const { order, gateKey, detail, nowMs } = params;
+  const entryPrice = order.limitPrice;
+  const slPrice = order.slPrice;
+  if (
+    !Number.isFinite(entryPrice) ||
+    entryPrice <= 0 ||
+    !Number.isFinite(slPrice) ||
+    slPrice <= 0 ||
+    Math.abs(entryPrice - slPrice) <= 0
+  ) {
+    return null;
+  }
+
+  const sleeve: SleeveId = order.sleeve === 'S4B_XSEC' ? 'S4B_XSEC' : 'E1_PURE';
+  const explicitOrderEnv =
+    order.bybitEnv && order.bybitEnv !== 'ALL' ? order.bybitEnv : undefined;
+  const envScope: BybitEnvironment | 'ALL' =
+    order.mode === 'AUTO_LIVE'
+      ? (params.bybitEnv ?? explicitOrderEnv ?? 'ALL')
+      : 'ALL';
+  if (order.mode === 'AUTO_LIVE' && envScope === 'ALL') {
+    return null;
+  }
+
+  const openedAtMs = Math.floor(order.createdAtMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+
+  return {
+    id: `ph_${order.mode}_${envScope}_${order.signalId}_${gateKey}`,
+    signalId: order.signalId,
+    sleeve,
+    symbol: order.symbol,
+    side: order.side,
+    gateKey,
+    gateDetail: detail.slice(0, 240),
+    singleGate: true,
+    entryPrice,
+    slPrice,
+    trailR: order.trailR ?? (sleeve === 'S4B_XSEC' ? 1.6 : 1.4),
+    activationR: order.activationR ?? (sleeve === 'S4B_XSEC' ? 0.6 : 0.4),
+    limitTtlMs: order.limitTtlMs ?? (sleeve === 'S4B_XSEC' ? 120 * 60_000 : 45 * 60_000),
+    timeStopHours: order.timeStopHours ?? (sleeve === 'S4B_XSEC' ? 120 : 140),
+    signalTsMs: order.createdAtMs,
+    mode: order.mode,
+    bybitEnv: envScope,
+    status: 'OPEN',
+    openedAtMs,
+    closedAtMs: null,
+    lastBarOpenMs: null,
+    extremePrice: entryPrice,
+    trailingActive: false,
+    currentStop: slPrice,
+    exitPrice: null,
+    trueR: null,
+    closeReason: null,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+  };
+}
+
+export function createMissedFillPhantomFromSignal(params: {
+  signal: PureSignalV7;
+  mode: ExecutionMode;
+  bybitEnv?: BybitEnvironment;
+  gateKey: 'EXEC_POSTONLY_EXPIRED' | 'EXEC_POSTONLY_REJECTED';
+  detail: string;
+  config: Pick<
+    RuntimeConfig,
+    | 'trailR'
+    | 'activationR'
+    | 'limitTtlMs'
+    | 'timeStopHours'
+    | 's4bTrailR'
+    | 's4bActivationR'
+    | 's4bLimitTtlMs'
+    | 's4bTimeStopHours'
+  >;
+  nowMs: number;
+}): PhantomTradeRecord | null {
+  const { signal, mode, gateKey, detail, config, nowMs } = params;
+  const entryPrice = signal.entryPrice;
+  const slPrice = signal.swing16SlPrice;
+  if (
+    !Number.isFinite(entryPrice) ||
+    entryPrice <= 0 ||
+    !Number.isFinite(slPrice) ||
+    slPrice <= 0 ||
+    Math.abs(entryPrice - slPrice) <= 0
+  ) {
+    return null;
+  }
+
+  const sleeve: SleeveId = signal.sleeve === 'S4B_XSEC' ? 'S4B_XSEC' : 'E1_PURE';
+  const envScope: BybitEnvironment | 'ALL' =
+    mode === 'AUTO_LIVE' && params.bybitEnv ? params.bybitEnv : 'ALL';
+  if (mode === 'AUTO_LIVE' && envScope === 'ALL') {
+    return null;
+  }
+
+  const trailR = signal.trailROverride ?? (sleeve === 'S4B_XSEC' ? config.s4bTrailR : config.trailR);
+  const activationR =
+    signal.activationROverride ?? (sleeve === 'S4B_XSEC' ? config.s4bActivationR : config.activationR);
+  const limitTtlMs =
+    signal.limitTtlMsOverride ?? (sleeve === 'S4B_XSEC' ? config.s4bLimitTtlMs : config.limitTtlMs);
+  const timeStopHours =
+    signal.timeStopHoursOverride ??
+    (sleeve === 'S4B_XSEC' ? config.s4bTimeStopHours : config.timeStopHours);
+  const openedAtMs = Math.floor(signal.entryTsMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+
+  return {
+    id: `ph_${mode}_${envScope}_${signal.id}_${gateKey}`,
+    signalId: signal.id,
+    sleeve,
+    symbol: signal.symbol,
+    side: signal.action,
+    gateKey,
+    gateDetail: detail.slice(0, 240),
+    singleGate: true,
+    entryPrice,
+    slPrice,
+    trailR,
+    activationR,
+    limitTtlMs,
+    timeStopHours,
+    signalTsMs: signal.entryTsMs,
+    mode,
+    bybitEnv: envScope,
+    status: 'OPEN',
+    openedAtMs,
+    closedAtMs: null,
+    lastBarOpenMs: null,
+    extremePrice: entryPrice,
     trailingActive: false,
     currentStop: slPrice,
     exitPrice: null,
@@ -628,6 +832,7 @@ export function evaluateLiveDrift(params: {
   sleeveStats: Record<SleeveId, SleevePerfStats>;
   accountingMatchedCount: number;
   accountingFallbackCount: number;
+  missedFillStats?: { closedCount: number; winCount: number; sumTrueR: number };
   nowMs?: number;
 }): DriftAttributionReport {
   const nowMs = params.nowMs ?? Date.now();
@@ -735,6 +940,69 @@ export function evaluateLiveDrift(params: {
     }
   }
 
+  // Asymmetric Winner-Miss Rate (Counterfactual PostOnly Adverse Selection / Winner's Curse)
+  const liveWins = validClosed.filter((p) => (p.trueR ?? 0) > 0).length;
+  const liveLosses = validClosed.length - liveWins;
+  const missedWins = params.missedFillStats?.winCount ?? 0;
+  const missedClosed = params.missedFillStats?.closedCount ?? 0;
+  const missedLosses = Math.max(0, missedClosed - missedWins);
+  const potWins = liveWins + missedWins;
+  const potLosses = liveLosses + missedLosses;
+  const winnerMissPct = potWins > 0 ? Number(((missedWins / potWins) * 100).toFixed(1)) : null;
+  const loserMissPct = potLosses > 0 ? Number(((missedLosses / potLosses) * 100).toFixed(1)) : null;
+
+  let winnerMissSeverity: HealthSeverity = 'CALIBRATING';
+  let winnerMissDetail =
+    winnerMissPct !== null
+      ? `Benötigt ≥ 10 potenzielle Gewinner (aktuell ${potWins}; Winner-Miss ${winnerMissPct.toFixed(1)}% [${missedWins}/${potWins}] vs. Verlierer-Miss ${loserMissPct !== null ? `${loserMissPct.toFixed(1)}% [${missedLosses}/${potLosses}]` : '—'}).`
+      : `Benötigt ≥ 10 potenzielle Gewinner (aktuell ${potWins}).`;
+  if (potWins >= 10 && winnerMissPct !== null) {
+    const rateSummary = `Winner-Miss ${winnerMissPct.toFixed(1)}% (${missedWins}/${potWins}) vs. Verlierer-Miss ${loserMissPct !== null ? `${loserMissPct.toFixed(1)}% (${missedLosses}/${potLosses})` : '—'}`;
+    if (winnerMissPct > 15) {
+      winnerMissSeverity = 'ALERT';
+      winnerMissDetail = `Asymmetrische Adverse Selection erkannt: ${rateSummary} (> 15%-Schwelle!).`;
+    } else if (winnerMissPct > 12) {
+      winnerMissSeverity = 'WARN';
+      winnerMissDetail = `Leichte Gewinner-Miss-Asymmetrie: ${rateSummary} (S4B-Grenze 12%).`;
+    } else {
+      winnerMissSeverity = 'OK';
+      winnerMissDetail = `Gesunde Fill-Symmetrie: ${rateSummary}.`;
+    }
+  }
+
+  // Market-Stop Slippage (exec exitPrice vs. last active triggerStopPrice; post-RPI Dec 2026 health)
+  const stopSlipSamples = validClosed
+    .map((p) => p.stopSlippageBps)
+    .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v))
+    .sort((a, b) => a - b);
+  let stopSlipMedian: number | null = null;
+  let stopSlipP95: number | null = null;
+  let stopSlipSeverity: HealthSeverity = params.mode === 'SHADOW' ? 'OK' : 'CALIBRATING';
+  let stopSlipDetail =
+    params.mode === 'SHADOW'
+      ? 'SHADOW-Modus (keine reale Orderbuch-Stop-Slippage).'
+      : `Benötigt ≥ 5 Stop-/Chandelier-Exits (aktuell ${stopSlipSamples.length}).`;
+  let stopSlipFormatted = params.mode === 'SHADOW' ? 'N/A (Shadow)' : '—';
+
+  if (params.mode === 'AUTO_LIVE' && stopSlipSamples.length >= 5) {
+    const n = stopSlipSamples.length;
+    const mid = n >>> 1;
+    const rawMed = n % 2 === 1 ? stopSlipSamples[mid] : (stopSlipSamples[mid - 1] + stopSlipSamples[mid]) / 2;
+    stopSlipMedian = Number(rawMed.toFixed(2));
+    stopSlipP95 = Number(stopSlipSamples[Math.min(n - 1, Math.ceil(0.95 * n) - 1)].toFixed(2));
+    stopSlipFormatted = `Med ${stopSlipMedian >= 0 ? '+' : ''}${stopSlipMedian.toFixed(1)} / P95 ${stopSlipP95 >= 0 ? '+' : ''}${stopSlipP95.toFixed(1)} bp`;
+    if (stopSlipMedian > 10 || stopSlipP95 > 35) {
+      stopSlipSeverity = 'ALERT';
+      stopSlipDetail = `Erhöhte Stop-Slippage (${stopSlipFormatted}, N=${n}) — Orderbuch-Tiefe / BAR_1H_MARK prüfen.`;
+    } else if (stopSlipMedian > 6 || stopSlipP95 > 20) {
+      stopSlipSeverity = 'WARN';
+      stopSlipDetail = `Leicht erhöhte Stop-Slippage (${stopSlipFormatted}, N=${n}).`;
+    } else {
+      stopSlipSeverity = 'OK';
+      stopSlipDetail = `Saubere Market-Stop-Ausführung (${stopSlipFormatted}, N=${n}).`;
+    }
+  }
+
   const executionPhysics: ExecutionPhysicsCheck[] = [
     {
       id: 'fill_rate',
@@ -782,6 +1050,28 @@ export function evaluateLiveDrift(params: {
       referenceFormatted: '≥ 95%',
       severity: acctSeverity,
       detail: acctDetail,
+    },
+    {
+      id: 'winner_miss_rate',
+      label: 'Asymmetrische Winner-Miss-Rate',
+      sampleSize: potWins,
+      minSample: 10,
+      actualValue: winnerMissPct,
+      actualFormatted: winnerMissPct !== null ? `${winnerMissPct.toFixed(1)}%` : '—',
+      referenceFormatted: '≤ 12% (E1 ≤ 15%)',
+      severity: winnerMissSeverity,
+      detail: winnerMissDetail,
+    },
+    {
+      id: 'stop_slippage',
+      label: 'Market-Stop-Slippage',
+      sampleSize: stopSlipSamples.length,
+      minSample: 5,
+      actualValue: params.mode === 'SHADOW' ? null : stopSlipMedian,
+      actualFormatted: stopSlipFormatted,
+      referenceFormatted: 'Med ≤ 10 / P95 ≤ 35 bp',
+      severity: stopSlipSeverity,
+      detail: stopSlipDetail,
     },
   ];
 

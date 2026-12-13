@@ -109,6 +109,9 @@ export interface BybitInstrumentSpec {
   tickSize?: number;
   minNotionalUsd: number;
   maxLeverage?: number;
+  fundingIntervalMin?: number;
+  contractStatus?: string;
+  isPreListing?: boolean;
 }
 
 export type OrderStatus =
@@ -180,6 +183,8 @@ export interface PositionRecord {
   trueR: number | null;
   closeReason: string | null;
   hardwareStopVerified: boolean;
+  lastActiveStopPrice?: number | null;
+  stopSlippageBps?: number | null;
   /** Enriched live from Bybit V5 StopOrder/Position snapshot in /api/state (not persisted in SQLite). */
   liveTrailingStopPrice?: number | null;
   liveTrailingStopStatus?: 'ACTIVE' | 'ARMED' | null;
@@ -272,6 +277,7 @@ export interface RuntimeConfig {
   htfSuperTrendAtrPeriod: number;
   htfAdxThreshold: number;
   wt1Threshold: number;
+  hourlyScanDelaySec: number;
   shadowEquityUsd: number;
   bybitTestnet: boolean;
   bybitEnvironment: BybitEnvironment;
@@ -359,6 +365,8 @@ export type AttributionGateKey =
   | 'PORTFOLIO_SLOT_CAP'
   | 'MACRO_STAND_DOWN'
   | 'SAFE04_HALT'
+  | 'EXEC_POSTONLY_EXPIRED'
+  | 'EXEC_POSTONLY_REJECTED'
   | 'OTHER_GATE';
 
 export type PhantomTradeStatus = 'PENDING' | 'OPEN' | 'CLOSED' | 'EXPIRED';
@@ -415,7 +423,13 @@ export interface GateScorecardRow {
 export type HealthSeverity = 'CALIBRATING' | 'OK' | 'WARN' | 'ALERT';
 
 export interface ExecutionPhysicsCheck {
-  id: 'fill_rate' | 'entry_slippage' | 'funding_drag' | 'accounting_match';
+  id:
+    | 'fill_rate'
+    | 'entry_slippage'
+    | 'funding_drag'
+    | 'accounting_match'
+    | 'winner_miss_rate'
+    | 'stop_slippage';
   label: string;
   sampleSize: number;
   minSample: number;

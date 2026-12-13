@@ -980,7 +980,9 @@ test('GET /api/attribution returns gateScorecard + 2-tier driftReport with mode/
     assert.ok(allSleeve);
     assert.equal(allSleeve.closedCount, 0);
     assert.equal(allSleeve.status, 'CALIBRATING');
-    assert.equal(body.driftReport.executionPhysics.length, 4);
+    assert.equal(body.driftReport.executionPhysics.length, 6);
+    assert.ok(body.driftReport.executionPhysics.some((c) => c.id === 'winner_miss_rate'));
+    assert.ok(body.driftReport.executionPhysics.some((c) => c.id === 'stop_slippage'));
 
     // Explicit SHADOW mode filter must isolate completely from AUTO_LIVE DEMO
     const shadowRes = await fetch(`${baseUrl}/api/attribution?mode=SHADOW`);
@@ -1191,6 +1193,135 @@ test('[P1-EL-03] GET /api/radar?summary=1 strips geometry.candles4h and GET /api
     assert.equal(badRes.status, 400);
     const missingRes = await fetch(`${baseUrl}/api/radar/MISSING_1234567890`);
     assert.equal(missingRes.status, 404);
+  } finally {
+    await srv.shutdown();
+  }
+});
+
+test('Track 1 Regression: GET /api/export/trades.csv enforces auth, filters year/scope, and neutralizes CSV formula injection', async () => {
+  const srv = await createApexV7Server({
+    dbPath: ':memory:',
+    enableFrontend: false,
+    startWatchdog: false,
+    runInitialScan: false,
+    getOwnerPin: () => '12345678',
+    getVaultSecret: () => 'csv-export-test-secret-32-chars!!',
+    env: { NODE_ENV: 'production', BYBIT_ENV: 'DEMO', EXECUTION_MODE: 'AUTO_LIVE' },
+  });
+
+  const httpSrv = await srv.start(0);
+  const baseUrl = `http://127.0.0.1:${(httpSrv.address() as AddressInfo).port}`;
+  try {
+    const t2025Open = Date.UTC(2025, 10, 1, 10, 0, 0);
+    const t2025Close = Date.UTC(2025, 10, 2, 12, 0, 0);
+    const t2026Open = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const t2026Close = Date.UTC(2026, 11, 6, 14, 0, 0);
+
+    srv.store.insertPosition({
+      id: 'pos_2025',
+      orderLinkId: 'v7-d_2025',
+      signalId: 'sig_2025',
+      sleeve: 'E1_PURE',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      qty: 0.01,
+      entryPrice: 90_000,
+      slPrice: 88_200,
+      trailingStopDist: 2_520,
+      activationPrice: 90_720,
+      riskUsd: 18,
+      slDistPct: 2.0,
+      leverage: 10,
+      marginMode: 'ISOLATED_MARGIN',
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+      status: 'CLOSED',
+      openedAtMs: t2025Open,
+      closedAtMs: t2025Close,
+      exitPrice: 88_100,
+      realisedPnlUsd: -19.5,
+      feesUsd: 0.68,
+      fundingUsd: -0.1,
+      trueR: -1.0833,
+      closeReason: '=CMD|calc',
+      hardwareStopVerified: true,
+      lastActiveStopPrice: 88_200,
+      stopSlippageBps: 11.34,
+    });
+
+    srv.store.insertPosition({
+      id: 'pos_2026',
+      orderLinkId: 'v7-d_2026',
+      signalId: 'sig_2026',
+      sleeve: 'S4B_XSEC',
+      symbol: 'ETHUSDT',
+      side: 'SHORT',
+      qty: 0.5,
+      entryPrice: 3_000,
+      slPrice: 3_090,
+      trailingStopDist: 144,
+      activationPrice: 2_946,
+      riskUsd: 45,
+      slDistPct: 3.0,
+      leverage: 10,
+      marginMode: 'ISOLATED_MARGIN',
+      mode: 'AUTO_LIVE',
+      bybitEnv: 'DEMO',
+      status: 'CLOSED',
+      openedAtMs: t2026Open,
+      closedAtMs: t2026Close,
+      exitPrice: 2_850,
+      realisedPnlUsd: 73.8,
+      feesUsd: 1.1,
+      fundingUsd: 0.25,
+      trueR: 1.64,
+      closeReason: 'CHANDELIER_1_6R',
+      hardwareStopVerified: true,
+      lastActiveStopPrice: 2_848,
+      stopSlippageBps: 7.02,
+    });
+
+    // 1. Unauthenticated must return 401
+    const unauth = await fetch(`${baseUrl}/api/export/trades.csv`);
+    assert.equal(unauth.status, 401);
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '12345678' }),
+    });
+    const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+    // 2. Invalid year must return 400
+    const badYear = await fetch(`${baseUrl}/api/export/trades.csv?year=abc`, {
+      headers: { cookie },
+    });
+    assert.equal(badYear.status, 400);
+
+    // 3. Full authenticated export returns header + 2 rows, formula-safe strings, unprefixed negative numbers
+    const allRes = await fetch(`${baseUrl}/api/export/trades.csv`, {
+      headers: { cookie },
+    });
+    assert.equal(allRes.status, 200);
+    assert.match(allRes.headers.get('content-type') ?? '', /^text\/csv/);
+    assert.match(allRes.headers.get('content-disposition') ?? '', /apex-v7-trades-auto_live-demo\.csv/);
+    const csvText = await allRes.text();
+    const lines = csvText.trim().split('\n');
+    assert.equal(lines.length, 3);
+    assert.ok(lines[0].startsWith('position_id,order_link_id,signal_id,mode,bybit_env,'));
+    assert.ok(lines[0].includes('last_active_stop_price,stop_slippage_bps'));
+    // Formula injection neutralized on close_reason string, negative numbers preserved bare
+    assert.ok(lines[1].includes('"\'=CMD|calc"'));
+    assert.ok(lines[1].includes(',-19.5,-1.0833,'));
+
+    // 4. Year filter narrows to 2026 only
+    const y2026Res = await fetch(`${baseUrl}/api/export/trades.csv?year=2026`, {
+      headers: { cookie },
+    });
+    assert.equal(y2026Res.status, 200);
+    const y2026Lines = (await y2026Res.text()).trim().split('\n');
+    assert.equal(y2026Lines.length, 2);
+    assert.ok(y2026Lines[1].includes('"pos_2026"'));
   } finally {
     await srv.shutdown();
   }

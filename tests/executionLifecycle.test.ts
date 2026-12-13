@@ -757,9 +757,12 @@ test('P0-4, P1-1, P1-2: attachHardwareChandelier catches INV-02 without throwing
   store.close();
 });
 
-test('Hourly scan delay helper targets XX:00:05 UTC and ntfy is a safe no-op when topic is empty', async () => {
+test('Hourly scan delay helper targets XX:00:25 UTC post-burst by default and supports clamped custom delaySec', async () => {
   const at59m50s = Date.UTC(2026, 10, 24, 12, 59, 50, 0);
-  assert.equal(computeNextHourlyScanDelayMs(at59m50s), 15_000);
+  assert.equal(computeNextHourlyScanDelayMs(at59m50s), 35_000);
+  assert.equal(computeNextHourlyScanDelayMs(at59m50s, 5), 15_000);
+  assert.equal(computeNextHourlyScanDelayMs(at59m50s, 1), 15_000);
+  assert.equal(computeNextHourlyScanDelayMs(at59m50s, 999), 310_000);
 
   const sent = await sendNtfyNotification({ topic: '', title: 'Test', message: 'No-op' });
   assert.equal(sent, false);
@@ -1441,6 +1444,144 @@ test('P0-03 Regression: 50%/50% Partial ReduceOnly Close keeps SQLite OPEN, retr
     } finally {
       store.close();
     }
+  }
+});
+
+test('Track 1 Regression: TTL expiry creates OPEN EXEC_POSTONLY_EXPIRED phantom and reconcile tracks lastActiveStopPrice & stopSlippageBps without INV_01 drift', async () => {
+  const t0 = Date.UTC(2026, 11, 2, 10, 0, 5);
+  const twin = new BybitV5DigitalTwin({
+    initialEquityUsd: 10_000,
+    nowMs: t0,
+    postOnlyQueueCrossBps: 2,
+    exitStopSlippageBps: 15,
+    closedPnlSettlementDelayMs: 500,
+  });
+  twin.setPriceQuote('BTCUSDT', 90_050, 90_050);
+  twin.setPriceQuote('ETHUSDT', 3_050, 3_050);
+
+  const store = new SqliteStoreV7(':memory:');
+  const config: RuntimeConfig = {
+    ...DEFAULT_RUNTIME_CONFIG,
+    executionMode: 'AUTO_LIVE',
+    allowDevLiveTrading: true,
+    bybitEnvironment: 'DEMO',
+    entryOrderType: 'POST_ONLY',
+    chandelierMode: 'BYBIT_LASTPRICE_TICK',
+    riskPct: 1.0,
+  };
+  const client = new BybitV5Client({
+    apiKey: twin.apiKey,
+    apiSecret: twin.apiSecret,
+    environment: 'DEMO',
+    transport: twin.createTransport(),
+    nowFn: () => twin.nowMs,
+    retryDelayMs: 0,
+  });
+  const engine = new ExecutionEngineV7({ store, client, getConfig: () => config });
+  const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig: () => config });
+  const oracle = new FormalInvariantOracle();
+
+  try {
+    // Place BTCUSDT (will fill) and ETHUSDT (will expire without filling)
+    const btcSig = makeSignal({
+      id: 'BTCUSDT_track1_fill',
+      symbol: 'BTCUSDT',
+      entryPrice: 90_000,
+      swing16SlPrice: 88_200,
+      entryTsMs: t0 - 5_000,
+    });
+    const ethSig = makeSignal({
+      id: 'ETHUSDT_track1_expire',
+      symbol: 'ETHUSDT',
+      entryPrice: 2_900,
+      swing16SlPrice: 2_842,
+      entryTsMs: t0 - 5_000,
+    });
+
+    const p1 = await engine.placeOneShotPostOnlyEntry({
+      signal: btcSig,
+      equityUsd: 10_000,
+      nowMs: t0,
+      postOnlyVerifyDelayMs: 0,
+    });
+    const p2 = await engine.placeOneShotPostOnlyEntry({
+      signal: ethSig,
+      equityUsd: 10_000,
+      nowMs: t0,
+      postOnlyVerifyDelayMs: 0,
+    });
+    assert.equal(p1.placed, true);
+    assert.equal(p2.placed, true);
+
+    // Fill BTCUSDT at 89_950; ETHUSDT stays unfilled
+    twin.nowMs = t0 + 60_000;
+    twin.stepPriceTick('BTCUSDT', 89_950, 89_950);
+    await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+
+    const openPos = store.getOpenPositions('AUTO_LIVE', 'DEMO');
+    assert.equal(openPos.length, 1);
+    const origSlPrice = openPos[0].slPrice;
+    assert.equal(openPos[0].lastActiveStopPrice, origSlPrice);
+    assert.deepEqual(
+      oracle.assertPostReconcileInvariants({ twin, store, watchdog, config, initialEquityUsd: 10_000 }),
+      []
+    );
+
+    // Advance +46m -> ETHUSDT expires -> EXEC_POSTONLY_EXPIRED phantom created as OPEN in DEMO scope
+    twin.nowMs = t0 + 46 * 60_000;
+    const recExp = await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+    assert.equal(recExp.expiredOrderIds.length, 1);
+    const activePhantoms = store.getActivePhantomTrades('AUTO_LIVE', 'DEMO');
+    assert.equal(activePhantoms.length, 1);
+    assert.equal(activePhantoms[0].gateKey, 'EXEC_POSTONLY_EXPIRED');
+    assert.equal(activePhantoms[0].status, 'OPEN');
+    assert.equal(activePhantoms[0].bybitEnv, 'DEMO');
+
+    // Push BTCUSDT past activation (+0.4R) -> TrailingStop activates on Twin -> then higher to 92_500
+    twin.nowMs += 60_000;
+    twin.stepPriceTick('BTCUSDT', 91_200, 91_200);
+    twin.nowMs += 30_000;
+    twin.stepPriceTick('BTCUSDT', 92_500, 92_500);
+    await watchdog.reconcileOnce({ nowMs: twin.nowMs });
+
+    const posAfterTrail = store.getOpenPositions('AUTO_LIVE', 'DEMO')[0];
+    assert.equal(posAfterTrail.slPrice, origSlPrice, 'INV_01: slPrice must NEVER be overwritten by trailing tracking');
+    assert.ok(
+      (posAfterTrail.lastActiveStopPrice ?? 0) > origSlPrice,
+      `Expected lastActiveStopPrice (${posAfterTrail.lastActiveStopPrice}) > origSlPrice (${origSlPrice})`
+    );
+    assert.deepEqual(
+      oracle.assertPostReconcileInvariants({ twin, store, watchdog, config, initialEquityUsd: 10_000 }),
+      []
+    );
+
+    // Drop BTCUSDT through trailing stop -> Twin closes with 15 bp slippage -> SQLite records stopSlippageBps
+    const triggerRef = posAfterTrail.lastActiveStopPrice!;
+    twin.nowMs += 60_000;
+    twin.stepPriceTick('BTCUSDT', triggerRef - 20, triggerRef - 20);
+    twin.nowMs += 2_000;
+    const recClose = await watchdog.reconcileOnce({ nowMs: twin.nowMs, closedPnlGraceMs: 0 });
+    assert.equal(recClose.closedPositionIds.length, 1);
+
+    const closedPos = store.getClosedPositions(10, 'AUTO_LIVE', 'DEMO')[0];
+    assert.ok(closedPos);
+    assert.ok(
+      typeof closedPos.stopSlippageBps === 'number' && closedPos.stopSlippageBps >= 10,
+      `Expected ~15 bps stopSlippageBps, got ${closedPos.stopSlippageBps}`
+    );
+    assert.deepEqual(
+      oracle.assertPostReconcileInvariants({
+        twin,
+        store,
+        watchdog,
+        config,
+        initialEquityUsd: 10_000,
+        checkExactPnlConservation: true,
+      }),
+      []
+    );
+  } finally {
+    store.close();
   }
 });
 

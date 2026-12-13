@@ -45,6 +45,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   htfSuperTrendAtrPeriod: 10,
   htfAdxThreshold: 20.0,
   wt1Threshold: 24.0,
+  hourlyScanDelaySec: 25,
   shadowEquityUsd: 10_000,
   bybitTestnet: true,
   bybitEnvironment: 'TESTNET',
@@ -80,6 +81,11 @@ export function clampS4bMaxSlPct(val: number): number {
 export function clampS4bRebalanceUtcHour(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour;
   return Math.max(0, Math.min(23, Math.floor(val)));
+}
+
+export function clampHourlyScanDelaySec(val: number): number {
+  if (!Number.isFinite(val)) return DEFAULT_RUNTIME_CONFIG.hourlyScanDelaySec;
+  return Math.max(5, Math.min(300, Math.floor(val)));
 }
 
 export function normalizeCppiMode(val: unknown): CppiMode {
@@ -199,6 +205,11 @@ export function loadRuntimeConfigFromEnv(
     parseNumberEnv(env.HTF_ADX_THRESHOLD, DEFAULT_RUNTIME_CONFIG.htfAdxThreshold)
   );
 
+  const wt1Threshold = DEFAULT_RUNTIME_CONFIG.wt1Threshold;
+  const hourlyScanDelaySec = clampHourlyScanDelaySec(
+    parseNumberEnv(env.HOURLY_SCAN_DELAY_SEC, DEFAULT_RUNTIME_CONFIG.hourlyScanDelaySec)
+  );
+
   const executionMode: ExecutionMode =
     requestedMode === 'AUTO_LIVE' && liveExecutionPermitted ? 'AUTO_LIVE' : 'SHADOW';
 
@@ -222,6 +233,8 @@ export function loadRuntimeConfigFromEnv(
     shadowEquityUsd,
     htfSuperTrendFactor,
     htfAdxThreshold,
+    wt1Threshold,
+    hourlyScanDelaySec,
     bybitTestnet,
     bybitEnvironment,
   };

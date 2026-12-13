@@ -44,6 +44,17 @@ async function main(): Promise<void> {
 
     const aggregates = store.getPhantomGateAggregates(mode, envScope);
     const gateScorecard = buildGateScorecard(aggregates);
+    const missedFillStats = aggregates.reduce(
+      (acc, a) => {
+        if (a.gateKey === 'EXEC_POSTONLY_EXPIRED' || a.gateKey === 'EXEC_POSTONLY_REJECTED') {
+          acc.closedCount += a.closedCount;
+          acc.winCount += a.winCount;
+          acc.sumTrueR += a.sumTrueR;
+        }
+        return acc;
+      },
+      { closedCount: 0, winCount: 0, sumTrueR: 0 }
+    );
     const closedPositions = store.getClosedPositions(2_000, mode, envScope);
     const filledOrders = store.getFilledOrdersForAttribution(500, mode, envScope);
     const sleeveStats = store.getSleevePerfStats(mode, envScope);
@@ -56,6 +67,7 @@ async function main(): Promise<void> {
       sleeveStats,
       accountingMatchedCount: 0,
       accountingFallbackCount: 0,
+      missedFillStats,
     });
 
     const reportText = formatWeeklyQuantReportText({ driftReport, gateScorecard });

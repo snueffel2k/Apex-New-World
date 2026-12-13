@@ -528,6 +528,7 @@ export interface AdverseFundingVetoResult {
   blocked: boolean;
   fundingRateBps: number | null;
   adverseFundingBps: number | null;
+  fundingIntervalMin?: number;
   reason: string | null;
 }
 
@@ -536,8 +537,16 @@ export function evaluateAdverseFundingVeto(params: {
   fundingRateDecimal: number | null | undefined;
   thresholdBps: number;
   baselineBps?: number;
+  fundingIntervalMin?: number;
 }): AdverseFundingVetoResult {
   const { side, fundingRateDecimal, thresholdBps } = params;
+  const effectiveIntervalMin =
+    typeof params.fundingIntervalMin === 'number' &&
+    Number.isFinite(params.fundingIntervalMin) &&
+    params.fundingIntervalMin > 0
+      ? params.fundingIntervalMin
+      : 480;
+
   if (
     !Number.isFinite(thresholdBps) ||
     thresholdBps <= 0 ||
@@ -549,6 +558,7 @@ export function evaluateAdverseFundingVeto(params: {
       blocked: false,
       fundingRateBps: null,
       adverseFundingBps: null,
+      fundingIntervalMin: effectiveIntervalMin,
       reason: null,
     };
   }
@@ -557,7 +567,9 @@ export function evaluateAdverseFundingVeto(params: {
     params.baselineBps !== undefined && Number.isFinite(params.baselineBps)
       ? params.baselineBps
       : 1.0;
-  const fundingRateBps = Number((fundingRateDecimal * 10_000).toFixed(3));
+  // Normalize single-settlement funding rate to 8h-equivalent bps (Bybit N/8 formula: 480m=1x, 240m=2x, 60m=8x)
+  const scaleTo8h = effectiveIntervalMin !== 480 ? 480 / effectiveIntervalMin : 1;
+  const fundingRateBps = Number((fundingRateDecimal * 10_000 * scaleTo8h).toFixed(3));
   const adverseFundingBps = Number(
     (side === 'LONG' ? fundingRateBps - baselineBps : -(fundingRateBps - baselineBps)).toFixed(3)
   );
@@ -567,6 +579,7 @@ export function evaluateAdverseFundingVeto(params: {
       blocked: true,
       fundingRateBps,
       adverseFundingBps,
+      fundingIntervalMin: effectiveIntervalMin,
       reason: `GUARD2_ADVERSE_FUNDING_VETO_${adverseFundingBps.toFixed(2)}BP`,
     };
   }
@@ -575,6 +588,7 @@ export function evaluateAdverseFundingVeto(params: {
     blocked: false,
     fundingRateBps,
     adverseFundingBps,
+    fundingIntervalMin: effectiveIntervalMin,
     reason: null,
   };
 }
