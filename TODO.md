@@ -13,6 +13,9 @@
 
 ## 2. Automatisierung & Features (Backlog)
 
+- [ ] **`ntfy`-Meldung: `BAR_1H_MARK` Chandelier-Ratchet von echtem `Self-Healed` trennen (`reconcilerWatchdog.ts`)**
+  - Aktuell landen reguläre stündliche `BAR_1H_MARK`-Trailing-Updates (`bar1hRatchetAdvancesSl`) in `result.hardwareStopsHealed` und lösen zur vollen Stunde die irreführende Meldung `Self-Healed: 1` aus.
+  - Trennung in `reconcilerWatchdog.ts` zwischen echtem Hardware-SL-Self-Heal (fehlender/fehlerhafter SL repariert) und regulärem Chandelier-Ratchet (z. B. eigenes Label `Trail-Ratchet: 1` mit Symbol/neuem SL oder leise/separat schaltbar), damit echte Störungen sofort auffallen.
 - [ ] **Discretionary „Breakout Radar“ (v7.1-Regelwerk für manuelles Trading, strikt isoliert von `AUTO_LIVE`)**
   - Konzept aus alter `alphaRadarEngine.ts` sauber als Read-Only-Radar-Tab in v7.1 integrieren (ohne Auto-Orders oder Verfälschung der `E1_PURE`/`S4B_XSEC`-Statistik).
   - Verwendet als harte Filter: **4h SuperTrend + ADX ≥ 20**, **20d Market Breadth (`EMA 480`)**, **`GUARD-2` Funding- & Max-SL-Check (`≤ 4.5%`)** sowie `R`-normierte Vorschau (`Entry`, `SL`, `TRAIL AKTIV`, `1.4R/1.6R` Chandelier).
@@ -33,6 +36,10 @@
   - **Ausführungs-Kandidat:** `BAR_1H_MARK` als Production-Default nur nach sauberem `R5_MARK_0BP` / Exit-only-Wick-Abgleich + `mark-price-kline`-Härtung + 2–4 Wochen Demo-Validierung (seit `c92c643` aktiv im Demo-Test).
   - **Optionaler Strategie-A/B-Test:** Symmetrische `GUARD-2` Funding-Baseline (`baselineBps = 0.0` vs. `1.0`) nur bei klarem `REVIEW_LEAK` auf `E1 SHORT` in Phase 0B und nur bei Verbesserung in **Train Y1 UND Blind-OOS Y2**.
   - **Bedingter Live-Check (nach `N >= 30` realen `E1`-Orderversuchen):** Binärer Test `E1: IOC_LIMIT(15bp)` vs. `E1: POST_ONLY` **nur**, falls echte Track-1-Live-Telemetrie eine `E1` `winner_miss_rate > 12 %` bestätigt.
+- [ ] **TP-Staffelung (Partial Take-Profits zur Profit-Sicherung) vs. reines `BAR_1H_MARK`-Trailing prüfen**
+  - Hypothese: Gestaffelte Teil-TPs (z. B. `33%–50%` Sicherung bei `+1.0R` / `+1.5R` / `+2.0R`, Rest weiter über `1.4R`/`1.6R` Chandelier) könnten Gewinne früher realisieren, die Varianz senken und das `25%`-`SAFE-04`-Drawdown-Risiko reduzieren (bisherige Grundregel in `apex-v7-pure-quant`: kein Partial-TP, um Trendfolge-Tail-Gewinner nicht abzuschneiden).
+  - Technik-Hinweis: Bei `$700`-Kontogröße auf Bybit `minNotionalUsd` (`$5,50`) & `qtyStep`-Restmengen nach Teil-TP sowie `tpslMode`/`closed-pnl`-Teil-Settlement (`INV_08`) achten.
+  - Pflicht-Abnahme: Echter Full-Stack-Replay (`22,3M` Static + `48M` PIT-Universum aus Phase 0B-Extended, Train Y1 vs. Blind-OOS Y2, `BAR_1H_MARK`) inkl. `10k`-MC (`P(DD >= 25%)`), Calmar & Paired Decomposition; bei negativem/rauschigem Net-Effekt im ADR-Log (`AGENTS.md`) verwerfen.
 - [ ] **Range- / Mean-Reversion-Sleeve (kurzfristige Bodenbildungs-Setups) prüfen**
   - Hypothese: Eigenständiges, unkorreliertes 3. Sleeve für `ADX < 20` / Range-Bound-Phasen (kurzfristige Mean-Reversion mit fixem TP statt weitem Chandelier), um die Seitwärts-Schwäche von `E1_PURE` & `S4B_XSEC` abzufedern.
   - Pflicht-Abnahme: Echter 23M Full-Stack-Replay (Train + OOS, `TOUGH`-Slippage, feinste verfügbare Kerzen & 8h-Funding) inkl. Portfolio-Korrelation & Drawdown-Beitrag; erst bei klarem OOS-Plateau weiterverfolgen (sonst im ADR-Log in `AGENTS.md` verwerfen).
