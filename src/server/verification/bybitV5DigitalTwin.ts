@@ -94,6 +94,23 @@ export interface TwinFaultRule {
   remainingTriggers: number;
 }
 
+export interface TwinDelistingEvent {
+  symbol: string;
+  tsMs: number;
+  settlementPrice: number;
+  rawMarkPrice: number;
+  slippageBps: number;
+  feeRate: number;
+  cancelledPendingOrderIds: string[];
+  closedPositionQty: number;
+  closedPositionSide: 'Buy' | 'Sell' | null;
+}
+
+export interface TwinFundingIntervalPoint {
+  tsMs: number;
+  intervalMin: number;
+}
+
 export interface BybitV5DigitalTwinOptions {
   initialEquityUsd?: number;
   apiKey?: string;
@@ -110,6 +127,8 @@ export interface BybitV5DigitalTwinOptions {
   exitStopSlippageBps?: number;
   postOnlyQueueCrossBps?: number;
   spreadBps?: number;
+  delistingSlippageBps?: number;
+  delistingFeeRate?: number;
   partialFillFraction?: number | null;
   partialReduceOnlyFillFraction?: number | null;
   partialReduceOnlyRemainingTriggers?: number | null;
@@ -174,6 +193,8 @@ export class BybitV5DigitalTwin {
   public exitStopSlippageBps: number;
   public postOnlyQueueCrossBps: number;
   public spreadBps: number;
+  public delistingSlippageBps: number;
+  public delistingFeeRate: number;
   public partialFillFraction: number | null;
   public partialReduceOnlyFillFraction: number | null;
   public partialReduceOnlyRemainingTriggers: number | null;
@@ -181,6 +202,10 @@ export class BybitV5DigitalTwin {
   public readonly instruments = new Map<string, BybitInstrumentSpec>();
   public readonly quotes = new Map<string, TwinQuote>();
   public readonly fundingRates = new Map<string, number>();
+  public readonly fundingIntervalMinBySymbol = new Map<string, number>();
+  public readonly fundingIntervalHistoryBySymbol = new Map<string, TwinFundingIntervalPoint[]>();
+  public readonly delistedSymbols = new Set<string>();
+  public readonly delistingEvents: TwinDelistingEvent[] = [];
   public readonly klines1h = new Map<string, OhlcvBar[]>();
   public readonly klines4h = new Map<string, OhlcvBar[]>();
   public readonly markKlines1h = new Map<string, OhlcvBar[]>();
@@ -213,6 +238,8 @@ export class BybitV5DigitalTwin {
     this.exitStopSlippageBps = opts.exitStopSlippageBps ?? 5;
     this.postOnlyQueueCrossBps = opts.postOnlyQueueCrossBps ?? 3;
     this.spreadBps = opts.spreadBps ?? 2;
+    this.delistingSlippageBps = opts.delistingSlippageBps ?? 50;
+    this.delistingFeeRate = opts.delistingFeeRate ?? 0.0005;
     this.partialFillFraction = opts.partialFillFraction ?? null;
     this.partialReduceOnlyFillFraction = opts.partialReduceOnlyFillFraction ?? null;
     this.partialReduceOnlyRemainingTriggers = opts.partialReduceOnlyRemainingTriggers ?? null;
@@ -361,11 +388,155 @@ export class BybitV5DigitalTwin {
     };
   }
 
-  public setFundingRate(symbol: string, fundingRateDecimal: number): void {
+  public setFundingRate(symbol: string, fundingRateDecimal: number, fundingIntervalMin?: number): void {
     if (!Number.isFinite(fundingRateDecimal)) return;
     const norm = normalizeBybitSymbol(symbol);
     if (!norm) return;
     this.fundingRates.set(norm, fundingRateDecimal);
+    if (
+      typeof fundingIntervalMin === 'number' &&
+      Number.isFinite(fundingIntervalMin) &&
+      fundingIntervalMin > 0
+    ) {
+      this.fundingIntervalMinBySymbol.set(norm, fundingIntervalMin);
+    }
+  }
+
+  public setFundingIntervalHistory(
+    symbol: string,
+    points: readonly TwinFundingIntervalPoint[]
+  ): void {
+    const norm = normalizeBybitSymbol(symbol);
+    if (!norm) return;
+    const clean = points
+      .filter((p) => Number.isFinite(p.tsMs) && Number.isFinite(p.intervalMin) && p.intervalMin > 0)
+      .map((p) => ({ tsMs: p.tsMs, intervalMin: p.intervalMin }))
+      .sort((a, b) => a.tsMs - b.tsMs);
+    this.fundingIntervalHistoryBySymbol.set(norm, clean);
+  }
+
+  public resolveFundingIntervalMin(symbol: string, asOfMs = this.nowMs): number {
+    const norm = normalizeBybitSymbol(symbol);
+    const history = this.fundingIntervalHistoryBySymbol.get(norm);
+    if (history && history.length > 0) {
+      let lo = 0;
+      let hi = history.length - 1;
+      let ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (history[mid].tsMs <= asOfMs) {
+          ans = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (ans >= 0) return history[ans].intervalMin;
+    }
+    const dynamic = this.fundingIntervalMinBySymbol.get(norm);
+    if (typeof dynamic === 'number' && Number.isFinite(dynamic) && dynamic > 0) {
+      return dynamic;
+    }
+    const instMin = this.instruments.get(norm)?.fundingIntervalMin;
+    if (typeof instMin === 'number' && Number.isFinite(instMin) && instMin > 0) {
+      return instMin;
+    }
+    return 480;
+  }
+
+  /**
+   * Native contract delisting (`deliveryTime`) handler:
+   * - Marks contract as `Closed`
+   * - Cancels all resting entry/conditional orders with `rejectReason = 'CONTRACT_DELISTED'`
+   * - Force-settles any open position via `closePositionInternal` with adverse `delistingSlippageBps`
+   *   and `delistingFeeRate` (Bybit default `0.0005` = `0.05%`), keeping wallet/closed-pnl exact for INV_08.
+   */
+  public delistSymbol(
+    symbol: string,
+    opts?: {
+      tsMs?: number;
+      settlementPrice?: number;
+      slippageBps?: number;
+      feeRate?: number;
+    }
+  ): TwinDelistingEvent {
+    const norm = normalizeBybitSymbol(symbol);
+    const tsMs = opts?.tsMs ?? this.nowMs;
+    this.nowMs = Math.max(this.nowMs, tsMs);
+    this.delistedSymbols.add(norm);
+
+    const inst = this.instruments.get(norm);
+    if (inst) {
+      inst.contractStatus = 'Closed';
+    }
+
+    const slippageBps = opts?.slippageBps ?? this.delistingSlippageBps;
+    const feeRate = opts?.feeRate ?? this.delistingFeeRate;
+    const cancelledPendingOrderIds: string[] = [];
+
+    for (const ord of this.orders.values()) {
+      if (ord.symbol !== norm) continue;
+      if (
+        ord.orderStatus === 'New' ||
+        ord.orderStatus === 'PartiallyFilled' ||
+        ord.orderStatus === 'Untriggered'
+      ) {
+        ord.orderStatus = 'Cancelled';
+        ord.leavesQty = 0;
+        ord.rejectReason = 'CONTRACT_DELISTED';
+        ord.updatedTime = this.nowMs;
+        if (ord.orderLinkId) {
+          cancelledPendingOrderIds.push(ord.orderLinkId);
+        }
+      }
+    }
+
+    const pos = this.positions.get(norm);
+    const rawMarkPrice =
+      opts?.settlementPrice ??
+      this.quotes.get(norm)?.markPrice ??
+      pos?.markPrice ??
+      pos?.avgPrice ??
+      0;
+
+    let settlementPrice = rawMarkPrice;
+    let closedPositionQty = 0;
+    let closedPositionSide: 'Buy' | 'Sell' | null = null;
+
+    if (pos && pos.size > 0 && rawMarkPrice > 0) {
+      const tick = this.ensureInstrument(norm, rawMarkPrice).tickSize ?? defaultTickSizeForPrice(rawMarkPrice);
+      const slipFrac = Math.max(0, slippageBps) / 10_000;
+      const rawSettle =
+        pos.side === 'Buy' ? rawMarkPrice * (1 - slipFrac) : rawMarkPrice * (1 + slipFrac);
+      settlementPrice = roundStep(Math.max(tick, rawSettle), tick);
+      closedPositionQty = pos.size;
+      closedPositionSide = pos.side;
+      const explicitCloseFeeUsd = Number(
+        (settlementPrice * pos.size * Math.max(0, feeRate)).toFixed(6)
+      );
+      this.closePositionInternal(
+        pos,
+        pos.size,
+        settlementPrice,
+        `sys_delist_${norm}_${this.seq++}`,
+        explicitCloseFeeUsd,
+        'Settle'
+      );
+    }
+
+    const ev: TwinDelistingEvent = {
+      symbol: norm,
+      tsMs: this.nowMs,
+      settlementPrice,
+      rawMarkPrice,
+      slippageBps,
+      feeRate,
+      cancelledPendingOrderIds,
+      closedPositionQty,
+      closedPositionSide,
+    };
+    this.delistingEvents.push(ev);
+    return ev;
   }
 
   public applyFundingRate(symbol: string, fundingRateDecimal: number, tsMs = this.nowMs): void {
@@ -630,7 +801,8 @@ export class BybitV5DigitalTwin {
     closeQty: number,
     exitPrice: number,
     closeOrderId: string,
-    explicitCloseFeeUsd?: number
+    explicitCloseFeeUsd?: number,
+    execType = 'Trade'
   ): void {
     const actualCloseQty = Math.min(pos.size, closeQty);
     if (actualCloseQty <= 0) return;
@@ -660,7 +832,7 @@ export class BybitV5DigitalTwin {
       qty: actualCloseQty,
       orderPrice: exitPrice,
       orderType: 'Market',
-      execType: 'Trade',
+      execType,
       closedSize: actualCloseQty,
       cumEntryValue: Number((pos.avgPrice * actualCloseQty).toFixed(6)),
       avgEntryPrice: pos.avgPrice,
@@ -1086,7 +1258,7 @@ export class BybitV5DigitalTwin {
   private handleGetTickers(method: string, url: URL): BybitHttpResponse {
     const symParam = url.searchParams.get('symbol')?.trim();
     const resolveFundingIntervalHour = (symbol: string): string => {
-      const intervalMin = this.instruments.get(symbol)?.fundingIntervalMin ?? 480;
+      const intervalMin = this.resolveFundingIntervalMin(symbol, this.nowMs);
       return String(Math.max(1, Math.round(intervalMin / 60)));
     };
     const serializeQuote = (q: TwinQuote) => ({

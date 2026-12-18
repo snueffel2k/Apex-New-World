@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "K": 0,
+  "updated_at": "2026-12-18T00:00:00Z",
+  "entry_schema": [
+    "trial_id",
+    "sleeve",
+    "created_at",
+    "is_neighbor_check",
+    "preset",
+    "status",
+    "metrics",
+    "dsr"
+  ],
+  "trials": []
+}
