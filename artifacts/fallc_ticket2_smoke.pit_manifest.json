@@ -1,0 +1,157 @@
+{
+  "pit_snapshot_id": "fallc_ticket2_smoke_533aadd9_66743b78_566bc609",
+  "created_at_ms": 1797758969603,
+  "start_ms": 1787990400000,
+  "end_ms": 1789192800000,
+  "universe_hash": "533aadd99d179eea636de5e991adbe6695ccf539ee7ef5f89fa17b9447a307c6",
+  "specs_hash": "66743b786ce897b54bbd533ebe64b3083bd5cee04732e632b76b7e8a5f5c4d9e",
+  "pit_schedule_hash": "566bc6090f628b887e2d3efcf97c16156aa200af2054f4c0af6d29c25fad7a46",
+  "universe": [
+    "ADAUSDT",
+    "AVAXUSDT",
+    "BTCUSDT",
+    "DOGEUSDT",
+    "DOTUSDT",
+    "ETHUSDT",
+    "LINKUSDT",
+    "LTCUSDT",
+    "SOLUSDT",
+    "XRPUSDT"
+  ],
+  "monthly_schedule": [
+    {
+      "monthKey": "2026-08",
+      "asOfMs": 1785542400000,
+      "symbols": [
+        "ADAUSDT",
+        "AVAXUSDT",
+        "BTCUSDT",
+        "DOGEUSDT",
+        "DOTUSDT",
+        "ETHUSDT",
+        "LINKUSDT",
+        "LTCUSDT",
+        "SOLUSDT",
+        "XRPUSDT"
+      ]
+    },
+    {
+      "monthKey": "2026-09",
+      "asOfMs": 1788220800000,
+      "symbols": [
+        "ADAUSDT",
+        "AVAXUSDT",
+        "BTCUSDT",
+        "DOGEUSDT",
+        "DOTUSDT",
+        "ETHUSDT",
+        "LINKUSDT",
+        "LTCUSDT",
+        "SOLUSDT",
+        "XRPUSDT"
+      ]
+    }
+  ],
+  "specs": [
+    {
+      "symbol": "ADAUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "AVAXUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "BTCUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.001,
+      "minQty": 0.001,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "DOGEUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "DOTUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "ETHUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "LINKUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "LTCUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "SOLUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    },
+    {
+      "symbol": "XRPUSDT",
+      "tickSize": 0.001,
+      "qtyStep": 0.1,
+      "minQty": 0.1,
+      "minNotionalUsd": 5,
+      "maxLeverage": 20,
+      "fundingIntervalMin": 480,
+      "deliveryTimeMs": null
+    }
+  ]
+}

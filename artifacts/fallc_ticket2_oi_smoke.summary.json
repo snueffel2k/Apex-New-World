@@ -1,0 +1,33 @@
+{
+  "run_id": "fallc_ticket2_oi_smoke",
+  "generated_at_iso": "2026-12-18T20:21:47.785Z",
+  "mode": "smoke",
+  "multiple_testing_K": 0,
+  "manifest": {
+    "pit_snapshot_id": "fallc_ticket2_oi_smoke_f817ef16_7547ad3b",
+    "universe_hash": "f817ef163bab2ad26c283f0805a51aacba1aee5446d10270987da20516e6c556",
+    "specs_hash": "7547ad3b84c7234fada463632d421db0f5510236ee21635d20566030f3536b04"
+  },
+  "gates": {
+    "GATE_OI_PERSISTED": "SMOKE_OK_LOCAL_FULL_PENDING",
+    "GATE_TRIAL_REGISTER": "PASS"
+  },
+  "metrics": {
+    "data_source": "offline_fixture",
+    "db_path": ":memory:",
+    "elapsed_sec": 0.06,
+    "symbols_total": 5,
+    "closed_symbols": 1,
+    "factor2_rejects": 0,
+    "oi_4h_top30_min_pct": 100,
+    "oi_4h_top30_med_pct": 100,
+    "oi_4h_factor2_jumps": 0,
+    "oi_1h_top30_min_pct": 100,
+    "oi_1h_top30_med_pct": 100,
+    "oi_1h_factor2_jumps": 0
+  },
+  "notes": [
+    "Closed funding uses endTime-only pagination (no startTime).",
+    "180d listing maturity computed strictly from earliest closed 1D/1h kline."
+  ]
+}

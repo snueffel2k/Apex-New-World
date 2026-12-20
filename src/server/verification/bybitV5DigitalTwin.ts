@@ -78,6 +78,8 @@ export interface TwinClosedPnlRecord {
   createdTime: number;
   updatedTime: number;
   visibleAtMs: number;
+  /** Exact reference price before exit spread/slippage for symmetric 4-way R decomposition. */
+  unslippedExitPrice?: number;
 }
 
 export interface TwinFundingRecord {
@@ -94,6 +96,23 @@ export interface TwinFaultRule {
   remainingTriggers: number;
 }
 
+export interface TwinDelistingEvent {
+  symbol: string;
+  tsMs: number;
+  settlementPrice: number;
+  rawMarkPrice: number;
+  slippageBps: number;
+  feeRate: number;
+  cancelledPendingOrderIds: string[];
+  closedPositionQty: number;
+  closedPositionSide: 'Buy' | 'Sell' | null;
+}
+
+export interface TwinFundingIntervalPoint {
+  tsMs: number;
+  intervalMin: number;
+}
+
 export interface BybitV5DigitalTwinOptions {
   initialEquityUsd?: number;
   apiKey?: string;
@@ -106,10 +125,14 @@ export interface BybitV5DigitalTwinOptions {
   closedPnlSettlementDelayMs?: number;
   makerFeeRate?: number;
   takerFeeRate?: number;
+  /** Optional per-symbol fee/all-in leg cost rate resolver (overrides makerFeeRate/takerFeeRate). */
+  feeRateResolver?: (symbol: string, isMaker: boolean) => number;
   marketSlippageBps?: number;
   exitStopSlippageBps?: number;
   postOnlyQueueCrossBps?: number;
   spreadBps?: number;
+  delistingSlippageBps?: number;
+  delistingFeeRate?: number;
   partialFillFraction?: number | null;
   partialReduceOnlyFillFraction?: number | null;
   partialReduceOnlyRemainingTriggers?: number | null;
@@ -170,10 +193,13 @@ export class BybitV5DigitalTwin {
   public closedPnlSettlementDelayMs: number;
   public makerFeeRate: number;
   public takerFeeRate: number;
+  public feeRateResolver?: (symbol: string, isMaker: boolean) => number;
   public marketSlippageBps: number;
   public exitStopSlippageBps: number;
   public postOnlyQueueCrossBps: number;
   public spreadBps: number;
+  public delistingSlippageBps: number;
+  public delistingFeeRate: number;
   public partialFillFraction: number | null;
   public partialReduceOnlyFillFraction: number | null;
   public partialReduceOnlyRemainingTriggers: number | null;
@@ -181,6 +207,10 @@ export class BybitV5DigitalTwin {
   public readonly instruments = new Map<string, BybitInstrumentSpec>();
   public readonly quotes = new Map<string, TwinQuote>();
   public readonly fundingRates = new Map<string, number>();
+  public readonly fundingIntervalMinBySymbol = new Map<string, number>();
+  public readonly fundingIntervalHistoryBySymbol = new Map<string, TwinFundingIntervalPoint[]>();
+  public readonly delistedSymbols = new Set<string>();
+  public readonly delistingEvents: TwinDelistingEvent[] = [];
   public readonly klines1h = new Map<string, OhlcvBar[]>();
   public readonly klines4h = new Map<string, OhlcvBar[]>();
   public readonly markKlines1h = new Map<string, OhlcvBar[]>();
@@ -209,10 +239,13 @@ export class BybitV5DigitalTwin {
     this.closedPnlSettlementDelayMs = opts.closedPnlSettlementDelayMs ?? 0;
     this.makerFeeRate = opts.makerFeeRate ?? 0.0002;
     this.takerFeeRate = opts.takerFeeRate ?? 0.00055;
+    this.feeRateResolver = opts.feeRateResolver;
     this.marketSlippageBps = opts.marketSlippageBps ?? 5;
     this.exitStopSlippageBps = opts.exitStopSlippageBps ?? 5;
     this.postOnlyQueueCrossBps = opts.postOnlyQueueCrossBps ?? 3;
     this.spreadBps = opts.spreadBps ?? 2;
+    this.delistingSlippageBps = opts.delistingSlippageBps ?? 50;
+    this.delistingFeeRate = opts.delistingFeeRate ?? 0.0005;
     this.partialFillFraction = opts.partialFillFraction ?? null;
     this.partialReduceOnlyFillFraction = opts.partialReduceOnlyFillFraction ?? null;
     this.partialReduceOnlyRemainingTriggers = opts.partialReduceOnlyRemainingTriggers ?? null;
@@ -313,6 +346,14 @@ export class BybitV5DigitalTwin {
     return created;
   }
 
+  public resolveFeeRate(symbol: string, isMaker: boolean): number {
+    if (this.feeRateResolver) {
+      const rate = this.feeRateResolver(normalizeBybitSymbol(symbol), isMaker);
+      if (Number.isFinite(rate) && rate >= 0) return rate;
+    }
+    return isMaker ? this.makerFeeRate : this.takerFeeRate;
+  }
+
   public computeAccountMetrics(): {
     walletBalanceUsd: number;
     unrealisedPnlUsd: number;
@@ -331,7 +372,7 @@ export class BybitV5DigitalTwin {
           : (pos.avgPrice - pos.markPrice) * pos.size;
       unrealisedPnlUsd += upnl;
       const notional = pos.avgPrice * pos.size;
-      const closeFeeReserve = notional * this.takerFeeRate;
+      const closeFeeReserve = notional * this.resolveFeeRate(pos.symbol, false);
       totalPositionImUsd += notional / Math.max(1, pos.leverage) + closeFeeReserve;
     }
 
@@ -342,7 +383,7 @@ export class BybitV5DigitalTwin {
       if (ord.leavesQty <= 0) continue;
       const lev = this.leverageBySymbol.get(ord.symbol) ?? 10;
       const notional = ord.price * ord.leavesQty;
-      totalOrderImUsd += notional / Math.max(1, lev) + notional * this.takerFeeRate;
+      totalOrderImUsd += notional / Math.max(1, lev) + notional * this.resolveFeeRate(ord.symbol, false);
     }
 
     const totalEquityUsd = this.walletBalanceUsd + unrealisedPnlUsd;
@@ -361,11 +402,156 @@ export class BybitV5DigitalTwin {
     };
   }
 
-  public setFundingRate(symbol: string, fundingRateDecimal: number): void {
+  public setFundingRate(symbol: string, fundingRateDecimal: number, fundingIntervalMin?: number): void {
     if (!Number.isFinite(fundingRateDecimal)) return;
     const norm = normalizeBybitSymbol(symbol);
     if (!norm) return;
     this.fundingRates.set(norm, fundingRateDecimal);
+    if (
+      typeof fundingIntervalMin === 'number' &&
+      Number.isFinite(fundingIntervalMin) &&
+      fundingIntervalMin > 0
+    ) {
+      this.fundingIntervalMinBySymbol.set(norm, fundingIntervalMin);
+    }
+  }
+
+  public setFundingIntervalHistory(
+    symbol: string,
+    points: readonly TwinFundingIntervalPoint[]
+  ): void {
+    const norm = normalizeBybitSymbol(symbol);
+    if (!norm) return;
+    const clean = points
+      .filter((p) => Number.isFinite(p.tsMs) && Number.isFinite(p.intervalMin) && p.intervalMin > 0)
+      .map((p) => ({ tsMs: p.tsMs, intervalMin: p.intervalMin }))
+      .sort((a, b) => a.tsMs - b.tsMs);
+    this.fundingIntervalHistoryBySymbol.set(norm, clean);
+  }
+
+  public resolveFundingIntervalMin(symbol: string, asOfMs = this.nowMs): number {
+    const norm = normalizeBybitSymbol(symbol);
+    const history = this.fundingIntervalHistoryBySymbol.get(norm);
+    if (history && history.length > 0) {
+      let lo = 0;
+      let hi = history.length - 1;
+      let ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (history[mid].tsMs <= asOfMs) {
+          ans = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (ans >= 0) return history[ans].intervalMin;
+    }
+    const dynamic = this.fundingIntervalMinBySymbol.get(norm);
+    if (typeof dynamic === 'number' && Number.isFinite(dynamic) && dynamic > 0) {
+      return dynamic;
+    }
+    const instMin = this.instruments.get(norm)?.fundingIntervalMin;
+    if (typeof instMin === 'number' && Number.isFinite(instMin) && instMin > 0) {
+      return instMin;
+    }
+    return 480;
+  }
+
+  /**
+   * Native contract delisting (`deliveryTime`) handler:
+   * - Marks contract as `Closed`
+   * - Cancels all resting entry/conditional orders with `rejectReason = 'CONTRACT_DELISTED'`
+   * - Force-settles any open position via `closePositionInternal` with adverse `delistingSlippageBps`
+   *   and `delistingFeeRate` (Bybit default `0.0005` = `0.05%`), keeping wallet/closed-pnl exact for INV_08.
+   */
+  public delistSymbol(
+    symbol: string,
+    opts?: {
+      tsMs?: number;
+      settlementPrice?: number;
+      slippageBps?: number;
+      feeRate?: number;
+    }
+  ): TwinDelistingEvent {
+    const norm = normalizeBybitSymbol(symbol);
+    const tsMs = opts?.tsMs ?? this.nowMs;
+    this.nowMs = Math.max(this.nowMs, tsMs);
+    this.delistedSymbols.add(norm);
+
+    const inst = this.instruments.get(norm);
+    if (inst) {
+      inst.contractStatus = 'Closed';
+    }
+
+    const slippageBps = opts?.slippageBps ?? this.delistingSlippageBps;
+    const feeRate = opts?.feeRate ?? this.delistingFeeRate;
+    const cancelledPendingOrderIds: string[] = [];
+
+    for (const ord of this.orders.values()) {
+      if (ord.symbol !== norm) continue;
+      if (
+        ord.orderStatus === 'New' ||
+        ord.orderStatus === 'PartiallyFilled' ||
+        ord.orderStatus === 'Untriggered'
+      ) {
+        ord.orderStatus = 'Cancelled';
+        ord.leavesQty = 0;
+        ord.rejectReason = 'CONTRACT_DELISTED';
+        ord.updatedTime = this.nowMs;
+        if (ord.orderLinkId) {
+          cancelledPendingOrderIds.push(ord.orderLinkId);
+        }
+      }
+    }
+
+    const pos = this.positions.get(norm);
+    const rawMarkPrice =
+      opts?.settlementPrice ??
+      this.quotes.get(norm)?.markPrice ??
+      pos?.markPrice ??
+      pos?.avgPrice ??
+      0;
+
+    let settlementPrice = rawMarkPrice;
+    let closedPositionQty = 0;
+    let closedPositionSide: 'Buy' | 'Sell' | null = null;
+
+    if (pos && pos.size > 0 && rawMarkPrice > 0) {
+      const tick = this.ensureInstrument(norm, rawMarkPrice).tickSize ?? defaultTickSizeForPrice(rawMarkPrice);
+      const slipFrac = Math.max(0, slippageBps) / 10_000;
+      const rawSettle =
+        pos.side === 'Buy' ? rawMarkPrice * (1 - slipFrac) : rawMarkPrice * (1 + slipFrac);
+      settlementPrice = roundStep(Math.max(tick, rawSettle), tick);
+      closedPositionQty = pos.size;
+      closedPositionSide = pos.side;
+      const explicitCloseFeeUsd = Number(
+        (settlementPrice * pos.size * Math.max(0, feeRate)).toFixed(6)
+      );
+      this.closePositionInternal(
+        pos,
+        pos.size,
+        settlementPrice,
+        `sys_delist_${norm}_${this.seq++}`,
+        explicitCloseFeeUsd,
+        'Settle',
+        rawMarkPrice
+      );
+    }
+
+    const ev: TwinDelistingEvent = {
+      symbol: norm,
+      tsMs: this.nowMs,
+      settlementPrice,
+      rawMarkPrice,
+      slippageBps,
+      feeRate,
+      cancelledPendingOrderIds,
+      closedPositionQty,
+      closedPositionSide,
+    };
+    this.delistingEvents.push(ev);
+    return ev;
   }
 
   public applyFundingRate(symbol: string, fundingRateDecimal: number, tsMs = this.nowMs): void {
@@ -495,7 +681,15 @@ export class BybitV5DigitalTwin {
             ? baseTriggerPrice * (1 - slipFrac)
             : baseTriggerPrice * (1 + slipFrac);
         const exitPrice = roundStep(Math.max(tick, rawExit), tick);
-        this.closePositionInternal(pos, pos.size, exitPrice, `sys_sl_exec_${this.seq++}`);
+        this.closePositionInternal(
+          pos,
+          pos.size,
+          exitPrice,
+          `sys_sl_exec_${this.seq++}`,
+          undefined,
+          'Trade',
+          baseTriggerPrice
+        );
         return;
       }
     }
@@ -524,7 +718,15 @@ export class BybitV5DigitalTwin {
               ? baseTriggerPrice * (1 - slipFrac)
               : baseTriggerPrice * (1 + slipFrac);
           const exitPrice = roundStep(Math.max(tick, rawExit), tick);
-          this.closePositionInternal(pos, pos.size, exitPrice, `sys_ts_exec_${this.seq++}`);
+          this.closePositionInternal(
+            pos,
+            pos.size,
+            exitPrice,
+            `sys_ts_exec_${this.seq++}`,
+            undefined,
+            'Trade',
+            baseTriggerPrice
+          );
           return;
         }
       }
@@ -553,7 +755,8 @@ export class BybitV5DigitalTwin {
     ord: TwinInternalOrder,
     fillQty: number,
     fillPrice: number,
-    isMaker: boolean
+    isMaker: boolean,
+    unslippedPrice?: number
   ): void {
     const prevCum = ord.cumExecQty;
     const newCum = Number((prevCum + fillQty).toFixed(10));
@@ -565,14 +768,22 @@ export class BybitV5DigitalTwin {
     ord.orderStatus = ord.leavesQty > 1e-9 ? 'PartiallyFilled' : 'Filled';
     ord.updatedTime = this.nowMs;
 
-    const feeRate = isMaker ? this.makerFeeRate : this.takerFeeRate;
+    const feeRate = this.resolveFeeRate(ord.symbol, isMaker);
     const execFeeUsd = Number((fillPrice * fillQty * feeRate).toFixed(6));
 
     const existingPos = this.positions.get(ord.symbol);
     if (ord.reduceOnly || (existingPos && existingPos.side !== ord.side)) {
       if (existingPos && existingPos.size > 0) {
         const closedQty = Math.min(existingPos.size, fillQty);
-        this.closePositionInternal(existingPos, closedQty, fillPrice, ord.orderId, execFeeUsd);
+        this.closePositionInternal(
+          existingPos,
+          closedQty,
+          fillPrice,
+          ord.orderId,
+          execFeeUsd,
+          'Trade',
+          unslippedPrice
+        );
       }
       return;
     }
@@ -630,7 +841,9 @@ export class BybitV5DigitalTwin {
     closeQty: number,
     exitPrice: number,
     closeOrderId: string,
-    explicitCloseFeeUsd?: number
+    explicitCloseFeeUsd?: number,
+    execType = 'Trade',
+    unslippedExitPrice?: number
   ): void {
     const actualCloseQty = Math.min(pos.size, closeQty);
     if (actualCloseQty <= 0) return;
@@ -639,7 +852,8 @@ export class BybitV5DigitalTwin {
     const proratedOpenFee = Number((pos.openFeeRemainingUsd * fraction).toFixed(6));
     const proratedFunding = Number((pos.accumulatedFundingUsd * fraction).toFixed(6));
     const closeFee =
-      explicitCloseFeeUsd ?? Number((exitPrice * actualCloseQty * this.takerFeeRate).toFixed(6));
+      explicitCloseFeeUsd ??
+      Number((exitPrice * actualCloseQty * this.resolveFeeRate(pos.symbol, false)).toFixed(6));
 
     const grossPnl =
       pos.side === 'Buy'
@@ -660,7 +874,7 @@ export class BybitV5DigitalTwin {
       qty: actualCloseQty,
       orderPrice: exitPrice,
       orderType: 'Market',
-      execType: 'Trade',
+      execType,
       closedSize: actualCloseQty,
       cumEntryValue: Number((pos.avgPrice * actualCloseQty).toFixed(6)),
       avgEntryPrice: pos.avgPrice,
@@ -674,6 +888,7 @@ export class BybitV5DigitalTwin {
       createdTime: this.nowMs,
       updatedTime: this.nowMs,
       visibleAtMs: this.nowMs + this.closedPnlSettlementDelayMs,
+      unslippedExitPrice: unslippedExitPrice ?? exitPrice,
     });
 
     pos.size = Math.max(0, Number((pos.size - actualCloseQty).toFixed(10)));
@@ -1086,7 +1301,7 @@ export class BybitV5DigitalTwin {
   private handleGetTickers(method: string, url: URL): BybitHttpResponse {
     const symParam = url.searchParams.get('symbol')?.trim();
     const resolveFundingIntervalHour = (symbol: string): string => {
-      const intervalMin = this.instruments.get(symbol)?.fundingIntervalMin ?? 480;
+      const intervalMin = this.resolveFundingIntervalMin(symbol, this.nowMs);
       return String(Math.max(1, Math.round(intervalMin / 60)));
     };
     const serializeQuote = (q: TwinQuote) => ({
@@ -1380,7 +1595,7 @@ export class BybitV5DigitalTwin {
     // Free Isolated Margin validation (110007)
     if (!reduceOnly && !closeOnTrigger) {
       const lev = this.leverageBySymbol.get(sym) ?? 10;
-      const requiredIm = notional / Math.max(1, lev) + notional * this.takerFeeRate;
+      const requiredIm = notional / Math.max(1, lev) + notional * this.resolveFeeRate(sym, false);
       const metrics = this.computeAccountMetrics();
       if (requiredIm > metrics.freeIsolatedBalanceUsd + 1e-6) {
         return this.reply(
@@ -1447,7 +1662,7 @@ export class BybitV5DigitalTwin {
           }
         }
       }
-      this.executeOrderFill(internal, fillQty, execPrice, false);
+      this.executeOrderFill(internal, fillQty, execPrice, false, quote.markPrice);
       // Market orders are IOC on Bybit V5: unfilled remainder is cancelled immediately!
       if (internal.leavesQty > 1e-9) {
         internal.orderStatus = 'Cancelled';
@@ -1471,7 +1686,7 @@ export class BybitV5DigitalTwin {
       );
       const marketable = side === 'Buy' ? price >= mktExec - 1e-12 : price <= mktExec + 1e-12;
       if (marketable) {
-        this.executeOrderFill(internal, qty, mktExec, false);
+        this.executeOrderFill(internal, qty, mktExec, false, quote.markPrice);
       } else {
         internal.orderStatus = 'Cancelled';
         internal.leavesQty = 0;
@@ -1482,7 +1697,13 @@ export class BybitV5DigitalTwin {
       // GTC Limit: if marketable right now, fill as taker; else rest on book
       const marketable = side === 'Buy' ? price >= quote.ask1Price - 1e-12 : price <= quote.bid1Price + 1e-12;
       if (marketable) {
-        this.executeOrderFill(internal, qty, side === 'Buy' ? quote.ask1Price : quote.bid1Price, false);
+        this.executeOrderFill(
+          internal,
+          qty,
+          side === 'Buy' ? quote.ask1Price : quote.bid1Price,
+          false,
+          quote.markPrice
+        );
       }
     }
 

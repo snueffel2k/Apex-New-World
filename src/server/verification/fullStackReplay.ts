@@ -1,5 +1,5 @@
 import { DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
-import { normalizeBybitSymbol } from '../../shared/universe.ts';
+import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../../shared/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { BybitV5Client } from '../execution/bybitV5Client.ts';
 import { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';
@@ -14,8 +14,23 @@ import type {
   SleeveId,
   SleevePerfStats,
 } from '../../shared/types.ts';
-import { BybitV5DigitalTwin, type BybitV5DigitalTwinOptions } from './bybitV5DigitalTwin.ts';
+import {
+  BybitV5DigitalTwin,
+  type BybitV5DigitalTwinOptions,
+  type TwinDelistingEvent,
+  type TwinFundingIntervalPoint,
+} from './bybitV5DigitalTwin.ts';
 import { FormalInvariantOracle, type InvariantViolation } from './invariantOracle.ts';
+import {
+  COST_PRESETS,
+  type CostPresetId,
+  createTwinFeeRateResolver,
+  decomposeReplayPositions,
+  type FourWayRSummary,
+  type TradeFourWayR,
+} from '../research/costModel.ts';
+import { formatUtcMonthKey } from '../research/pitUniverse.ts';
+import { deriveCausalFundingIntervalMin } from '../research/researchPitStore.ts';
 
 export function buildCausal4hBarsFrom1h(bars1h: readonly OhlcvBar[]): OhlcvBar[] {
   const buckets = new Map<number, OhlcvBar[]>();
@@ -54,9 +69,21 @@ export function buildCausal4hBarsFrom1h(bars1h: readonly OhlcvBar[]): OhlcvBar[]
 
 export interface FullStackReplayOptions {
   symbols: readonly string[];
+  /** Optional causal PIT universe resolver returning eligible symbols for new scans at `tsMs`. */
+  pitUniverseResolver?: (tsMs: number) => readonly string[];
+  /** Optional monthly PIT universe map keyed by UTC `'YYYY-MM'` (fallback when no resolver passed). */
+  activeSymbolsByMonth?: ReadonlyMap<string, readonly string[]>;
   bars1hBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>;
   bars4hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>;
   fundingBySymbol?: ReadonlyMap<string, ReadonlyMap<number, number>>;
+  /** Optional explicit causal fundingIntervalMin timeline overrides keyed by settlement tsMs. */
+  fundingIntervalBySymbol?: ReadonlyMap<string, ReadonlyMap<number, number>>;
+  /** Optional contract delisting deliveryTime timestamps (ms) for native settlement. */
+  deliveryTimeBySymbol?: ReadonlyMap<string, number>;
+  delistingSlippageBps?: number;
+  delistingFeeRate?: number;
+  exitOnlyWick?: boolean;
+  slippagePreset?: CostPresetId;
   instruments?: ReadonlyMap<string, BybitInstrumentSpec>;
   macroEvents?: readonly MacroEventEntry[];
   startMs: number;
@@ -74,6 +101,7 @@ export interface FullStackReplayResult {
   mode: RuntimeConfig['executionMode'];
   entryOrderType: RuntimeConfig['entryOrderType'];
   chandelierMode: RuntimeConfig['chandelierMode'];
+  slippagePreset?: CostPresetId;
   initialEquityUsd: number;
   finalEquityUsd: number;
   netPnlUsd: number;
@@ -90,6 +118,10 @@ export interface FullStackReplayResult {
   walletDbDriftUsd: number;
   violations: InvariantViolation[];
   closedPositions: PositionRecord[];
+  delistingEvents: TwinDelistingEvent[];
+  unslippedExitPriceByPosId?: Record<string, number>;
+  fourWayTrades?: TradeFourWayR[];
+  fourWayR?: FourWayRSummary;
   sleeveStats?: Record<SleeveId, SleevePerfStats>;
 }
 
@@ -109,6 +141,91 @@ function binarySearchBarAtOrBefore(bars: readonly OhlcvBar[], openTimeMs: number
   return ans;
 }
 
+let pitUniverseScopeTail: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes temporary scoping of `APEX_V7_UNIVERSE` to the active causal PIT symbols
+ * during research replays so `computeCausalBreadthSnapshot`, `computeCausalMarketVolRatio`,
+ * and `scanXsecLeaderV7` evaluate the exact PIT Top-40 universe without modifying prod files
+ * (`GATE_PROD_UNTOUCHED`). Always restores the original array in `finally`.
+ */
+async function withPitUniverseScope<T>(
+  activeSymbols: readonly string[],
+  fn: () => Promise<T>
+): Promise<T> {
+  const prevTail = pitUniverseScopeTail;
+  let release!: () => void;
+  pitUniverseScopeTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prevTail;
+  const mutableUniverse = APEX_V7_UNIVERSE as string[];
+  const saved = [...mutableUniverse];
+  try {
+    mutableUniverse.splice(0, mutableUniverse.length, ...activeSymbols);
+    return await fn();
+  } finally {
+    mutableUniverse.splice(0, mutableUniverse.length, ...saved);
+    release();
+  }
+}
+
+export interface ParityGateResult {
+  tradeDiffs: number;
+  equityDriftUsd: number;
+  ok: boolean;
+  gate: 'PASS' | 'FAIL';
+  reason: string | null;
+}
+
+/**
+ * Compares two `runFullStackReplay` outputs for exact bit-parity.
+ * Fail-closed: NEVER returns `PASS` when either run has `closedPositions.length === 0`
+ * (prevents trivial `0 == 0` false-positive parity locks).
+ */
+export function evaluateParityGate(
+  a: Pick<FullStackReplayResult, 'closedPositions' | 'finalEquityUsd' | 'violations'>,
+  b: Pick<FullStackReplayResult, 'closedPositions' | 'finalEquityUsd' | 'violations'>,
+  pitScheduleHash?: string | null
+): ParityGateResult {
+  let tradeDiffs = Math.abs(a.closedPositions.length - b.closedPositions.length);
+  const len = Math.min(a.closedPositions.length, b.closedPositions.length);
+  for (let i = 0; i < len; i++) {
+    const pa = a.closedPositions[i];
+    const pb = b.closedPositions[i];
+    if (
+      pa.symbol !== pb.symbol ||
+      pa.side !== pb.side ||
+      pa.openedAtMs !== pb.openedAtMs ||
+      pa.closedAtMs !== pb.closedAtMs ||
+      Math.abs((pa.realisedPnlUsd ?? 0) - (pb.realisedPnlUsd ?? 0)) > 1e-6 ||
+      Math.abs((pa.trueR ?? 0) - (pb.trueR ?? 0)) > 1e-6
+    ) {
+      tradeDiffs += 1;
+    }
+  }
+  const equityDriftUsd = Number(Math.abs(a.finalEquityUsd - b.finalEquityUsd).toFixed(6));
+  const hasTrades = a.closedPositions.length > 0 && b.closedPositions.length > 0;
+  const hasSchedule = Boolean(pitScheduleHash);
+  const hasViolations = a.violations.length > 0 || b.violations.length > 0;
+
+  let reason: string | null = null;
+  if (!hasTrades) reason = 'ZERO_TRADES';
+  else if (tradeDiffs !== 0) reason = `TRADE_DIFFS:${tradeDiffs}`;
+  else if (equityDriftUsd !== 0) reason = `EQUITY_DRIFT:${equityDriftUsd}`;
+  else if (hasViolations) reason = `ORACLE_VIOLATIONS:${a.violations.length}/${b.violations.length}`;
+  else if (!hasSchedule) reason = 'MISSING_PIT_SCHEDULE_HASH';
+
+  const ok = hasTrades && tradeDiffs === 0 && equityDriftUsd === 0 && !hasViolations;
+  return {
+    tradeDiffs,
+    equityDriftUsd,
+    ok,
+    gate: ok && hasSchedule ? 'PASS' : 'FAIL',
+    reason,
+  };
+}
+
 /**
  * Full-Stack Time-Machine Replay Runner.
  *
@@ -121,9 +238,29 @@ export async function runFullStackReplay(
 ): Promise<FullStackReplayResult> {
   const initialEquityUsd = opts.initialEquityUsd ?? 10_000;
   const symbols = opts.symbols.map(normalizeBybitSymbol);
-  const lastPriceWickBps = opts.lastPriceWickBps ?? 0;
+  const presetCal = opts.slippagePreset ? COST_PRESETS[opts.slippagePreset].twinCalibration : undefined;
+  const presetFeeResolver = opts.slippagePreset
+    ? createTwinFeeRateResolver(opts.slippagePreset)
+    : undefined;
+  const lastPriceWickBps = opts.lastPriceWickBps ?? presetCal?.lastPriceWickBps ?? 0;
+  const exitOnlyWick = opts.exitOnlyWick ?? presetCal?.exitOnlyWick;
 
   const twin = new BybitV5DigitalTwin({
+    ...(presetCal
+      ? {
+          makerFeeRate: presetCal.makerFeeRate,
+          takerFeeRate: presetCal.takerFeeRate,
+          marketSlippageBps: presetCal.marketSlippageBps,
+          exitStopSlippageBps: presetCal.exitStopSlippageBps,
+          postOnlyQueueCrossBps: presetCal.postOnlyQueueCrossBps,
+          spreadBps: presetCal.spreadBps,
+          ...(presetFeeResolver ? { feeRateResolver: presetFeeResolver } : {}),
+        }
+      : {}),
+    ...(opts.delistingSlippageBps !== undefined
+      ? { delistingSlippageBps: opts.delistingSlippageBps }
+      : {}),
+    ...(opts.delistingFeeRate !== undefined ? { delistingFeeRate: opts.delistingFeeRate } : {}),
     ...opts.twinOptions,
     initialEquityUsd,
     nowMs: opts.startMs,
@@ -234,22 +371,59 @@ export async function runFullStackReplay(
   const alignedStart = Math.ceil(opts.startMs / ONE_HOUR_MS) * ONE_HOUR_MS;
   const alignedEnd = Math.floor(opts.endMs / ONE_HOUR_MS) * ONE_HOUR_MS;
 
-  // Track latest causal funding rate per symbol (default +1.0 bp = 0.0001) across the replay timeline
+  // Track latest causal funding rate & interval per symbol (default +1.0 bp = 0.0001, 480m) across the replay timeline
   const lastFundingBySymbol = new Map<string, number>();
+  const lastIntervalMinBySymbol = new Map<string, number>();
+  const delistedSet = new Set<string>();
+  const deliveryMap = new Map<string, number>();
+  if (opts.deliveryTimeBySymbol) {
+    for (const [k, v] of opts.deliveryTimeBySymbol.entries()) {
+      if (Number.isFinite(v) && v > 0) deliveryMap.set(normalizeBybitSymbol(k), v);
+    }
+  }
+
   for (const sym of symbols) {
     let seedRate = 0.0001;
+    let seedIntervalMin = opts.instruments?.get(sym)?.fundingIntervalMin ?? 480;
+    const derivedIntervalPoints: TwinFundingIntervalPoint[] = [];
+
     const symFunding = opts.fundingBySymbol?.get(sym);
     if (symFunding) {
-      let bestTs = -Infinity;
-      for (const [ts, rate] of symFunding.entries()) {
-        if (ts <= alignedStart && ts > bestTs && Number.isFinite(rate)) {
-          bestTs = ts;
+      const sortedEntries = Array.from(symFunding.entries())
+        .filter(([ts, rate]) => Number.isFinite(ts) && Number.isFinite(rate))
+        .sort((a, b) => a[0] - b[0]);
+      for (let i = 0; i < sortedEntries.length; i++) {
+        const [ts, rate] = sortedEntries[i];
+        if (i > 0) {
+          const dtMin = deriveCausalFundingIntervalMin(ts - sortedEntries[i - 1][0]);
+          if (dtMin !== null) {
+            derivedIntervalPoints.push({ tsMs: ts, intervalMin: dtMin });
+            if (ts <= alignedStart) seedIntervalMin = dtMin;
+          }
+        }
+        if (ts <= alignedStart) {
           seedRate = rate;
         }
       }
     }
+
+    const explicitIntervals = opts.fundingIntervalBySymbol?.get(sym);
+    if (explicitIntervals && explicitIntervals.size > 0) {
+      const explicitPts = Array.from(explicitIntervals.entries())
+        .filter(([ts, mins]) => Number.isFinite(ts) && Number.isFinite(mins) && mins > 0)
+        .sort((a, b) => a[0] - b[0])
+        .map(([ts, mins]) => ({ tsMs: ts, intervalMin: mins }));
+      twin.setFundingIntervalHistory(sym, explicitPts);
+      for (const pt of explicitPts) {
+        if (pt.tsMs <= alignedStart) seedIntervalMin = pt.intervalMin;
+      }
+    } else if (derivedIntervalPoints.length > 0) {
+      twin.setFundingIntervalHistory(sym, derivedIntervalPoints);
+    }
+
     lastFundingBySymbol.set(sym, seedRate);
-    twin.setFundingRate(sym, seedRate);
+    lastIntervalMinBySymbol.set(sym, seedIntervalMin);
+    twin.setFundingRate(sym, seedRate, seedIntervalMin);
   }
 
   try {
@@ -259,27 +433,65 @@ export async function runFullStackReplay(
       // 1. Set exact hour-boundary quotes from the just-closed (hourOpenMs - 1h) bar's close
       const prevBarOpenMs = hourOpenMs - ONE_HOUR_MS;
       for (const sym of symbols) {
+        if (delistedSet.has(sym)) continue;
         const prevBar = barIndexMap1h.get(sym)?.get(prevBarOpenMs);
         const curBar = barIndexMap1h.get(sym)?.get(hourOpenMs);
         const refPrice = prevBar?.close ?? curBar?.open;
         if (refPrice !== undefined && refPrice > 0) {
           twin.setPriceQuote(sym, refPrice, refPrice);
         }
+
+        // 1b. Native deliveryTime delisting settlement (before funding/reconcile/scan on or after deliveryTime)
+        const deliveryMs = deliveryMap.get(sym);
+        if (deliveryMs !== undefined && hourOpenMs >= deliveryMs) {
+          delistedSet.add(sym);
+          const envScopeDelist =
+            config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+          if (config.executionMode === 'AUTO_LIVE') {
+            twin.delistSymbol(sym, {
+              tsMs: hourOpenMs,
+              settlementPrice: refPrice,
+              slippageBps: opts.delistingSlippageBps,
+              feeRate: opts.delistingFeeRate,
+            });
+          }
+          for (const ord of store.getPendingOrders(config.executionMode, envScopeDelist)) {
+            if (normalizeBybitSymbol(ord.symbol) === sym) {
+              store.updateOrderStatus({
+                orderLinkId: ord.orderLinkId,
+                status: 'CANCELLED',
+                updatedAtMs: hourOpenMs,
+                cancelReason: 'CONTRACT_DELISTED',
+              });
+            }
+          }
+        }
       }
 
-      // 2. Causally sync ticker fundingRate on Digital Twin for ALL symbols (even when flat!)
-      //    and apply real 8h funding settlements on open live positions at hour boundary
+      // 2. Causally sync ticker fundingRate & fundingIntervalHour on Digital Twin for ALL active symbols
+      //    and apply real historical funding settlements on open live positions at hour boundary
       for (const sym of symbols) {
+        if (delistedSet.has(sym)) continue;
+        const explicitIv = opts.fundingIntervalBySymbol?.get(sym)?.get(hourOpenMs);
+        if (explicitIv !== undefined && Number.isFinite(explicitIv) && explicitIv > 0) {
+          lastIntervalMinBySymbol.set(sym, explicitIv);
+        }
         const hourRate = opts.fundingBySymbol?.get(sym)?.get(hourOpenMs);
+        const causalIv =
+          explicitIv ??
+          twin.resolveFundingIntervalMin(sym, hourOpenMs) ??
+          lastIntervalMinBySymbol.get(sym) ??
+          480;
+        lastIntervalMinBySymbol.set(sym, causalIv);
         if (hourRate !== undefined && Number.isFinite(hourRate)) {
           lastFundingBySymbol.set(sym, hourRate);
-          twin.setFundingRate(sym, hourRate);
+          twin.setFundingRate(sym, hourRate, causalIv);
           if (config.executionMode === 'AUTO_LIVE' && twin.positions.has(sym) && hourRate !== 0) {
             twin.applyFundingRate(sym, hourRate, hourOpenMs);
           }
         } else {
           const currentRate = lastFundingBySymbol.get(sym) ?? 0.0001;
-          twin.setFundingRate(sym, currentRate);
+          twin.setFundingRate(sym, currentRate, causalIv);
         }
       }
 
@@ -300,14 +512,34 @@ export async function runFullStackReplay(
       }
 
       // 4. At XX:00:05 UTC: Run the actual production Hourly Scan Cycle!
-      //    Ensure S4B rebalance UTC hour always runs when s4bEnabled even if activeSignalHours is specified.
+      //    Apply causal PIT universe rotation (monthly Top-40/50 + >=180d first-candle maturity)
+      //    strictly to new scans/entries; already open positions continue to be reconciled & exited.
+      const nonDelistedSet = new Set<string>(
+        delistedSet.size > 0 ? symbols.filter((s) => !delistedSet.has(s)) : symbols
+      );
+      let activeSymbols: string[];
+      if (opts.pitUniverseResolver) {
+        const resolved = opts.pitUniverseResolver(hourOpenMs);
+        activeSymbols = Array.from(new Set(resolved.map(normalizeBybitSymbol))).filter((s) =>
+          nonDelistedSet.has(s)
+        );
+      } else if (opts.activeSymbolsByMonth) {
+        const monthKey = formatUtcMonthKey(hourOpenMs);
+        const monthly = opts.activeSymbolsByMonth.get(monthKey) ?? [];
+        activeSymbols = Array.from(new Set(monthly.map(normalizeBybitSymbol))).filter((s) =>
+          nonDelistedSet.has(s)
+        );
+      } else {
+        activeSymbols = Array.from(nonDelistedSet);
+      }
       const isS4bRebalanceHour =
         config.s4bEnabled &&
         new Date(hourOpenMs).getUTCHours() === config.s4bRebalanceUtcHour;
       const shouldRunScan =
-        !opts.activeSignalHours ||
-        opts.activeSignalHours.has(hourOpenMs) ||
-        isS4bRebalanceHour;
+        activeSymbols.length > 0 &&
+        (!opts.activeSignalHours ||
+          opts.activeSignalHours.has(hourOpenMs) ||
+          isS4bRebalanceHour);
       if (shouldRunScan) {
         twin.nowMs = hourOpenMs + 5_000;
         let direct1h: Map<string, readonly OhlcvBar[]> | undefined;
@@ -315,7 +547,7 @@ export async function runFullStackReplay(
         if (opts.passBarsDirectlyToScan) {
           direct1h = new Map();
           direct4h = new Map();
-          for (const sym of symbols) {
+          for (const sym of activeSymbols) {
             const a1 = sorted1hMap.get(sym);
             if (a1 && a1.length > 0) {
               const idx1 = binarySearchBarAtOrBefore(a1, prevBarOpenMs);
@@ -329,16 +561,21 @@ export async function runFullStackReplay(
           }
         }
 
-        const scanRes = await engine.runHourlyScanCycle({
-          nowMs: twin.nowMs,
-          symbols,
-          bars1hBySymbol: direct1h,
-          bars4hBySymbol: direct4h,
-          macroEvents: opts.macroEvents,
-          instrumentOverrides: opts.instruments,
-          klineRollRetryDelayMs: 0,
-          postOnlyVerifyDelayMs: 0,
-        });
+        const runScan = () =>
+          engine.runHourlyScanCycle({
+            nowMs: twin.nowMs,
+            symbols: activeSymbols,
+            bars1hBySymbol: direct1h,
+            bars4hBySymbol: direct4h,
+            macroEvents: opts.macroEvents,
+            instrumentOverrides: opts.instruments,
+            klineRollRetryDelayMs: 0,
+            postOnlyVerifyDelayMs: 0,
+          });
+        const usePitScope = Boolean(opts.pitUniverseResolver || opts.activeSymbolsByMonth);
+        const scanRes = usePitScope
+          ? await withPitUniverseScope(activeSymbols, runScan)
+          : await runScan();
 
         // 5. If IOC_LIMIT filled immediately at XX:00:05, run immediate post-scan reconcile at XX:00:15
         if (config.executionMode === 'AUTO_LIVE' && scanRes.ordersPlaced.length > 0) {
@@ -416,11 +653,13 @@ export async function runFullStackReplay(
       if (activeIntrabar.size > 0) {
         if (config.executionMode === 'AUTO_LIVE') {
           for (const sym of activeIntrabar) {
+            if (delistedSet.has(sym)) continue;
             const curBar = barIndexMap1h.get(sym)?.get(hourOpenMs);
             if (curBar) {
               twin.stepSymbolBar(sym, curBar, {
                 lastPriceWickBps,
                 endTimeMs: hourOpenMs + 35 * 60_000,
+                ...(exitOnlyWick !== undefined ? { exitOnlyWick } : {}),
               });
             }
           }
@@ -579,11 +818,53 @@ export async function runFullStackReplay(
     const fillRatePct =
       fillDenom > 0 ? Number(((orderStats.filled / fillDenom) * 100).toFixed(1)) : null;
     const sleeveStats = store.getSleevePerfStats(config.executionMode, envScope);
+    const activePreset: CostPresetId = opts.slippagePreset ?? 'PHASE1A_0BP_PARITY';
+    const nativeFeesBooked = Boolean(COST_PRESETS[activePreset].twinCalibration.useNativeTierFeeResolver);
+
+    // Match each closed SQLite position 1:1 against Twin closedPnlHistory to extract exact unslipped exit reference
+    const unslippedExitPriceByPosId: Record<string, number> = {};
+    if (config.executionMode === 'AUTO_LIVE' && twin.closedPnlHistory.length > 0) {
+      const usedIdx = new Set<number>();
+      for (const pos of closedPositions) {
+        if (pos.exitPrice === null || pos.exitPrice <= 0) continue;
+        const posSym = normalizeBybitSymbol(pos.symbol);
+        const closedAt = pos.closedAtMs ?? Number.POSITIVE_INFINITY;
+        let bestIdx = -1;
+        let bestScore = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < twin.closedPnlHistory.length; i++) {
+          if (usedIdx.has(i)) continue;
+          const rec = twin.closedPnlHistory[i];
+          if (rec.symbol !== posSym) continue;
+          if (rec.updatedTime < pos.openedAtMs - 1_000 || rec.updatedTime > closedAt + 60_000) continue;
+          const pxErr = Math.abs(rec.avgExitPrice - pos.exitPrice) / pos.exitPrice;
+          if (pxErr > 0.01) continue;
+          const dtErr = Math.abs(rec.updatedTime - closedAt) / 1_000;
+          const score = pxErr * 10_000 + dtErr;
+          if (score < bestScore) {
+            bestScore = score;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) {
+          usedIdx.add(bestIdx);
+          const unslipped = twin.closedPnlHistory[bestIdx].unslippedExitPrice;
+          if (typeof unslipped === 'number' && Number.isFinite(unslipped) && unslipped > 0) {
+            unslippedExitPriceByPosId[pos.id] = unslipped;
+          }
+        }
+      }
+    }
+
+    const decomp = decomposeReplayPositions(closedPositions, activePreset, {
+      unslippedExitPriceByPosId,
+      nativeFeesBooked,
+    });
 
     return {
       mode: config.executionMode,
       entryOrderType: config.entryOrderType,
       chandelierMode: config.chandelierMode,
+      slippagePreset: activePreset,
       initialEquityUsd,
       finalEquityUsd,
       netPnlUsd: finalEquityUsd - initialEquityUsd,
@@ -600,6 +881,10 @@ export async function runFullStackReplay(
       walletDbDriftUsd,
       violations: [...oracle.violations],
       closedPositions,
+      delistingEvents: [...twin.delistingEvents],
+      unslippedExitPriceByPosId,
+      fourWayTrades: decomp.trades,
+      fourWayR: decomp.summary,
       sleeveStats,
     };
   } finally {
