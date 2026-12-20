@@ -44,6 +44,12 @@
 - **Bug-zu-Test-Gesetz:** Jeder gefundene Bug (z. B. `LTCUSDT` Limit-Fill vor Post-Close-Invalidation) erhält sofort einen deterministischen Regressionstest in `tests/`.
 - **Multi-Theme UI-Parität:** Neue UI-Elemente müssen in allen Dark-Themes und im hellen **`Paper`-Theme** (`src/styles/themes.css`) kontraststark lesbar sein; Chart-Wechsel setzen `rightPriceScale.autoScale = true` zurück.
 
+### Betrieb, Security & Bybit-Accounting-Grenzfälle
+- **Runtime & Auth:** Node `>= 22.18`, Docker-Bindung strikt `127.0.0.1:3000:3000` (`USER node`), Owner-PIN + TOTP 2FA (`ownerPinAuth.ts`, `npm run totp:setup`), CSRF/Rate-Limiter, IPv4-TLS (`family: 4`) für Bybit & `ntfy.sh`.
+- **Bybit-V5-Accounting:** Bijective `claimedClosedPnlIds`, `cumExecQty <= 0` Guard, `65s` Settlement-Grace, `7d`-Chunking, Fehlercodes `110007`/`110017`/`110059`/`110072`.
+- **Zusätzliche CLIs:** `npm run verify:preflight -- --require-keys` (VPS-Probe vor `AUTO_LIVE`), `npm run report:weekly`.
+- **Legacy-Vorfilter gesperrt:** Keine E1-Timeframes `30m/2h/4h`, kein `S9 OI-Flush`, keine alten v2.0-Vorfilter (`RVOL > 1.65`, `ER20 > 0.45`, `WT1 < -42`, `RangePos30`).
+
 ---
 
 ## 3. Pflicht-Verifikation vor jedem Push & Deploy
