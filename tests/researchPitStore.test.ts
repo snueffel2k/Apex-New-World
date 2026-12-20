@@ -144,6 +144,13 @@ test('Ticket 2 Paket 1: Closed funding pagination strictly omits startTime and u
 test('Ticket 2 Paket 1: singleOpenInterest Factor-2 guard rejects mixed-unit ratios & NULLs and builds deterministic coverage + manifest hashes', async () => {
   assert.equal(validateSingleOpenInterestFactor2('500', '1000').ok, true);
   assert.equal(validateSingleOpenInterestFactor2('500', '999.999').ok, true);
+  assert.equal(validateSingleOpenInterestFactor2('0', '0.00000000').ok, true, '0/0 listing-start OI bar must pass');
+  assert.equal(validateSingleOpenInterestFactor2('0', '0.00000000').unitRatio, null, '0/0 OI bar must not divide by zero');
+  assert.equal(validateSingleOpenInterestFactor2('500', '0').ok, false, '>0/0 asymmetric zero OI must fail');
+  assert.equal(validateSingleOpenInterestFactor2('0', '1000').ok, false, '0/>0 asymmetric zero OI must fail');
+  assert.equal(validateSingleOpenInterestFactor2('500', null).ok, false, 'NULL openInterest must fail');
+  assert.equal(validateSingleOpenInterestFactor2('NaN', '0').ok, false, 'NaN singleOpenInterest must fail');
+  assert.equal(validateSingleOpenInterestFactor2('-1', '-2').ok, false, 'negative OI must fail');
   assert.equal(validateSingleOpenInterestFactor2('500', '500').ok, false, '1x vs 1x ratio=1.0 must fail Factor-2 guard');
   assert.equal(validateSingleOpenInterestFactor2('500', '2000').ok, false, 'ratio=4.0 must fail Factor-2 guard');
   assert.equal(validateSingleOpenInterestFactor2(null, '1000').ok, false, 'NULL singleOpenInterest must fail');
@@ -171,6 +178,28 @@ test('Ticket 2 Paket 1: singleOpenInterest Factor-2 guard rejects mixed-unit rat
 
   const store = new ResearchPitStore(':memory:');
   try {
+    assert.throws(() =>
+      store.upsertOiRows([
+        {
+          symbol: 'BTCUSDT',
+          interval: '4h',
+          tsMs: baseTs,
+          singleOi: 100,
+          rawOpenInterest: 0,
+          unitRatio: null,
+        },
+      ])
+    );
+    store.upsertOiRows([
+      {
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        tsMs: baseTs - FOUR_HOUR_MS_PIT,
+        singleOi: 0,
+        rawOpenInterest: 0,
+        unitRatio: null,
+      },
+    ]);
     assert.throws(() =>
       store.upsertOiRows([
         {

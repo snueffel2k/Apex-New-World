@@ -76,6 +76,11 @@ function parseFiniteNum(raw: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function parseNonNegativeNum(raw: unknown): number | null {
+  const n = parseFiniteNum(raw);
+  return n !== null && n >= 0 ? n : null;
+}
+
 function parseTimestampMs(raw: unknown): number | null {
   const n = parsePositiveNum(raw);
   return n !== null ? Math.trunc(n) : null;
@@ -94,21 +99,32 @@ export interface Factor2CheckResult {
 
 /**
  * Enforces Ticket 1/2 Base-Coin OI unit contract:
- * - `singleOpenInterest` must be finite and > 0 (never NULL or zero).
- * - When `openInterest` (double-sided 2x) is present, `openInterest / singleOpenInterest`
- *   must lie tightly around `2.0` (`[1.95, 2.05]`), preventing mixed-unit corruption.
+ * - Allows `singleOpenInterest === 0 && openInterest === 0` as a valid 0-OI bar (e.g. listing-start bar)
+ *   without division by zero.
+ * - Fails closed for missing/NaN/negative values, asymmetric zeros (`>0` vs `0`), and
+ *   `openInterest / singleOpenInterest` outside `[1.95, 2.05]` when `singleOpenInterest > 0`.
  */
 export function validateSingleOpenInterestFactor2(
   singleOiRaw: unknown,
   doubleOiRaw: unknown
 ): Factor2CheckResult {
-  const singleOi = parsePositiveNum(singleOiRaw);
+  const singleOi = parseNonNegativeNum(singleOiRaw);
   if (singleOi === null) {
     return { ok: false, unitRatio: null, reason: 'MISSING_OR_INVALID_SINGLE_OI' };
   }
-  const doubleOi = parsePositiveNum(doubleOiRaw);
+  const doubleOi = parseNonNegativeNum(doubleOiRaw);
   if (doubleOi === null) {
+    return { ok: false, unitRatio: null, reason: 'MISSING_OR_INVALID_DOUBLE_OI' };
+  }
+  if (singleOi === 0 && doubleOi === 0) {
     return { ok: true, unitRatio: null, reason: null };
+  }
+  if (singleOi === 0 || doubleOi === 0) {
+    return {
+      ok: false,
+      unitRatio: null,
+      reason: `ASYMMETRIC_ZERO_OI_SINGLE_${singleOi}_DOUBLE_${doubleOi}`,
+    };
   }
   const ratio = doubleOi / singleOi;
   if (!Number.isFinite(ratio) || ratio < 1.95 || ratio > 2.05) {
@@ -433,7 +449,7 @@ export class BybitPublicPitClient {
           interval,
           tsMs,
           singleOi: Number(item.singleOpenInterest),
-          rawOpenInterest: parsePositiveNum(item.openInterest),
+          rawOpenInterest: parseNonNegativeNum(item.openInterest),
           unitRatio: check.unitRatio,
         });
       }

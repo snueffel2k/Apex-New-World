@@ -406,10 +406,16 @@ export class ResearchPitStore {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       for (const r of rows) {
-        if (!Number.isFinite(r.singleOi) || r.singleOi <= 0) {
-          throw new Error(`Refusing non-positive single_oi for ${r.symbol} @ ${r.tsMs}`);
+        if (!Number.isFinite(r.singleOi) || r.singleOi < 0) {
+          throw new Error(`Refusing negative/non-finite single_oi for ${r.symbol} @ ${r.tsMs}`);
         }
-        if (r.unitRatio !== null && (r.unitRatio < 1.95 || r.unitRatio > 2.05)) {
+        if (r.singleOi === 0) {
+          if (r.rawOpenInterest !== 0 || r.unitRatio !== null) {
+            throw new Error(`Refusing asymmetric zero OI for ${r.symbol} @ ${r.tsMs}`);
+          }
+        } else if (r.rawOpenInterest === 0) {
+          throw new Error(`Refusing asymmetric zero OI for ${r.symbol} @ ${r.tsMs}`);
+        } else if (r.unitRatio !== null && (r.unitRatio < 1.95 || r.unitRatio > 2.05)) {
           throw new Error(
             `Refusing OI unit_ratio=${r.unitRatio} outside [1.95, 2.05] for ${r.symbol} @ ${r.tsMs}`
           );

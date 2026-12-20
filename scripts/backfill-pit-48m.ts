@@ -254,7 +254,8 @@ async function main(): Promise<void> {
       const d1StartMs = Math.min(startMs - 250 * DAY_MS, Date.UTC(2019, 0, 1));
       const h1WarmupStartMs = startMs - 60 * DAY_MS;
 
-      for (const meta of chosen) {
+      for (let idx = 0; idx < chosen.length; idx++) {
+        const meta = chosen[idx];
         const symEndMs = meta.deliveryTimeMs ? Math.min(endMs, meta.deliveryTimeMs) : endMs;
         if (!values['only-oi']) {
           const d1Bars = await client.fetchKlinesRange(meta.symbol, '1D', d1StartMs, symEndMs);
@@ -288,6 +289,12 @@ async function main(): Promise<void> {
           );
           factor2RejectCount += oi1h.factor2RejectCount;
           store.upsertOiRows(oi1h.rows);
+        }
+
+        const done = idx + 1;
+        if (done % 10 === 0 || done === chosen.length) {
+          const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+          console.log(`[${done}/${chosen.length}] ${meta.symbol} (${meta.status}) elapsed=${elapsed}s`);
         }
       }
     }
