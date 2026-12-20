@@ -78,6 +78,8 @@ export interface TwinClosedPnlRecord {
   createdTime: number;
   updatedTime: number;
   visibleAtMs: number;
+  /** Exact reference price before exit spread/slippage for symmetric 4-way R decomposition. */
+  unslippedExitPrice?: number;
 }
 
 export interface TwinFundingRecord {
@@ -123,6 +125,8 @@ export interface BybitV5DigitalTwinOptions {
   closedPnlSettlementDelayMs?: number;
   makerFeeRate?: number;
   takerFeeRate?: number;
+  /** Optional per-symbol fee/all-in leg cost rate resolver (overrides makerFeeRate/takerFeeRate). */
+  feeRateResolver?: (symbol: string, isMaker: boolean) => number;
   marketSlippageBps?: number;
   exitStopSlippageBps?: number;
   postOnlyQueueCrossBps?: number;
@@ -189,6 +193,7 @@ export class BybitV5DigitalTwin {
   public closedPnlSettlementDelayMs: number;
   public makerFeeRate: number;
   public takerFeeRate: number;
+  public feeRateResolver?: (symbol: string, isMaker: boolean) => number;
   public marketSlippageBps: number;
   public exitStopSlippageBps: number;
   public postOnlyQueueCrossBps: number;
@@ -234,6 +239,7 @@ export class BybitV5DigitalTwin {
     this.closedPnlSettlementDelayMs = opts.closedPnlSettlementDelayMs ?? 0;
     this.makerFeeRate = opts.makerFeeRate ?? 0.0002;
     this.takerFeeRate = opts.takerFeeRate ?? 0.00055;
+    this.feeRateResolver = opts.feeRateResolver;
     this.marketSlippageBps = opts.marketSlippageBps ?? 5;
     this.exitStopSlippageBps = opts.exitStopSlippageBps ?? 5;
     this.postOnlyQueueCrossBps = opts.postOnlyQueueCrossBps ?? 3;
@@ -340,6 +346,14 @@ export class BybitV5DigitalTwin {
     return created;
   }
 
+  public resolveFeeRate(symbol: string, isMaker: boolean): number {
+    if (this.feeRateResolver) {
+      const rate = this.feeRateResolver(normalizeBybitSymbol(symbol), isMaker);
+      if (Number.isFinite(rate) && rate >= 0) return rate;
+    }
+    return isMaker ? this.makerFeeRate : this.takerFeeRate;
+  }
+
   public computeAccountMetrics(): {
     walletBalanceUsd: number;
     unrealisedPnlUsd: number;
@@ -358,7 +372,7 @@ export class BybitV5DigitalTwin {
           : (pos.avgPrice - pos.markPrice) * pos.size;
       unrealisedPnlUsd += upnl;
       const notional = pos.avgPrice * pos.size;
-      const closeFeeReserve = notional * this.takerFeeRate;
+      const closeFeeReserve = notional * this.resolveFeeRate(pos.symbol, false);
       totalPositionImUsd += notional / Math.max(1, pos.leverage) + closeFeeReserve;
     }
 
@@ -369,7 +383,7 @@ export class BybitV5DigitalTwin {
       if (ord.leavesQty <= 0) continue;
       const lev = this.leverageBySymbol.get(ord.symbol) ?? 10;
       const notional = ord.price * ord.leavesQty;
-      totalOrderImUsd += notional / Math.max(1, lev) + notional * this.takerFeeRate;
+      totalOrderImUsd += notional / Math.max(1, lev) + notional * this.resolveFeeRate(ord.symbol, false);
     }
 
     const totalEquityUsd = this.walletBalanceUsd + unrealisedPnlUsd;
@@ -520,7 +534,8 @@ export class BybitV5DigitalTwin {
         settlementPrice,
         `sys_delist_${norm}_${this.seq++}`,
         explicitCloseFeeUsd,
-        'Settle'
+        'Settle',
+        rawMarkPrice
       );
     }
 
@@ -666,7 +681,15 @@ export class BybitV5DigitalTwin {
             ? baseTriggerPrice * (1 - slipFrac)
             : baseTriggerPrice * (1 + slipFrac);
         const exitPrice = roundStep(Math.max(tick, rawExit), tick);
-        this.closePositionInternal(pos, pos.size, exitPrice, `sys_sl_exec_${this.seq++}`);
+        this.closePositionInternal(
+          pos,
+          pos.size,
+          exitPrice,
+          `sys_sl_exec_${this.seq++}`,
+          undefined,
+          'Trade',
+          baseTriggerPrice
+        );
         return;
       }
     }
@@ -695,7 +718,15 @@ export class BybitV5DigitalTwin {
               ? baseTriggerPrice * (1 - slipFrac)
               : baseTriggerPrice * (1 + slipFrac);
           const exitPrice = roundStep(Math.max(tick, rawExit), tick);
-          this.closePositionInternal(pos, pos.size, exitPrice, `sys_ts_exec_${this.seq++}`);
+          this.closePositionInternal(
+            pos,
+            pos.size,
+            exitPrice,
+            `sys_ts_exec_${this.seq++}`,
+            undefined,
+            'Trade',
+            baseTriggerPrice
+          );
           return;
         }
       }
@@ -724,7 +755,8 @@ export class BybitV5DigitalTwin {
     ord: TwinInternalOrder,
     fillQty: number,
     fillPrice: number,
-    isMaker: boolean
+    isMaker: boolean,
+    unslippedPrice?: number
   ): void {
     const prevCum = ord.cumExecQty;
     const newCum = Number((prevCum + fillQty).toFixed(10));
@@ -736,14 +768,22 @@ export class BybitV5DigitalTwin {
     ord.orderStatus = ord.leavesQty > 1e-9 ? 'PartiallyFilled' : 'Filled';
     ord.updatedTime = this.nowMs;
 
-    const feeRate = isMaker ? this.makerFeeRate : this.takerFeeRate;
+    const feeRate = this.resolveFeeRate(ord.symbol, isMaker);
     const execFeeUsd = Number((fillPrice * fillQty * feeRate).toFixed(6));
 
     const existingPos = this.positions.get(ord.symbol);
     if (ord.reduceOnly || (existingPos && existingPos.side !== ord.side)) {
       if (existingPos && existingPos.size > 0) {
         const closedQty = Math.min(existingPos.size, fillQty);
-        this.closePositionInternal(existingPos, closedQty, fillPrice, ord.orderId, execFeeUsd);
+        this.closePositionInternal(
+          existingPos,
+          closedQty,
+          fillPrice,
+          ord.orderId,
+          execFeeUsd,
+          'Trade',
+          unslippedPrice
+        );
       }
       return;
     }
@@ -802,7 +842,8 @@ export class BybitV5DigitalTwin {
     exitPrice: number,
     closeOrderId: string,
     explicitCloseFeeUsd?: number,
-    execType = 'Trade'
+    execType = 'Trade',
+    unslippedExitPrice?: number
   ): void {
     const actualCloseQty = Math.min(pos.size, closeQty);
     if (actualCloseQty <= 0) return;
@@ -811,7 +852,8 @@ export class BybitV5DigitalTwin {
     const proratedOpenFee = Number((pos.openFeeRemainingUsd * fraction).toFixed(6));
     const proratedFunding = Number((pos.accumulatedFundingUsd * fraction).toFixed(6));
     const closeFee =
-      explicitCloseFeeUsd ?? Number((exitPrice * actualCloseQty * this.takerFeeRate).toFixed(6));
+      explicitCloseFeeUsd ??
+      Number((exitPrice * actualCloseQty * this.resolveFeeRate(pos.symbol, false)).toFixed(6));
 
     const grossPnl =
       pos.side === 'Buy'
@@ -846,6 +888,7 @@ export class BybitV5DigitalTwin {
       createdTime: this.nowMs,
       updatedTime: this.nowMs,
       visibleAtMs: this.nowMs + this.closedPnlSettlementDelayMs,
+      unslippedExitPrice: unslippedExitPrice ?? exitPrice,
     });
 
     pos.size = Math.max(0, Number((pos.size - actualCloseQty).toFixed(10)));
@@ -1552,7 +1595,7 @@ export class BybitV5DigitalTwin {
     // Free Isolated Margin validation (110007)
     if (!reduceOnly && !closeOnTrigger) {
       const lev = this.leverageBySymbol.get(sym) ?? 10;
-      const requiredIm = notional / Math.max(1, lev) + notional * this.takerFeeRate;
+      const requiredIm = notional / Math.max(1, lev) + notional * this.resolveFeeRate(sym, false);
       const metrics = this.computeAccountMetrics();
       if (requiredIm > metrics.freeIsolatedBalanceUsd + 1e-6) {
         return this.reply(
@@ -1619,7 +1662,7 @@ export class BybitV5DigitalTwin {
           }
         }
       }
-      this.executeOrderFill(internal, fillQty, execPrice, false);
+      this.executeOrderFill(internal, fillQty, execPrice, false, quote.markPrice);
       // Market orders are IOC on Bybit V5: unfilled remainder is cancelled immediately!
       if (internal.leavesQty > 1e-9) {
         internal.orderStatus = 'Cancelled';
@@ -1643,7 +1686,7 @@ export class BybitV5DigitalTwin {
       );
       const marketable = side === 'Buy' ? price >= mktExec - 1e-12 : price <= mktExec + 1e-12;
       if (marketable) {
-        this.executeOrderFill(internal, qty, mktExec, false);
+        this.executeOrderFill(internal, qty, mktExec, false, quote.markPrice);
       } else {
         internal.orderStatus = 'Cancelled';
         internal.leavesQty = 0;
@@ -1654,7 +1697,13 @@ export class BybitV5DigitalTwin {
       // GTC Limit: if marketable right now, fill as taker; else rest on book
       const marketable = side === 'Buy' ? price >= quote.ask1Price - 1e-12 : price <= quote.bid1Price + 1e-12;
       if (marketable) {
-        this.executeOrderFill(internal, qty, side === 'Buy' ? quote.ask1Price : quote.bid1Price, false);
+        this.executeOrderFill(
+          internal,
+          qty,
+          side === 'Buy' ? quote.ask1Price : quote.bid1Price,
+          false,
+          quote.markPrice
+        );
       }
     }
 

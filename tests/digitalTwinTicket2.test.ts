@@ -240,3 +240,293 @@ test('Ticket 2 Paket 2 & 5: FullStackReplay exitOnlyWick, delisting, and 2x mani
   assert.equal(r1.finalEquityUsd, r2.finalEquityUsd, '2x identical runs must be bit-exact');
   assert.ok(r1.fourWayR && r1.fourWayR.maxConservationErr < 1e-9);
 });
+
+test('Ticket 2 Nachpatch 1 (Option A): Native symbol-tier VIP-0 costs in Digital Twin deduct exact RT bps with 0 spread/slip double-counting and symmetric 4-way R', async () => {
+  const { COST_PRESETS, createTwinFeeRateResolver, decomposePosition4WayR } = await import(
+    '../src/server/research/costModel.ts'
+  );
+
+  // Verify all 3 VIP-0 presets disable Twin spread & slippage (no double counting!)
+  for (const preset of ['C1_VIP0_BASE', 'C1_VIP0_STRESS', 'C2_POST_CASCADE'] as const) {
+    const cal = COST_PRESETS[preset].twinCalibration;
+    assert.equal(cal.useNativeTierFeeResolver, true);
+    assert.equal(cal.spreadBps, 0, `${preset} must set spreadBps=0`);
+    assert.equal(cal.marketSlippageBps, 0, `${preset} must set marketSlippageBps=0`);
+    assert.equal(cal.exitStopSlippageBps, 0, `${preset} must set exitStopSlippageBps=0`);
+    assert.equal(cal.postOnlyQueueCrossBps, 2, `${preset} keeps touch-only queueCross check`);
+  }
+  // PHASE1A_0BP_PARITY must remain 100% unchanged
+  const p1a = COST_PRESETS.PHASE1A_0BP_PARITY.twinCalibration;
+  assert.equal(p1a.useNativeTierFeeResolver, false);
+  assert.equal(p1a.makerFeeRate, 0.0002);
+  assert.equal(p1a.takerFeeRate, 0.00055);
+  assert.equal(p1a.marketSlippageBps, 5);
+  assert.equal(p1a.exitStopSlippageBps, 4);
+  assert.equal(p1a.spreadBps, 2);
+
+  // Verify exact wallet deduction for BTC (12.5bp), ETH (15.0bp), LINK (24.0bp) on flat $1,000 round-trip
+  const cases: Array<{ symbol: string; expectedFeeUsd: number }> = [
+    { symbol: 'BTCUSDT', expectedFeeUsd: 1.25 },
+    { symbol: 'ETHUSDT', expectedFeeUsd: 1.5 },
+    { symbol: 'LINKUSDT', expectedFeeUsd: 2.4 },
+  ];
+
+  const t0 = Date.UTC(2026, 8, 1, 0, 0, 0);
+  for (const c of cases) {
+    const twin = new BybitV5DigitalTwin({
+      initialEquityUsd: 1_000,
+      nowMs: t0,
+      spreadBps: 0,
+      marketSlippageBps: 0,
+      exitStopSlippageBps: 0,
+      postOnlyQueueCrossBps: 2,
+      feeRateResolver: createTwinFeeRateResolver('C1_VIP0_BASE'),
+      instruments: new Map([
+        [
+          c.symbol,
+          {
+            symbol: c.symbol,
+            minQty: 0.001,
+            qtyStep: 0.001,
+            tickSize: 0.01,
+            minNotionalUsd: 5,
+            maxLeverage: 10,
+          },
+        ],
+      ]),
+    });
+    twin.setPriceQuote(c.symbol, 100);
+    // Verify spread is truly 0
+    const q = twin.quotes.get(c.symbol)!;
+    assert.ok(q.ask1Price - q.bid1Price <= 0.01 + 1e-9, 'spreadBps=0 should keep BBO tight');
+
+    const client = new BybitV5Client({
+      apiKey: twin.apiKey,
+      apiSecret: twin.apiSecret,
+      environment: 'DEMO',
+      transport: twin.createTransport(),
+      nowFn: () => twin.nowMs,
+      retryDelayMs: 0,
+    });
+    // Place PostOnly BUY at 100.00, qty=10 ($1,000 notional) -> fill via touch at 99.97 (2bp cross)
+    // Fill price MUST stay exact 100.00 (postOnlyQueueCrossBps must NOT alter fill price!)
+    await client.placePostOnlyLimitOrder({
+      symbol: c.symbol,
+      side: 'Buy',
+      qty: '10',
+      price: '100.00',
+      orderLinkId: `v7-opt-a-${c.symbol}`,
+      stopLoss: '90.00',
+    });
+    twin.stepPriceTick(c.symbol, 99.97, 99.97, 99.97);
+    const openPos = twin.positions.get(c.symbol);
+    assert.ok(openPos, `Expected open position on ${c.symbol}`);
+    assert.equal(openPos.avgPrice, 100, 'postOnlyQueueCrossBps must NOT alter fill price');
+    assert.ok(
+      Math.abs(openPos.openFeeRemainingUsd - c.expectedFeeUsd / 2) < 1e-5,
+      `Expected entry fee=${c.expectedFeeUsd / 2} on ${c.symbol}, got ${openPos.openFeeRemainingUsd}`
+    );
+
+    // Close at exact 100.00 via StopLoss (slip=0) -> total wallet drop == exact RT fee!
+    twin.setPriceQuote(c.symbol, 100);
+    await client.placeMarketReduceOnlyOrder({
+      symbol: c.symbol,
+      side: 'Sell',
+      qty: '10',
+      orderLinkId: `v7-opt-a-exit-${c.symbol}`,
+    });
+    const rec = twin.closedPnlHistory[twin.closedPnlHistory.length - 1];
+    assert.equal(rec.avgExitPrice, 100, 'Exit fill must have 0 spread/slippage under Option A');
+    assert.ok(
+      Math.abs(1_000 - twin.walletBalanceUsd - c.expectedFeeUsd) < 1e-4,
+      `Expected wallet drop=${c.expectedFeeUsd} USD on ${c.symbol}, got ${1_000 - twin.walletBalanceUsd}`
+    );
+    assert.ok(Math.abs(rec.closedPnl - -c.expectedFeeUsd) < 1e-4);
+  }
+
+  // Verify symmetric 4-way R decomposition: PHASE1A (slipped exit) vs C1_VIP0_BASE (unslipped exit)
+  // Both report identical gross_price_R = +1.00R for pure price move 100 -> 105 (risk = 50, qty = 10)
+  const p1aTrade = decomposePosition4WayR(
+    {
+      id: 'pos-p1a',
+      symbol: 'LINKUSDT',
+      side: 'LONG',
+      qty: 10,
+      entryPrice: 100,
+      exitPrice: 104.958, // 4bp exit stop slip below 105.00
+      riskUsd: 50,
+      feesUsd: 0.777,
+      fundingUsd: -0.1,
+      closeReason: 'STOP_LOSS',
+    },
+    'PHASE1A_0BP_PARITY',
+    { unslippedExitPrice: 105.0 }
+  );
+  const vip0Trade = decomposePosition4WayR(
+    {
+      id: 'pos-vip0',
+      symbol: 'LINKUSDT',
+      side: 'LONG',
+      qty: 10,
+      entryPrice: 100,
+      exitPrice: 105.0,
+      riskUsd: 50,
+      feesUsd: 2.46, // natively booked in Twin (12bp entry + 12bp exit)
+      fundingUsd: -0.1,
+      closeReason: 'STOP_LOSS',
+    },
+    'C1_VIP0_BASE',
+    { unslippedExitPrice: 105.0, nativeFeesBooked: true }
+  );
+  assert.ok(Math.abs(p1aTrade.gross_price_R - 1.0) < 1e-9);
+  assert.ok(Math.abs(vip0Trade.gross_price_R - 1.0) < 1e-9);
+  assert.ok(
+    Math.abs(p1aTrade.fee_slippage_R - (-(0.777 + 0.42) / 50)) < 1e-9,
+    'PHASE1A must move realized exit slippage cleanly into fee_slippage_R'
+  );
+  assert.ok(
+    Math.abs(vip0Trade.net_true_R - ((50 - 2.46 - 0.1) / 50)) < 1e-9,
+    'C1_VIP0_BASE with nativeFeesBooked=true must NOT double-subtract VIP-0 fees'
+  );
+});
+
+test('Ticket 2 Nachpatch 2: Causal PIT rotation blocks entries on immature/out-of-universe symbols while keeping already-open positions managed until exit', async () => {
+  const { ResearchPitStore, DAY_MS } = await import('../src/server/research/researchPitStore.ts');
+  const { buildMonthlyPitUniverseSchedule, resolvePitUniverseForTs } = await import(
+    '../src/server/research/pitUniverse.ts'
+  );
+
+  // 1. Verify buildMonthlyPitUniverseSchedule enforces 180d first-candle maturity across month rotation
+  const store = new ResearchPitStore(':memory:');
+  try {
+    const aug1 = Date.UTC(2026, 7, 1, 0, 0, 0);
+    const sep1 = Date.UTC(2026, 8, 1, 0, 0, 0);
+    store.upsertInstruments([
+      {
+        symbol: 'BTCUSDT',
+        contractType: 'LinearPerpetual',
+        quoteCoin: 'USDT',
+        status: 'Trading',
+        launchTimeMs: Date.UTC(2018, 0, 1),
+        deliveryTimeMs: null,
+        fundingIntervalMin: 480,
+        minQty: 0.001,
+        qtyStep: 0.001,
+        tickSize: 0.1,
+        minNotionalUsd: 5,
+        maxLeverage: 50,
+        isPreListing: false,
+      },
+      {
+        symbol: 'NEWCOINUSDT',
+        contractType: 'LinearPerpetual',
+        quoteCoin: 'USDT',
+        status: 'Trading',
+        launchTimeMs: Date.UTC(2018, 0, 1), // fake legacy sentinel!
+        deliveryTimeMs: null,
+        fundingIntervalMin: 480,
+        minQty: 1,
+        qtyStep: 1,
+        tickSize: 0.001,
+        minNotionalUsd: 5,
+        maxLeverage: 20,
+        isPreListing: false,
+      },
+    ]);
+    const seedDaily = (sym: string, startMs: number, endMs: number, turnover: number) => {
+      const bars = [];
+      for (let ts = startMs; ts <= endMs; ts += DAY_MS) {
+        bars.push({ open_time: ts, open: 10, high: 10.5, low: 9.5, close: 10, volume: 1000, turnover });
+      }
+      store.upsertKlines(sym, '1D', bars);
+    };
+    seedDaily('BTCUSDT', aug1 - 240 * DAY_MS, sep1, 500_000_000);
+    // NEWCOIN has only 160d on Aug 1 (immature -> excluded!), and 191d on Sep 1 (mature -> included!)
+    seedDaily('NEWCOINUSDT', aug1 - 160 * DAY_MS, sep1, 300_000_000);
+
+    const schedule = buildMonthlyPitUniverseSchedule(store, {
+      startMs: aug1,
+      endMs: sep1,
+      minMaturityDays: 180,
+      enterTopN: 40,
+    });
+    assert.deepEqual(resolvePitUniverseForTs(schedule, aug1 + DAY_MS), ['BTCUSDT']);
+    assert.deepEqual(resolvePitUniverseForTs(schedule, sep1 + DAY_MS), ['BTCUSDT', 'NEWCOINUSDT']);
+    assert.equal(schedule.scheduleHash.length, 64);
+  } finally {
+    store.close();
+  }
+
+  // 2. Verify runFullStackReplay blocks entries on rotated-out coins & keeps open positions alive until exit
+  const symbols = [...MAJ10_SYMBOLS];
+  const baseOpenMs = Date.UTC(2026, 6, 25, 0, 0, 0);
+  const startMs = baseOpenMs + 680 * ONE_HOUR_MS; // 2026-08-22T08:00Z (~10 eligible days in August)
+  const month2Ms = Date.UTC(2026, 8, 1, 0, 0, 0); // 2026-09-01T00:00Z
+  const totalBars = 1_020;
+  const endMs = baseOpenMs + (totalBars - 2) * ONE_HOUR_MS; // ~2026-09-05T10:00Z
+  const bars1hBySymbol = new Map<string, OhlcvBar[]>();
+
+  symbols.forEach((sym, symIdx) => {
+    const bars: OhlcvBar[] = [];
+    let p = 100 + symIdx * 20;
+    for (let i = 0; i < totalBars; i++) {
+      const cyc = (i + symIdx * 3) % 72;
+      let r = 0.0045;
+      if (cyc >= 14 && cyc <= 15) r = -0.003;
+      else if (cyc >= 24 && cyc <= 26) r = -0.0075;
+      else if (cyc === 27 || cyc === 28) r = 0.009;
+      else if (cyc >= 54 && cyc <= 57) r = -0.017;
+      const open = p;
+      const close = Math.max(5, open * (1 + r));
+      bars.push({
+        open_time: baseOpenMs + i * ONE_HOUR_MS,
+        open: Number(open.toFixed(4)),
+        high: Number((Math.max(open, close) * 1.003).toFixed(4)),
+        low: Number((Math.min(open, close) * 0.997).toFixed(4)),
+        close: Number(close.toFixed(4)),
+        volume: 100_000,
+      });
+      p = close;
+    }
+    bars1hBySymbol.set(sym, bars);
+  });
+
+  // In August, ALL 10 MAJ10 symbols are eligible. On Sep 1, rotate ALL symbols OUT (empty scan list).
+  const activeSymbolsByMonth = new Map<string, string[]>([
+    ['2026-08', [...symbols]],
+    ['2026-09', []],
+  ]);
+
+  const res = await runFullStackReplay({
+    symbols,
+    activeSymbolsByMonth,
+    bars1hBySymbol,
+    startMs,
+    endMs,
+    initialEquityUsd: 700,
+    exitOnlyWick: true,
+    slippagePreset: 'C1_VIP0_BASE',
+    passBarsDirectlyToScan: true,
+    configOverrides: {
+      executionMode: 'AUTO_LIVE',
+      breadthMode: 'MAJ10_50PCT',
+      entryOrderType: 'POST_ONLY',
+      chandelierMode: 'BAR_1H_MARK',
+      riskPct: 0.5,
+      inverseVolEnabled: false,
+      cppiMode: 'OFF',
+      maxSameDir: 3,
+    },
+  });
+
+  assert.equal(res.violations.length, 0, '0 invariant violations expected during PIT rotation');
+  assert.ok(res.walletDbDriftUsd <= 0.005, 'Wallet conservation must hold under Option A native fees');
+  assert.ok(res.totalTrades >= 1, 'Expected at least 1 trade opened during eligible August window');
+  for (const pos of res.closedPositions) {
+    assert.ok(
+      pos.openedAtMs < month2Ms,
+      `Rotated-out symbol ${pos.symbol} MUST NOT open new entries in September (opened at ${new Date(pos.openedAtMs).toISOString()})`
+    );
+  }
+  assert.ok(res.fourWayR && res.fourWayR.maxConservationErr < 1e-9);
+});

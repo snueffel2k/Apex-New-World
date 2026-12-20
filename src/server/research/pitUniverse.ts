@@ -149,6 +149,107 @@ export function buildCausalPitUniverse(
   };
 }
 
+export interface PitMonthlyScheduleEntry {
+  monthKey: string;
+  asOfMs: number;
+  symbols: string[];
+}
+
+export interface PitMonthlySchedule {
+  months: PitMonthlyScheduleEntry[];
+  byMonthKey: Map<string, string[]>;
+  allSymbols: string[];
+  scheduleHash: string;
+}
+
+export function formatUtcMonthKey(tsMs: number): string {
+  const d = new Date(tsMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+/**
+ * Builds a strictly causal monthly Top-40/50 hysteresis PIT schedule over `[startMs, endMs]`.
+ * Each month boundary `YYYY-MM-01T00:00:00Z` evaluates maturity (`>= minMaturityDays` from
+ * earliest closed `1D`/`1h` kline) and `medianTurnoverDays` strictly using data closed `<= asOfMs`.
+ */
+export function buildMonthlyPitUniverseSchedule(
+  store: ResearchPitStore,
+  opts: {
+    startMs: number;
+    endMs: number;
+    minMaturityDays?: number;
+    medianTurnoverDays?: number;
+    enterTopN?: number;
+    exitKeepTopN?: number;
+  }
+): PitMonthlySchedule {
+  const startDate = new Date(opts.startMs);
+  let curY = startDate.getUTCFullYear();
+  let curM = startDate.getUTCMonth();
+
+  const endDate = new Date(opts.endMs);
+  const endMonthMs = Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), 1, 0, 0, 0);
+
+  const months: PitMonthlyScheduleEntry[] = [];
+  const byMonthKey = new Map<string, string[]>();
+  const allSymbolsSet = new Set<string>();
+  let prevUniverse: string[] = [];
+
+  while (true) {
+    const asOfMs = Date.UTC(curY, curM, 1, 0, 0, 0);
+    if (asOfMs > endMonthMs) break;
+
+    const snap = buildCausalPitUniverse(store, {
+      asOfMs,
+      minMaturityDays: opts.minMaturityDays ?? 180,
+      medianTurnoverDays: opts.medianTurnoverDays ?? 180,
+      enterTopN: opts.enterTopN ?? 40,
+      exitKeepTopN: opts.exitKeepTopN ?? 50,
+      prevUniverse,
+    });
+    const monthKey = formatUtcMonthKey(asOfMs);
+    months.push({ monthKey, asOfMs, symbols: snap.symbols });
+    byMonthKey.set(monthKey, snap.symbols);
+    for (const s of snap.symbols) allSymbolsSet.add(s);
+    prevUniverse = snap.symbols;
+
+    curM += 1;
+    if (curM >= 12) {
+      curM = 0;
+      curY += 1;
+    }
+  }
+
+  const scheduleHash = sha256Hex(JSON.stringify(months));
+  return {
+    months,
+    byMonthKey,
+    allSymbols: Array.from(allSymbolsSet).sort((a, b) => a.localeCompare(b)),
+    scheduleHash,
+  };
+}
+
+/**
+ * Resolves the active PIT universe for a given timestamp strictly causally
+ * (uses the exact month entry if present, otherwise the latest month boundary `<= tsMs`).
+ */
+export function resolvePitUniverseForTs(
+  schedule: Pick<PitMonthlySchedule, 'months' | 'byMonthKey'>,
+  tsMs: number
+): string[] {
+  const key = formatUtcMonthKey(tsMs);
+  const exact = schedule.byMonthKey.get(key);
+  if (exact) return exact;
+  let chosen: string[] = [];
+  for (const m of schedule.months) {
+    if (m.asOfMs <= tsMs) chosen = m.symbols;
+    else break;
+  }
+  return chosen;
+}
+
 export interface BenchmarkManifestSpecEntry {
   symbol: string;
   tickSize: number;
@@ -167,7 +268,9 @@ export interface BenchmarkManifest {
   end_ms: number;
   universe_hash: string;
   specs_hash: string;
+  pit_schedule_hash?: string;
   universe: string[];
+  monthly_schedule?: PitMonthlyScheduleEntry[];
   specs: BenchmarkManifestSpecEntry[];
 }
 
@@ -181,6 +284,7 @@ export function buildVersionedManifest(params: {
   endMs: number;
   universe: readonly string[];
   instruments: readonly (PitInstrumentMeta | BybitInstrumentSpec)[];
+  monthlySchedule?: readonly PitMonthlyScheduleEntry[];
   createdAtMs?: number;
 }): { manifest: BenchmarkManifest; stored: StoredPitManifest } {
   const sortedUniverse = Array.from(new Set(params.universe.map(normalizeBybitSymbol))).sort((a, b) =>
@@ -211,7 +315,12 @@ export function buildVersionedManifest(params: {
 
   const universeHash = sha256Hex(JSON.stringify(sortedUniverse));
   const specsHash = sha256Hex(JSON.stringify(specs));
-  const snapshotId = `${params.snapshotIdPrefix}_${universeHash.slice(0, 8)}_${specsHash.slice(0, 8)}`;
+  const scheduleHash = params.monthlySchedule
+    ? sha256Hex(JSON.stringify(params.monthlySchedule))
+    : undefined;
+  const snapshotId = scheduleHash
+    ? `${params.snapshotIdPrefix}_${universeHash.slice(0, 8)}_${specsHash.slice(0, 8)}_${scheduleHash.slice(0, 8)}`
+    : `${params.snapshotIdPrefix}_${universeHash.slice(0, 8)}_${specsHash.slice(0, 8)}`;
   const createdAtMs = params.createdAtMs ?? Date.now();
 
   const manifest: BenchmarkManifest = {
@@ -221,7 +330,9 @@ export function buildVersionedManifest(params: {
     end_ms: params.endMs,
     universe_hash: universeHash,
     specs_hash: specsHash,
+    ...(scheduleHash ? { pit_schedule_hash: scheduleHash } : {}),
     universe: sortedUniverse,
+    ...(params.monthlySchedule ? { monthly_schedule: [...params.monthlySchedule] } : {}),
     specs,
   };
 

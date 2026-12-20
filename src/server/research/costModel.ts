@@ -12,6 +12,8 @@ export type CostTierId = 'BTC' | 'ETH_SOL' | 'ALT_TOP15_45';
 export interface TwinExecutionPreset {
   makerFeeRate: number;
   takerFeeRate: number;
+  /** True when the preset injects symbol-tier all-in RT cost natively into Digital Twin legs (50% RT each leg). */
+  useNativeTierFeeResolver: boolean;
   marketSlippageBps: number;
   exitStopSlippageBps: number;
   postOnlyQueueCrossBps: number;
@@ -23,11 +25,19 @@ export interface TwinExecutionPreset {
 export interface CostPresetSpec {
   id: CostPresetId;
   description: string;
-  /** Round-trip total fee+slippage bps per tier (no MNT API discount), or null for exact Twin parity. */
+  /** Round-trip total fee+slippage bps per tier (no MNT API discount), or null for exact Phase-1A Twin parity. */
   roundTripBpsByTier: Record<CostTierId, number> | null;
   twinCalibration: TwinExecutionPreset;
 }
 
+/**
+ * Option A (no 0-fee compounding, no spread double-counting):
+ * - `PHASE1A_0BP_PARITY` stays 100% unchanged for exact baseline parity.
+ * - Tiered VIP-0 all-in presets (`C1_VIP0_BASE`, `C1_VIP0_STRESS`, `C2_POST_CASCADE`) set
+ *   `spreadBps: 0`, `marketSlippageBps: 0`, `exitStopSlippageBps: 0` and charge 50% of the
+ *   symbol-tier RT bps natively on EACH leg (entry + exit) inside `BybitV5DigitalTwin`.
+ *   `postOnlyQueueCrossBps` only gates the fill touch condition and never alters the fill price.
+ */
 export const COST_PRESETS: Record<CostPresetId, CostPresetSpec> = {
   PHASE1A_0BP_PARITY: {
     id: 'PHASE1A_0BP_PARITY',
@@ -37,6 +47,7 @@ export const COST_PRESETS: Record<CostPresetId, CostPresetSpec> = {
     twinCalibration: {
       makerFeeRate: 0.0002,
       takerFeeRate: 0.00055,
+      useNativeTierFeeResolver: false,
       marketSlippageBps: 5,
       exitStopSlippageBps: 4,
       postOnlyQueueCrossBps: 2,
@@ -47,57 +58,63 @@ export const COST_PRESETS: Record<CostPresetId, CostPresetSpec> = {
   },
   C1_VIP0_BASE: {
     id: 'C1_VIP0_BASE',
-    description: 'VIP-0 baseline round-trip cost matrix (BTC 12.5 / ETH-SOL 15.0 / Alts 24.0 bps)',
+    description:
+      'VIP-0 baseline all-in round-trip cost matrix applied natively in Twin (BTC 12.5 / ETH-SOL 15.0 / Alts 24.0 bps; spread=0, slip=0)',
     roundTripBpsByTier: {
       BTC: 12.5,
       ETH_SOL: 15.0,
       ALT_TOP15_45: 24.0,
     },
     twinCalibration: {
-      makerFeeRate: 0,
-      takerFeeRate: 0,
+      makerFeeRate: 0.0012,
+      takerFeeRate: 0.0012,
+      useNativeTierFeeResolver: true,
       marketSlippageBps: 0,
       exitStopSlippageBps: 0,
       postOnlyQueueCrossBps: 2,
-      spreadBps: 2,
+      spreadBps: 0,
       lastPriceWickBps: 0,
       exitOnlyWick: true,
     },
   },
   C1_VIP0_STRESS: {
     id: 'C1_VIP0_STRESS',
-    description: 'VIP-0 stress round-trip cost matrix (BTC 15.0 / ETH-SOL 20.0 / Alts 30.0 bps)',
+    description:
+      'VIP-0 stress all-in round-trip cost matrix applied natively in Twin (BTC 15.0 / ETH-SOL 20.0 / Alts 30.0 bps; spread=0, slip=0)',
     roundTripBpsByTier: {
       BTC: 15.0,
       ETH_SOL: 20.0,
       ALT_TOP15_45: 30.0,
     },
     twinCalibration: {
-      makerFeeRate: 0,
-      takerFeeRate: 0,
+      makerFeeRate: 0.0015,
+      takerFeeRate: 0.0015,
+      useNativeTierFeeResolver: true,
       marketSlippageBps: 0,
       exitStopSlippageBps: 0,
       postOnlyQueueCrossBps: 2,
-      spreadBps: 2,
+      spreadBps: 0,
       lastPriceWickBps: 0,
       exitOnlyWick: true,
     },
   },
   C2_POST_CASCADE: {
     id: 'C2_POST_CASCADE',
-    description: 'VIP-0 post-cascade cost matrix (BTC 16.0 / ETH-SOL 22.0 / Alts 40.0 bps)',
+    description:
+      'VIP-0 post-cascade all-in round-trip cost matrix applied natively in Twin (BTC 16.0 / ETH-SOL 22.0 / Alts 40.0 bps; spread=0, slip=0)',
     roundTripBpsByTier: {
       BTC: 16.0,
       ETH_SOL: 22.0,
       ALT_TOP15_45: 40.0,
     },
     twinCalibration: {
-      makerFeeRate: 0,
-      takerFeeRate: 0,
+      makerFeeRate: 0.002,
+      takerFeeRate: 0.002,
+      useNativeTierFeeResolver: true,
       marketSlippageBps: 0,
       exitStopSlippageBps: 0,
       postOnlyQueueCrossBps: 2,
-      spreadBps: 2,
+      spreadBps: 0,
       lastPriceWickBps: 0,
       exitOnlyWick: true,
     },
@@ -151,6 +168,28 @@ export function getRoundTripCostBps(presetId: CostPresetId, symbol: string): num
   return spec.roundTripBpsByTier[classifySymbolCostTier(symbol)];
 }
 
+/**
+ * Returns the single-leg fee/cost decimal rate (50% of round-trip bps) for native Digital Twin booking.
+ * Returns `null` for `PHASE1A_0BP_PARITY` so Twin keeps its default maker/taker rates untouched.
+ */
+export function getLegCostRate(presetId: CostPresetId, symbol: string): number | null {
+  const rtBps = getRoundTripCostBps(presetId, symbol);
+  if (rtBps === null) return null;
+  return rtBps / 2 / 10_000;
+}
+
+/**
+ * Builds a Digital Twin `feeRateResolver` for native symbol-tier VIP-0 cost booking (symmetric 50% RT/leg).
+ * Returns `undefined` for `PHASE1A_0BP_PARITY`.
+ */
+export function createTwinFeeRateResolver(
+  presetId: CostPresetId
+): ((symbol: string, isMaker: boolean) => number) | undefined {
+  const spec = COST_PRESETS[presetId];
+  if (!spec.twinCalibration.useNativeTierFeeResolver) return undefined;
+  return (symbol: string) => getLegCostRate(presetId, symbol) ?? spec.twinCalibration.takerFeeRate;
+}
+
 export function assertFourWayRConservation(
   c: FourWayRComponents,
   eps = FOUR_WAY_R_CONSERVATION_EPS,
@@ -171,11 +210,23 @@ export function assertFourWayRConservation(
 
 export interface DecomposePositionOptions {
   /**
-   * When evaluating a tiered VIP-0 preset post-hoc on trades executed with non-zero Twin exit stop slippage,
-   * pass the realized stop slippage bps here so it is added back into gross price PnL before applying the full
-   * tiered RT fee+slippage cost (preventing double counting).
+   * Exact unslipped exit reference price recorded by `BybitV5DigitalTwin` (`baseTriggerPrice` / `markPrice` / `rawMarkPrice`).
+   * Moves realized exit spread/slippage cleanly out of `gross_price_R` into `fee_slippage_R` so both
+   * `PHASE1A_0BP_PARITY` and VIP-0 presets report symmetric pure price moves in `gross_price_R` and exact
+   * real Twin net PnL in `net_true_R`.
+   */
+  unslippedExitPrice?: number;
+  /**
+   * Fallback exit stop slippage bps to back out of `gross_price_R` into `fee_slippage_R` when
+   * `unslippedExitPrice` is not explicitly supplied (e.g. standalone unit tests).
    */
   removeExitStopSlippageBps?: number;
+  /**
+   * Set to `true` when decomposing trades executed in a replay where `createTwinFeeRateResolver(presetId)`
+   * ALREADY charged the tiered VIP-0 all-in costs natively on Twin wallet/feesUsd (Option A default).
+   * Prevents any post-hoc double subtraction!
+   */
+  nativeFeesBooked?: boolean;
 }
 
 export function decomposePosition4WayR(
@@ -205,32 +256,51 @@ export function decomposePosition4WayR(
 
   const tier = classifySymbolCostTier(pos.symbol);
   const tieredRtBps = getRoundTripCostBps(presetId, pos.symbol);
+  const nativeFeesBooked = opts?.nativeFeesBooked ?? false;
 
-  let effectiveExitPrice = pos.exitPrice;
-  const slipBpsToUndo = opts?.removeExitStopSlippageBps ?? 0;
-  const isStopOrMarketExit =
-    pos.closeReason !== 'END_OF_REPLAY_CLEANUP' &&
-    pos.closeReason !== 'CONTRACT_DELISTED' &&
-    slipBpsToUndo > 0;
-  if (tieredRtBps !== null && isStopOrMarketExit) {
-    const frac = slipBpsToUndo / 10_000;
-    effectiveExitPrice =
-      pos.side === 'LONG' ? pos.exitPrice / (1 - frac) : pos.exitPrice / (1 + frac);
+  // 1. Determine pure pre-friction exit reference price (symmetric across PHASE1A & VIP-0 presets)
+  let grossExitRef = pos.exitPrice;
+  if (
+    typeof opts?.unslippedExitPrice === 'number' &&
+    Number.isFinite(opts.unslippedExitPrice) &&
+    opts.unslippedExitPrice > 0
+  ) {
+    grossExitRef = opts.unslippedExitPrice;
+  } else {
+    const slipBpsToUndo = opts?.removeExitStopSlippageBps ?? 0;
+    const isStopOrMarketExit =
+      pos.closeReason !== 'END_OF_REPLAY_CLEANUP' &&
+      pos.closeReason !== 'CONTRACT_DELISTED' &&
+      slipBpsToUndo > 0;
+    if (isStopOrMarketExit) {
+      const frac = slipBpsToUndo / 10_000;
+      grossExitRef =
+        pos.side === 'LONG' ? pos.exitPrice / (1 - frac) : pos.exitPrice / (1 + frac);
+    }
   }
 
+  // Pure price PnL before friction (fees & exit slippage/spread)
   const grossPriceUsd =
     pos.side === 'LONG'
-      ? (effectiveExitPrice - pos.entryPrice) * pos.qty
-      : (pos.entryPrice - effectiveExitPrice) * pos.qty;
+      ? (grossExitRef - pos.entryPrice) * pos.qty
+      : (pos.entryPrice - grossExitRef) * pos.qty;
+
+  // Realized exit slippage/spread relative to pure pre-friction exit reference (<= 0 when adverse)
+  const exitSlippageUsd =
+    pos.side === 'LONG'
+      ? (pos.exitPrice - grossExitRef) * pos.qty
+      : (grossExitRef - pos.exitPrice) * pos.qty;
 
   let feeSlippageUsd: number;
   let rtBpsApplied: number;
-  if (tieredRtBps === null) {
-    feeSlippageUsd = -Math.abs(pos.feesUsd);
-    const avgNotional = ((pos.entryPrice + pos.exitPrice) * pos.qty) * 0.5;
-    rtBpsApplied = avgNotional > 0 ? (Math.abs(pos.feesUsd) / avgNotional) * 10_000 : 0;
+  if (tieredRtBps === null || nativeFeesBooked) {
+    // Real Twin-booked fees + exact exit slippage/spread (Option A native accounting / PHASE1A parity)
+    feeSlippageUsd = -Math.abs(pos.feesUsd) + exitSlippageUsd;
+    const avgNotional = (pos.entryPrice + grossExitRef) * pos.qty * 0.5;
+    rtBpsApplied = avgNotional > 0 ? (Math.abs(feeSlippageUsd) / avgNotional) * 10_000 : 0;
   } else {
-    const avgNotional = ((pos.entryPrice + effectiveExitPrice) * pos.qty) * 0.5;
+    // Post-hoc mode (only when caller explicitly passes un-charged 0-fee trades)
+    const avgNotional = (pos.entryPrice + grossExitRef) * pos.qty * 0.5;
     feeSlippageUsd = -(avgNotional * (tieredRtBps / 10_000));
     rtBpsApplied = tieredRtBps;
   }
@@ -319,11 +389,29 @@ export function aggregateFourWayR(
   };
 }
 
+export interface DecomposeReplayOptions extends Omit<DecomposePositionOptions, 'unslippedExitPrice'> {
+  unslippedExitPriceByPosId?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+}
+
 export function decomposeReplayPositions(
   positions: readonly PositionRecord[],
   presetId: CostPresetId,
-  opts?: DecomposePositionOptions
+  opts?: DecomposeReplayOptions
 ): { trades: TradeFourWayR[]; summary: FourWayRSummary } {
-  const trades = positions.map((p) => decomposePosition4WayR(p, presetId, opts));
+  const trades = positions.map((p) => {
+    let unslippedExitPrice: number | undefined;
+    const refMap = opts?.unslippedExitPriceByPosId;
+    if (refMap) {
+      unslippedExitPrice =
+        refMap instanceof Map
+          ? refMap.get(p.id)
+          : (refMap as Readonly<Record<string, number>>)[p.id];
+    }
+    return decomposePosition4WayR(p, presetId, {
+      unslippedExitPrice,
+      removeExitStopSlippageBps: opts?.removeExitStopSlippageBps,
+      nativeFeesBooked: opts?.nativeFeesBooked,
+    });
+  });
   return { trades, summary: aggregateFourWayR(trades, presetId) };
 }

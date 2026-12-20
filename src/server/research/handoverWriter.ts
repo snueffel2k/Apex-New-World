@@ -12,6 +12,7 @@ export interface HandoverArtifactPayload {
     pit_snapshot_id: string;
     universe_hash: string;
     specs_hash: string;
+    pit_schedule_hash?: string;
   };
   gates: Record<string, string>;
   metrics: Record<string, unknown>;

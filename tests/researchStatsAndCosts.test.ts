@@ -8,6 +8,7 @@ import {
   assertFourWayRConservation,
   classifySymbolCostTier,
   decomposePosition4WayR,
+  getLegCostRate,
   getRoundTripCostBps,
 } from '../src/server/research/costModel.ts';
 import {
@@ -31,9 +32,13 @@ test('Ticket 2 Paket 3: VIP-0 tiered cost matrix & 4-way R conservation (< 1e-9)
   assert.equal(classifySymbolCostTier('LINKUSDT'), 'ALT_TOP15_45');
 
   assert.equal(getRoundTripCostBps('PHASE1A_0BP_PARITY', 'BTCUSDT'), null);
+  assert.equal(getLegCostRate('PHASE1A_0BP_PARITY', 'BTCUSDT'), null);
   assert.equal(getRoundTripCostBps('C1_VIP0_BASE', 'BTCUSDT'), 12.5);
+  assert.equal(getLegCostRate('C1_VIP0_BASE', 'BTCUSDT'), 0.000625);
   assert.equal(getRoundTripCostBps('C1_VIP0_BASE', 'ETHUSDT'), 15.0);
+  assert.equal(getLegCostRate('C1_VIP0_BASE', 'ETHUSDT'), 0.00075);
   assert.equal(getRoundTripCostBps('C1_VIP0_BASE', 'LINKUSDT'), 24.0);
+  assert.equal(getLegCostRate('C1_VIP0_BASE', 'LINKUSDT'), 0.0012);
   assert.equal(getRoundTripCostBps('C1_VIP0_STRESS', 'BTCUSDT'), 15.0);
   assert.equal(getRoundTripCostBps('C1_VIP0_STRESS', 'SOLUSDT'), 20.0);
   assert.equal(getRoundTripCostBps('C1_VIP0_STRESS', 'AVAXUSDT'), 30.0);
@@ -60,7 +65,7 @@ test('Ticket 2 Paket 3: VIP-0 tiered cost matrix & 4-way R conservation (< 1e-9)
     'C1_VIP0_STRESS',
     'C2_POST_CASCADE',
   ] as const) {
-    const r = decomposePosition4WayR(samplePos, preset);
+    const r = decomposePosition4WayR(samplePos, preset, { nativeFeesBooked: preset !== 'PHASE1A_0BP_PARITY' });
     assert.ok(Math.abs(r.gross_price_R + r.fee_slippage_R + r.funding_R - r.net_true_R) < 1e-9);
     const agg = aggregateFourWayR([r], preset);
     assert.ok(agg.maxConservationErr < 1e-9);

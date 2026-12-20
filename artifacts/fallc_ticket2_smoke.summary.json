@@ -1,12 +1,13 @@
 {
   "run_id": "fallc_ticket2_smoke",
-  "generated_at_iso": "2026-12-18T20:23:26.217Z",
+  "generated_at_iso": "2026-12-20T09:29:39.117Z",
   "mode": "smoke",
   "multiple_testing_K": 0,
   "manifest": {
-    "pit_snapshot_id": "fallc_ticket2_smoke_533aadd9_66743b78",
+    "pit_snapshot_id": "fallc_ticket2_smoke_533aadd9_66743b78_566bc609",
     "universe_hash": "533aadd99d179eea636de5e991adbe6695ccf539ee7ef5f89fa17b9447a307c6",
-    "specs_hash": "66743b786ce897b54bbd533ebe64b3083bd5cee04732e632b76b7e8a5f5c4d9e"
+    "specs_hash": "66743b786ce897b54bbd533ebe64b3083bd5cee04732e632b76b7e8a5f5c4d9e",
+    "pit_schedule_hash": "566bc6090f628b887e2d3efcf97c16156aa200af2054f4c0af6d29c25fad7a46"
   },
   "gates": {
     "GATE_PARITY_LOCKED": "PASS",
@@ -15,15 +16,17 @@
     "GATE_ORACLE_ZERO": "PASS"
   },
   "metrics": {
-    "elapsed_sec": 9.75,
+    "elapsed_sec": 9.55,
     "baseline": "P1_H1_H2_H3_700",
     "universe_count": 10,
+    "pit_months_count": 2,
     "parity_trade_diffs": 0,
     "parity_equity_drift_usd": 0,
     "delisting_events": 1,
     "parity_final_eq_usd": 720.1102,
-    "vip0_net_implied_eq_usd": 720.0826,
+    "vip0_final_eq_usd": 720.0482,
     "wallet_db_drift_usd": 0,
+    "vip0_wallet_db_drift_usd": 0.0001,
     "hac_t": 4.5065,
     "hac_lag": 2,
     "sharpe_ann": 11.1301,
@@ -31,33 +34,33 @@
     "dsr": 0.9992,
     "boot_iters": 200,
     "boot_ci95": [
-      1.4336,
-      1.4336
+      1.4277,
+      1.4277
     ],
     "cluster_events_48h": 4,
     "cluster_n_eff_48h": 4,
-    "cluster_t_48h": 58827.826
+    "cluster_t_48h": 63710.6586
   },
   "four_way_r": {
     "PHASE1A_0BP_PARITY": {
       "n": 4,
-      "gross": 5.8607,
-      "fee_slip": -0.0769,
+      "gross": 5.9024,
+      "fee_slip": -0.1185,
       "funding": -0.0414,
       "net": 5.7424,
       "avg_net": 1.4356,
       "pf": "INF",
-      "max_err": 0
+      "max_err": 8.881784197001252e-16
     },
     "C1_VIP0_BASE": {
       "n": 4,
-      "gross": 5.9024,
-      "fee_slip": -0.1265,
-      "funding": -0.0414,
-      "net": 5.7345,
-      "avg_net": 1.4336,
+      "gross": 5.8782,
+      "fee_slip": -0.1262,
+      "funding": -0.0413,
+      "net": 5.7108,
+      "avg_net": 1.4277,
       "pf": "INF",
-      "max_err": 0
+      "max_err": 8.881784197001252e-16
     }
   },
   "correlations": {

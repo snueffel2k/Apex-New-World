@@ -24,9 +24,12 @@ import { FormalInvariantOracle, type InvariantViolation } from './invariantOracl
 import {
   COST_PRESETS,
   type CostPresetId,
+  createTwinFeeRateResolver,
   decomposeReplayPositions,
   type FourWayRSummary,
+  type TradeFourWayR,
 } from '../research/costModel.ts';
+import { formatUtcMonthKey } from '../research/pitUniverse.ts';
 import { deriveCausalFundingIntervalMin } from '../research/researchPitStore.ts';
 
 export function buildCausal4hBarsFrom1h(bars1h: readonly OhlcvBar[]): OhlcvBar[] {
@@ -66,6 +69,10 @@ export function buildCausal4hBarsFrom1h(bars1h: readonly OhlcvBar[]): OhlcvBar[]
 
 export interface FullStackReplayOptions {
   symbols: readonly string[];
+  /** Optional causal PIT universe resolver returning eligible symbols for new scans at `tsMs`. */
+  pitUniverseResolver?: (tsMs: number) => readonly string[];
+  /** Optional monthly PIT universe map keyed by UTC `'YYYY-MM'` (fallback when no resolver passed). */
+  activeSymbolsByMonth?: ReadonlyMap<string, readonly string[]>;
   bars1hBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>;
   bars4hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>;
   fundingBySymbol?: ReadonlyMap<string, ReadonlyMap<number, number>>;
@@ -112,6 +119,8 @@ export interface FullStackReplayResult {
   violations: InvariantViolation[];
   closedPositions: PositionRecord[];
   delistingEvents: TwinDelistingEvent[];
+  unslippedExitPriceByPosId?: Record<string, number>;
+  fourWayTrades?: TradeFourWayR[];
   fourWayR?: FourWayRSummary;
   sleeveStats?: Record<SleeveId, SleevePerfStats>;
 }
@@ -145,6 +154,9 @@ export async function runFullStackReplay(
   const initialEquityUsd = opts.initialEquityUsd ?? 10_000;
   const symbols = opts.symbols.map(normalizeBybitSymbol);
   const presetCal = opts.slippagePreset ? COST_PRESETS[opts.slippagePreset].twinCalibration : undefined;
+  const presetFeeResolver = opts.slippagePreset
+    ? createTwinFeeRateResolver(opts.slippagePreset)
+    : undefined;
   const lastPriceWickBps = opts.lastPriceWickBps ?? presetCal?.lastPriceWickBps ?? 0;
   const exitOnlyWick = opts.exitOnlyWick ?? presetCal?.exitOnlyWick;
 
@@ -157,6 +169,7 @@ export async function runFullStackReplay(
           exitStopSlippageBps: presetCal.exitStopSlippageBps,
           postOnlyQueueCrossBps: presetCal.postOnlyQueueCrossBps,
           spreadBps: presetCal.spreadBps,
+          ...(presetFeeResolver ? { feeRateResolver: presetFeeResolver } : {}),
         }
       : {}),
     ...(opts.delistingSlippageBps !== undefined
@@ -413,9 +426,27 @@ export async function runFullStackReplay(
         });
       }
 
-      // 4. At XX:00:05 UTC: Run the actual production Hourly Scan Cycle (excluding delisted contracts)!
-      //    Ensure S4B rebalance UTC hour always runs when s4bEnabled even if activeSignalHours is specified.
-      const activeSymbols = delistedSet.size > 0 ? symbols.filter((s) => !delistedSet.has(s)) : symbols;
+      // 4. At XX:00:05 UTC: Run the actual production Hourly Scan Cycle!
+      //    Apply causal PIT universe rotation (monthly Top-40/50 + >=180d first-candle maturity)
+      //    strictly to new scans/entries; already open positions continue to be reconciled & exited.
+      const nonDelistedSet = new Set<string>(
+        delistedSet.size > 0 ? symbols.filter((s) => !delistedSet.has(s)) : symbols
+      );
+      let activeSymbols: string[];
+      if (opts.pitUniverseResolver) {
+        const resolved = opts.pitUniverseResolver(hourOpenMs);
+        activeSymbols = Array.from(new Set(resolved.map(normalizeBybitSymbol))).filter((s) =>
+          nonDelistedSet.has(s)
+        );
+      } else if (opts.activeSymbolsByMonth) {
+        const monthKey = formatUtcMonthKey(hourOpenMs);
+        const monthly = opts.activeSymbolsByMonth.get(monthKey) ?? [];
+        activeSymbols = Array.from(new Set(monthly.map(normalizeBybitSymbol))).filter((s) =>
+          nonDelistedSet.has(s)
+        );
+      } else {
+        activeSymbols = Array.from(nonDelistedSet);
+      }
       const isS4bRebalanceHour =
         config.s4bEnabled &&
         new Date(hourOpenMs).getUTCHours() === config.s4bRebalanceUtcHour;
@@ -698,7 +729,46 @@ export async function runFullStackReplay(
       fillDenom > 0 ? Number(((orderStats.filled / fillDenom) * 100).toFixed(1)) : null;
     const sleeveStats = store.getSleevePerfStats(config.executionMode, envScope);
     const activePreset: CostPresetId = opts.slippagePreset ?? 'PHASE1A_0BP_PARITY';
-    const fourWayR = decomposeReplayPositions(closedPositions, activePreset).summary;
+    const nativeFeesBooked = Boolean(COST_PRESETS[activePreset].twinCalibration.useNativeTierFeeResolver);
+
+    // Match each closed SQLite position 1:1 against Twin closedPnlHistory to extract exact unslipped exit reference
+    const unslippedExitPriceByPosId: Record<string, number> = {};
+    if (config.executionMode === 'AUTO_LIVE' && twin.closedPnlHistory.length > 0) {
+      const usedIdx = new Set<number>();
+      for (const pos of closedPositions) {
+        if (pos.exitPrice === null || pos.exitPrice <= 0) continue;
+        const posSym = normalizeBybitSymbol(pos.symbol);
+        const closedAt = pos.closedAtMs ?? Number.POSITIVE_INFINITY;
+        let bestIdx = -1;
+        let bestScore = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < twin.closedPnlHistory.length; i++) {
+          if (usedIdx.has(i)) continue;
+          const rec = twin.closedPnlHistory[i];
+          if (rec.symbol !== posSym) continue;
+          if (rec.updatedTime < pos.openedAtMs - 1_000 || rec.updatedTime > closedAt + 60_000) continue;
+          const pxErr = Math.abs(rec.avgExitPrice - pos.exitPrice) / pos.exitPrice;
+          if (pxErr > 0.01) continue;
+          const dtErr = Math.abs(rec.updatedTime - closedAt) / 1_000;
+          const score = pxErr * 10_000 + dtErr;
+          if (score < bestScore) {
+            bestScore = score;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) {
+          usedIdx.add(bestIdx);
+          const unslipped = twin.closedPnlHistory[bestIdx].unslippedExitPrice;
+          if (typeof unslipped === 'number' && Number.isFinite(unslipped) && unslipped > 0) {
+            unslippedExitPriceByPosId[pos.id] = unslipped;
+          }
+        }
+      }
+    }
+
+    const decomp = decomposeReplayPositions(closedPositions, activePreset, {
+      unslippedExitPriceByPosId,
+      nativeFeesBooked,
+    });
 
     return {
       mode: config.executionMode,
@@ -722,7 +792,9 @@ export async function runFullStackReplay(
       violations: [...oracle.violations],
       closedPositions,
       delistingEvents: [...twin.delistingEvents],
-      fourWayR,
+      unslippedExitPriceByPosId,
+      fourWayTrades: decomp.trades,
+      fourWayR: decomp.summary,
       sleeveStats,
     };
   } finally {

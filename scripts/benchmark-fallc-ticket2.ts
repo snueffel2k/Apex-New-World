@@ -1,17 +1,19 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { parseArgs } from 'node:util';
 import type { BybitInstrumentSpec, OhlcvBar, RuntimeConfig } from '../src/shared/types.ts';
 import { MAJ10_SYMBOLS } from '../src/shared/universe.ts';
 import { ONE_HOUR_MS } from '../src/server/quant/pureSensorV7.ts';
-import {
-  COST_PRESETS,
-  decomposeReplayPositions,
-} from '../src/server/research/costModel.ts';
+import { COST_PRESETS } from '../src/server/research/costModel.ts';
 import { loadTrialRegister, writeHandoverArtifacts } from '../src/server/research/handoverWriter.ts';
 import {
+  buildMonthlyPitUniverseSchedule,
   buildVersionedManifest,
+  formatUtcMonthKey,
   instrumentsMapFromManifest,
-  isCryptoEligibleSymbol,
+  type PitMonthlySchedule,
+  resolvePitUniverseForTs,
 } from '../src/server/research/pitUniverse.ts';
 import {
   DAY_MS,
@@ -38,20 +40,23 @@ function parseDateMs(raw: string, fallback: string): number {
   return ms;
 }
 
-/**
- * Deterministic 14-day replay slice (with 680h warmup bars for E1/S4B indicators)
- * exercising MAJ10 quorum, dynamic funding intervals (480 -> 240 -> 60m),
- * and one native `deliveryTime` delisting event in `< 3s`.
- */
-function buildSmokeMarketSlice(): {
+interface LoadedBenchmarkData {
   symbols: string[];
   bars1hBySymbol: Map<string, OhlcvBar[]>;
   fundingBySymbol: Map<string, Map<number, number>>;
   deliveryTimeBySymbol: Map<string, number>;
   instruments: Map<string, BybitInstrumentSpec>;
+  pitSchedule: PitMonthlySchedule;
   startMs: number;
   endMs: number;
-} {
+}
+
+/**
+ * Deterministic 14-day replay slice (with 680h warmup bars for E1/S4B indicators)
+ * exercising MAJ10 quorum, dynamic funding intervals (480 -> 240 -> 60m),
+ * causal PIT schedule resolution, and one native `deliveryTime` delisting event in `< 10s`.
+ */
+function buildSmokeMarketSlice(): LoadedBenchmarkData {
   const symbols = [...MAJ10_SYMBOLS];
   const baseOpenMs = Date.UTC(2026, 7, 1, 0, 0, 0);
   const warmupBars = 680;
@@ -118,23 +123,43 @@ function buildSmokeMarketSlice(): {
     });
   });
 
-  return { symbols, bars1hBySymbol, fundingBySymbol, deliveryTimeBySymbol, instruments, startMs, endMs };
+  // Build deterministic monthly schedule spanning the smoke window
+  const monthKeys = Array.from(
+    new Set([formatUtcMonthKey(startMs), formatUtcMonthKey(endMs)])
+  ).sort();
+  const months = monthKeys.map((monthKey) => {
+    const [y, m] = monthKey.split('-').map(Number);
+    return {
+      monthKey,
+      asOfMs: Date.UTC(y, m - 1, 1, 0, 0, 0),
+      symbols: [...symbols].sort(),
+    };
+  });
+  const byMonthKey = new Map<string, string[]>(months.map((m) => [m.monthKey, m.symbols]));
+  const scheduleHash = crypto.createHash('sha256').update(JSON.stringify(months)).digest('hex');
+
+  return {
+    symbols,
+    bars1hBySymbol,
+    fundingBySymbol,
+    deliveryTimeBySymbol,
+    instruments,
+    pitSchedule: {
+      months,
+      byMonthKey,
+      allSymbols: [...symbols].sort(),
+      scheduleHash,
+    },
+    startMs,
+    endMs,
+  };
 }
 
 function loadFullFromPitStore(
   dbPath: string,
   startMs: number,
   endMs: number
-): {
-  symbols: string[];
-  bars1hBySymbol: Map<string, OhlcvBar[]>;
-  fundingBySymbol: Map<string, Map<number, number>>;
-  deliveryTimeBySymbol: Map<string, number>;
-  instruments: Map<string, BybitInstrumentSpec>;
-  startMs: number;
-  endMs: number;
-  rawInstruments: ReturnType<ResearchPitStore['getInstruments']>;
-} {
+): LoadedBenchmarkData {
   if (!fs.existsSync(dbPath)) {
     throw new Error(
       `Research PIT DB not found at ${dbPath}. Run scripts/backfill-pit-48m.ts first.`
@@ -142,29 +167,38 @@ function loadFullFromPitStore(
   }
   const store = new ResearchPitStore(dbPath);
   try {
+    // Strictly causal monthly PIT schedule: >= 180d first-candle maturity + 180d median turnover Top-40/50 hysteresis
+    const pitSchedule = buildMonthlyPitUniverseSchedule(store, {
+      startMs,
+      endMs,
+      minMaturityDays: 180,
+      medianTurnoverDays: 180,
+      enterTopN: 40,
+      exitKeepTopN: 50,
+    });
+    const scheduledSet = new Set<string>(pitSchedule.allSymbols);
     const rawInstruments = store.getInstruments();
-    const eligible = rawInstruments.filter(
-      (i) =>
-        isCryptoEligibleSymbol(i.symbol) &&
-        (i.deliveryTimeMs === null || i.deliveryTimeMs >= startMs)
-    );
+    const metaBySym = new Map(rawInstruments.map((i) => [i.symbol, i]));
     const warmupStart = startMs - 90 * DAY_MS;
+
     const bars1hBySymbol = new Map<string, OhlcvBar[]>();
     const fundingBySymbol = new Map<string, Map<number, number>>();
     const deliveryTimeBySymbol = new Map<string, number>();
     const instruments = new Map<string, BybitInstrumentSpec>();
     const symbols: string[] = [];
 
-    for (const meta of eligible) {
-      const bars = store.getKlines(meta.symbol, '1h', warmupStart, endMs);
+    for (const sym of Array.from(scheduledSet).sort((a, b) => a.localeCompare(b))) {
+      const meta = metaBySym.get(sym);
+      if (!meta) continue;
+      const bars = store.getKlines(sym, '1h', warmupStart, endMs);
       if (bars.length === 0) continue;
-      symbols.push(meta.symbol);
-      bars1hBySymbol.set(meta.symbol, bars);
-      fundingBySymbol.set(meta.symbol, store.getFundingMap(meta.symbol, warmupStart, endMs));
+      symbols.push(sym);
+      bars1hBySymbol.set(sym, bars);
+      fundingBySymbol.set(sym, store.getFundingMap(sym, warmupStart, endMs));
       if (meta.deliveryTimeMs !== null) {
-        deliveryTimeBySymbol.set(meta.symbol, meta.deliveryTimeMs);
+        deliveryTimeBySymbol.set(sym, meta.deliveryTimeMs);
       }
-      instruments.set(meta.symbol, {
+      instruments.set(sym, {
         symbol: meta.symbol,
         minQty: meta.minQty,
         qtyStep: meta.qtyStep,
@@ -183,9 +217,9 @@ function loadFullFromPitStore(
       fundingBySymbol,
       deliveryTimeBySymbol,
       instruments,
+      pitSchedule,
       startMs,
       endMs,
-      rawInstruments,
     };
   } finally {
     store.close();
@@ -267,8 +301,15 @@ async function main(): Promise<void> {
     endMs: data.endMs,
     universe: data.symbols,
     instruments: Array.from(data.instruments.values()),
+    monthlySchedule: data.pitSchedule.months,
   });
   const frozenInstruments = instrumentsMapFromManifest(manifest);
+
+  // Persist versioned PIT manifest (incl. full monthly schedule & pit_schedule_hash)
+  const artifactsDir = 'artifacts';
+  fs.mkdirSync(artifactsDir, { recursive: true });
+  const manifestPath = path.join(artifactsDir, `${runId}.pit_manifest.json`);
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
   // Explicit frozen P1_H1_H2_H3_700 baseline overrides (per Dok 05)
   const baselineConfig: Partial<RuntimeConfig> = {
@@ -287,6 +328,7 @@ async function main(): Promise<void> {
 
   const sharedReplayOpts = {
     symbols: manifest.universe,
+    pitUniverseResolver: (tsMs: number) => resolvePitUniverseForTs(data.pitSchedule, tsMs),
     bars1hBySymbol: data.bars1hBySymbol,
     fundingBySymbol: data.fundingBySymbol,
     deliveryTimeBySymbol: data.deliveryTimeBySymbol,
@@ -310,32 +352,35 @@ async function main(): Promise<void> {
   });
   const parity = compareBitParity(parityRun1, parityRun2);
 
-  // (b) C1_VIP0_BASE cost-matrix baseline inventory (does NOT count as a strategy trial; K remains 0)
+  // (b) C1_VIP0_BASE cost-matrix baseline inventory — Option A: tier costs booked NATIVELY in Digital Twin
+  //     (does NOT count as a strategy trial; K remains 0)
   const vip0Run = await runFullStackReplay({
     ...sharedReplayOpts,
     slippagePreset: 'C1_VIP0_BASE',
   });
 
-  const parityDecomp = decomposeReplayPositions(parityRun1.closedPositions, 'PHASE1A_0BP_PARITY');
-  const vip0Decomp = decomposeReplayPositions(vip0Run.closedPositions, 'C1_VIP0_BASE');
+  const paritySummary = parityRun1.fourWayR!;
+  const vip0Summary = vip0Run.fourWayR!;
+  const vip0Trades = vip0Run.fourWayTrades ?? [];
+  const vip0TradeByPosId = new Map(vip0Trades.map((t) => [t.positionId, t]));
 
   const midMs = data.startMs + (data.endMs - data.startMs) / 2;
   const era1R = vip0Run.closedPositions
     .filter((p) => (p.closedAtMs ?? p.openedAtMs) < midMs)
-    .map((p) => vip0Decomp.trades.find((t) => t.positionId === p.id)?.net_true_R ?? 0);
+    .map((p) => vip0TradeByPosId.get(p.id)?.net_true_R ?? 0);
   const era2R = vip0Run.closedPositions
     .filter((p) => (p.closedAtMs ?? p.openedAtMs) >= midMs)
-    .map((p) => vip0Decomp.trades.find((t) => t.positionId === p.id)?.net_true_R ?? 0);
+    .map((p) => vip0TradeByPosId.get(p.id)?.net_true_R ?? 0);
   const e1R = vip0Run.closedPositions
     .filter((p) => p.sleeve !== 'S4B_XSEC')
-    .map((p) => vip0Decomp.trades.find((t) => t.positionId === p.id)?.net_true_R ?? 0);
+    .map((p) => vip0TradeByPosId.get(p.id)?.net_true_R ?? 0);
   const s4bR = vip0Run.closedPositions
     .filter((p) => p.sleeve === 'S4B_XSEC')
-    .map((p) => vip0Decomp.trades.find((t) => t.positionId === p.id)?.net_true_R ?? 0);
+    .map((p) => vip0TradeByPosId.get(p.id)?.net_true_R ?? 0);
 
   const dailySeries = buildDailyNetSeries(
     vip0Run.closedPositions,
-    vip0Decomp.trades,
+    vip0Trades,
     data.startMs,
     data.endMs,
     700
@@ -343,19 +388,19 @@ async function main(): Promise<void> {
   const hac = computeNeweyWestHacT(dailySeries.dailyReturn);
   const psrDsr = computePsrDsr(dailySeries.dailyReturn, register.K);
   const bootstrap = runBlockBootstrapMeanR(
-    vip0Decomp.trades.map((t) => t.net_true_R),
+    vip0Trades.map((t) => t.net_true_R),
     { iterations: bootstrapIters, blockSize: 3, seed: 42 }
   );
   const cluster48 = computeEventClusteredStats(
     vip0Run.closedPositions.map((p) => ({
       entryTsMs: p.openedAtMs,
-      netR: vip0Decomp.trades.find((t) => t.positionId === p.id)?.net_true_R ?? 0,
+      netR: vip0TradeByPosId.get(p.id)?.net_true_R ?? 0,
     })),
     48
   );
   const sleeveDaily = extractSleeveDailyRSeries(
     vip0Run.closedPositions,
-    vip0Decomp.trades,
+    vip0Trades,
     data.startMs,
     data.endMs
   );
@@ -373,7 +418,7 @@ async function main(): Promise<void> {
     era2Pf: calcProfitFactorFromR(era2R),
     e1Pf: calcProfitFactorFromR(e1R),
     s4bPf: calcProfitFactorFromR(s4bR),
-    avgNetTrueR: vip0Decomp.summary.avgNetTrueR,
+    avgNetTrueR: vip0Summary.avgNetTrueR,
     mc1yProbDd25Pct: null,
   });
 
@@ -381,34 +426,36 @@ async function main(): Promise<void> {
   const round4 = (n: number): number => (Number.isFinite(n) ? Number(n.toFixed(4)) : 0);
   const pfJson = (n: number): number | 'INF' =>
     Number.isFinite(n) ? Number(n.toFixed(4)) : n > 0 ? 'INF' : 0;
-  const vip0NetImpliedEqUsd =
-    700 + vip0Decomp.trades.reduce((sum, t) => sum + t.netTrueUsd, 0);
 
   const gates: Record<string, string> = {
-    GATE_PARITY_LOCKED: parity.ok ? 'PASS' : 'FAIL',
+    GATE_PARITY_LOCKED: parity.ok && Boolean(manifest.pit_schedule_hash) ? 'PASS' : 'FAIL',
     GATE_TRIAL_REGISTER: register.K === 0 ? 'PASS' : 'FAIL',
     GATE_FOUR_WAY_R:
-      parityDecomp.summary.maxConservationErr < 1e-9 && vip0Decomp.summary.maxConservationErr < 1e-9
+      paritySummary.maxConservationErr < 1e-9 && vip0Summary.maxConservationErr < 1e-9
         ? 'PASS'
         : 'FAIL',
     GATE_ORACLE_ZERO:
-      parityRun1.violations.length === 0 && vip0Run.violations.length === 0 ? 'PASS' : 'FAIL',
+      parityRun1.violations.length === 0 &&
+      vip0Run.violations.length === 0 &&
+      vip0Run.walletDbDriftUsd <= 0.005
+        ? 'PASS'
+        : 'FAIL',
   };
 
   const briefing = [
     `# Fall-C Ticket 2 — Truth-Engine Baseline Re-Benchmark (${runId})`,
     '',
     `- **Mode:** \`${isSmoke ? 'smoke' : 'full'}\` | **Baseline:** \`P1_H1_H2_H3_700\` | **K:** \`${register.K}\` | **Elapsed:** \`${elapsedSec}s\``,
-    `- **Manifest:** \`${manifest.pit_snapshot_id}\` (\`universe=${manifest.universe.length}\`, \`hash=${manifest.universe_hash.slice(0, 12)}\`, \`specs=${manifest.specs_hash.slice(0, 12)}\`)`,
+    `- **Manifest:** \`${manifest.pit_snapshot_id}\` (\`universe=${manifest.universe.length}\`, \`months=${data.pitSchedule.months.length}\`, \`schedule_hash=${(manifest.pit_schedule_hash ?? '').slice(0, 12)}\`, \`specs=${manifest.specs_hash.slice(0, 12)}\`)`,
     `- **Bit-Parity (2x \`PHASE1A_0BP_PARITY\`):** \`${parity.ok ? 'PASS' : 'FAIL'}\` (\`tradeDiffs=${parity.tradeDiffs}\`, \`equityDrift=$${parity.equityDriftUsd.toFixed(6)}\`, \`oracle=${parityRun1.violations.length}\`, \`delistings=${parityRun1.delistingEvents.length}\`)`,
-    `- **Final Equity:** \`PHASE1A=$${round4(parityRun1.finalEquityUsd)}\` | \`C1_VIP0_BASE (net implied)=$${round4(vip0NetImpliedEqUsd)}\``,
+    `- **Final Equity (Real Twin Wallet):** \`PHASE1A=$${round4(parityRun1.finalEquityUsd)}\` (drift \`$${parityRun1.walletDbDriftUsd.toFixed(4)}\`) | \`C1_VIP0_BASE=$${round4(vip0Run.finalEquityUsd)}\` (drift \`$${vip0Run.walletDbDriftUsd.toFixed(4)}\`)`,
     '',
-    '## 4-Way R Decomposition (`PHASE1A_0BP_PARITY` vs. `C1_VIP0_BASE`)',
+    '## 4-Way R Decomposition (`PHASE1A_0BP_PARITY` vs. Native Twin `C1_VIP0_BASE`)',
     '',
     '| Preset | Trades | Gross Price R | Fee/Slip R | Funding R | Net True R | Avg Net R | PF | Max Err |',
     '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
-    `| \`PHASE1A_0BP_PARITY\` | \`${parityDecomp.summary.tradeCount}\` | \`${round4(parityDecomp.summary.gross_price_R)}\` | \`${round4(parityDecomp.summary.fee_slippage_R)}\` | \`${round4(parityDecomp.summary.funding_R)}\` | \`${round4(parityDecomp.summary.net_true_R)}\` | \`${round4(parityDecomp.summary.avgNetTrueR)}\` | \`${pfJson(parityDecomp.summary.profitFactorNetR)}\` | \`${parityDecomp.summary.maxConservationErr.toExponential(1)}\` |`,
-    `| \`C1_VIP0_BASE\` | \`${vip0Decomp.summary.tradeCount}\` | \`${round4(vip0Decomp.summary.gross_price_R)}\` | \`${round4(vip0Decomp.summary.fee_slippage_R)}\` | \`${round4(vip0Decomp.summary.funding_R)}\` | \`${round4(vip0Decomp.summary.net_true_R)}\` | \`${round4(vip0Decomp.summary.avgNetTrueR)}\` | \`${pfJson(vip0Decomp.summary.profitFactorNetR)}\` | \`${vip0Decomp.summary.maxConservationErr.toExponential(1)}\` |`,
+    `| \`PHASE1A_0BP_PARITY\` | \`${paritySummary.tradeCount}\` | \`${round4(paritySummary.gross_price_R)}\` | \`${round4(paritySummary.fee_slippage_R)}\` | \`${round4(paritySummary.funding_R)}\` | \`${round4(paritySummary.net_true_R)}\` | \`${round4(paritySummary.avgNetTrueR)}\` | \`${pfJson(paritySummary.profitFactorNetR)}\` | \`${paritySummary.maxConservationErr.toExponential(1)}\` |`,
+    `| \`C1_VIP0_BASE\` | \`${vip0Summary.tradeCount}\` | \`${round4(vip0Summary.gross_price_R)}\` | \`${round4(vip0Summary.fee_slippage_R)}\` | \`${round4(vip0Summary.funding_R)}\` | \`${round4(vip0Summary.net_true_R)}\` | \`${round4(vip0Summary.avgNetTrueR)}\` | \`${pfJson(vip0Summary.profitFactorNetR)}\` | \`${vip0Summary.maxConservationErr.toExponential(1)}\` |`,
     '',
     '## V2 Statistics (`C1_VIP0_BASE`) & Mainnet Gates `G1`–`G5`',
     '',
@@ -418,12 +465,14 @@ async function main(): Promise<void> {
     `- **Daily Corr vs \`E1_PURE\` / \`S4B_SHORT\`:** \`${corrMatrix.PORTFOLIO?.E1_PURE ?? 0}\` / \`${corrMatrix.PORTFOLIO?.S4B_SHORT ?? 0}\``,
     `- **G1–G5:** \`G1=${g1ToG5.G1_SIGNIFICANCE}\`, \`G2=${g1ToG5.G2_REGIME_24M}\`, \`G3=${g1ToG5.G3_DUAL_SLEEVE}\`, \`G4=${g1ToG5.G4_MARGIN}\`, \`G5=${g1ToG5.G5_TAIL_RISK_1Y}\` (\`${g1ToG5.passedCount}/${g1ToG5.evaluatedCount}\`)`,
     '',
+    `- Manifest file: \`${manifestPath}\``,
     `- Preset note: \`${COST_PRESETS.C1_VIP0_BASE.description}\`.`,
   ].join('\n');
 
   const writeRes = writeHandoverArtifacts({
     runId,
     mirrorBriefingPath,
+    artifactsDir,
     payload: {
       run_id: runId,
       generated_at_iso: new Date().toISOString(),
@@ -433,18 +482,21 @@ async function main(): Promise<void> {
         pit_snapshot_id: manifest.pit_snapshot_id,
         universe_hash: manifest.universe_hash,
         specs_hash: manifest.specs_hash,
+        pit_schedule_hash: manifest.pit_schedule_hash,
       },
       gates,
       metrics: {
         elapsed_sec: elapsedSec,
         baseline: 'P1_H1_H2_H3_700',
         universe_count: manifest.universe.length,
+        pit_months_count: data.pitSchedule.months.length,
         parity_trade_diffs: parity.tradeDiffs,
         parity_equity_drift_usd: parity.equityDriftUsd,
         delisting_events: parityRun1.delistingEvents.length,
         parity_final_eq_usd: round4(parityRun1.finalEquityUsd),
-        vip0_net_implied_eq_usd: round4(vip0NetImpliedEqUsd),
+        vip0_final_eq_usd: round4(vip0Run.finalEquityUsd),
         wallet_db_drift_usd: round4(parityRun1.walletDbDriftUsd),
+        vip0_wallet_db_drift_usd: round4(vip0Run.walletDbDriftUsd),
         hac_t: round4(hac.tStat),
         hac_lag: hac.lag,
         sharpe_ann: round4(psrDsr.sharpeAnnualized),
@@ -458,24 +510,24 @@ async function main(): Promise<void> {
       },
       four_way_r: {
         PHASE1A_0BP_PARITY: {
-          n: parityDecomp.summary.tradeCount,
-          gross: round4(parityDecomp.summary.gross_price_R),
-          fee_slip: round4(parityDecomp.summary.fee_slippage_R),
-          funding: round4(parityDecomp.summary.funding_R),
-          net: round4(parityDecomp.summary.net_true_R),
-          avg_net: round4(parityDecomp.summary.avgNetTrueR),
-          pf: pfJson(parityDecomp.summary.profitFactorNetR),
-          max_err: parityDecomp.summary.maxConservationErr,
+          n: paritySummary.tradeCount,
+          gross: round4(paritySummary.gross_price_R),
+          fee_slip: round4(paritySummary.fee_slippage_R),
+          funding: round4(paritySummary.funding_R),
+          net: round4(paritySummary.net_true_R),
+          avg_net: round4(paritySummary.avgNetTrueR),
+          pf: pfJson(paritySummary.profitFactorNetR),
+          max_err: paritySummary.maxConservationErr,
         },
         C1_VIP0_BASE: {
-          n: vip0Decomp.summary.tradeCount,
-          gross: round4(vip0Decomp.summary.gross_price_R),
-          fee_slip: round4(vip0Decomp.summary.fee_slippage_R),
-          funding: round4(vip0Decomp.summary.funding_R),
-          net: round4(vip0Decomp.summary.net_true_R),
-          avg_net: round4(vip0Decomp.summary.avgNetTrueR),
-          pf: pfJson(vip0Decomp.summary.profitFactorNetR),
-          max_err: vip0Decomp.summary.maxConservationErr,
+          n: vip0Summary.tradeCount,
+          gross: round4(vip0Summary.gross_price_R),
+          fee_slip: round4(vip0Summary.fee_slippage_R),
+          funding: round4(vip0Summary.funding_R),
+          net: round4(vip0Summary.net_true_R),
+          avg_net: round4(vip0Summary.avgNetTrueR),
+          pf: pfJson(vip0Summary.profitFactorNetR),
+          max_err: vip0Summary.maxConservationErr,
         },
       },
       correlations: corrMatrix,
@@ -484,9 +536,10 @@ async function main(): Promise<void> {
     briefingMarkdown: briefing,
     headlineLines: [
       `[PARITY] diffs=${parity.tradeDiffs} eqDrift=$${parity.equityDriftUsd.toFixed(6)} oracle=${parityRun1.violations.length} delist=${parityRun1.delistingEvents.length}`,
-      `[P1A] n=${parityDecomp.summary.tradeCount} netR=${round4(parityDecomp.summary.net_true_R)} avgR=${round4(parityDecomp.summary.avgNetTrueR)} err=${parityDecomp.summary.maxConservationErr.toExponential(1)}`,
-      `[VIP0] n=${vip0Decomp.summary.tradeCount} netR=${round4(vip0Decomp.summary.net_true_R)} avgR=${round4(vip0Decomp.summary.avgNetTrueR)} hacT=${round4(hac.tStat)} dsr=${round4(psrDsr.dsr)}`,
+      `[P1A] eq=$${round4(parityRun1.finalEquityUsd)} n=${paritySummary.tradeCount} grossR=${round4(paritySummary.gross_price_R)} feeSlipR=${round4(paritySummary.fee_slippage_R)} netR=${round4(paritySummary.net_true_R)}`,
+      `[VIP0] eq=$${round4(vip0Run.finalEquityUsd)} drift=$${vip0Run.walletDbDriftUsd.toFixed(4)} n=${vip0Summary.tradeCount} grossR=${round4(vip0Summary.gross_price_R)} feeSlipR=${round4(vip0Summary.fee_slippage_R)} netR=${round4(vip0Summary.net_true_R)}`,
       `[G1-G5] ${g1ToG5.passedCount}/${g1ToG5.evaluatedCount} (${g1ToG5.G1_SIGNIFICANCE}/${g1ToG5.G2_REGIME_24M}/${g1ToG5.G3_DUAL_SLEEVE}/${g1ToG5.G4_MARGIN}/${g1ToG5.G5_TAIL_RISK_1Y}) elapsed=${elapsedSec}s`,
+      `[MANIFEST] ${manifestPath}`,
     ],
   });
 
