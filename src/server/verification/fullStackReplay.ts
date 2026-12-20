@@ -1,5 +1,5 @@
 import { DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
-import { normalizeBybitSymbol } from '../../shared/universe.ts';
+import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../../shared/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { BybitV5Client } from '../execution/bybitV5Client.ts';
 import { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';
@@ -139,6 +139,91 @@ function binarySearchBarAtOrBefore(bars: readonly OhlcvBar[], openTimeMs: number
     }
   }
   return ans;
+}
+
+let pitUniverseScopeTail: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes temporary scoping of `APEX_V7_UNIVERSE` to the active causal PIT symbols
+ * during research replays so `computeCausalBreadthSnapshot`, `computeCausalMarketVolRatio`,
+ * and `scanXsecLeaderV7` evaluate the exact PIT Top-40 universe without modifying prod files
+ * (`GATE_PROD_UNTOUCHED`). Always restores the original array in `finally`.
+ */
+async function withPitUniverseScope<T>(
+  activeSymbols: readonly string[],
+  fn: () => Promise<T>
+): Promise<T> {
+  const prevTail = pitUniverseScopeTail;
+  let release!: () => void;
+  pitUniverseScopeTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prevTail;
+  const mutableUniverse = APEX_V7_UNIVERSE as string[];
+  const saved = [...mutableUniverse];
+  try {
+    mutableUniverse.splice(0, mutableUniverse.length, ...activeSymbols);
+    return await fn();
+  } finally {
+    mutableUniverse.splice(0, mutableUniverse.length, ...saved);
+    release();
+  }
+}
+
+export interface ParityGateResult {
+  tradeDiffs: number;
+  equityDriftUsd: number;
+  ok: boolean;
+  gate: 'PASS' | 'FAIL';
+  reason: string | null;
+}
+
+/**
+ * Compares two `runFullStackReplay` outputs for exact bit-parity.
+ * Fail-closed: NEVER returns `PASS` when either run has `closedPositions.length === 0`
+ * (prevents trivial `0 == 0` false-positive parity locks).
+ */
+export function evaluateParityGate(
+  a: Pick<FullStackReplayResult, 'closedPositions' | 'finalEquityUsd' | 'violations'>,
+  b: Pick<FullStackReplayResult, 'closedPositions' | 'finalEquityUsd' | 'violations'>,
+  pitScheduleHash?: string | null
+): ParityGateResult {
+  let tradeDiffs = Math.abs(a.closedPositions.length - b.closedPositions.length);
+  const len = Math.min(a.closedPositions.length, b.closedPositions.length);
+  for (let i = 0; i < len; i++) {
+    const pa = a.closedPositions[i];
+    const pb = b.closedPositions[i];
+    if (
+      pa.symbol !== pb.symbol ||
+      pa.side !== pb.side ||
+      pa.openedAtMs !== pb.openedAtMs ||
+      pa.closedAtMs !== pb.closedAtMs ||
+      Math.abs((pa.realisedPnlUsd ?? 0) - (pb.realisedPnlUsd ?? 0)) > 1e-6 ||
+      Math.abs((pa.trueR ?? 0) - (pb.trueR ?? 0)) > 1e-6
+    ) {
+      tradeDiffs += 1;
+    }
+  }
+  const equityDriftUsd = Number(Math.abs(a.finalEquityUsd - b.finalEquityUsd).toFixed(6));
+  const hasTrades = a.closedPositions.length > 0 && b.closedPositions.length > 0;
+  const hasSchedule = Boolean(pitScheduleHash);
+  const hasViolations = a.violations.length > 0 || b.violations.length > 0;
+
+  let reason: string | null = null;
+  if (!hasTrades) reason = 'ZERO_TRADES';
+  else if (tradeDiffs !== 0) reason = `TRADE_DIFFS:${tradeDiffs}`;
+  else if (equityDriftUsd !== 0) reason = `EQUITY_DRIFT:${equityDriftUsd}`;
+  else if (hasViolations) reason = `ORACLE_VIOLATIONS:${a.violations.length}/${b.violations.length}`;
+  else if (!hasSchedule) reason = 'MISSING_PIT_SCHEDULE_HASH';
+
+  const ok = hasTrades && tradeDiffs === 0 && equityDriftUsd === 0 && !hasViolations;
+  return {
+    tradeDiffs,
+    equityDriftUsd,
+    ok,
+    gate: ok && hasSchedule ? 'PASS' : 'FAIL',
+    reason,
+  };
 }
 
 /**
@@ -476,16 +561,21 @@ export async function runFullStackReplay(
           }
         }
 
-        const scanRes = await engine.runHourlyScanCycle({
-          nowMs: twin.nowMs,
-          symbols: activeSymbols,
-          bars1hBySymbol: direct1h,
-          bars4hBySymbol: direct4h,
-          macroEvents: opts.macroEvents,
-          instrumentOverrides: opts.instruments,
-          klineRollRetryDelayMs: 0,
-          postOnlyVerifyDelayMs: 0,
-        });
+        const runScan = () =>
+          engine.runHourlyScanCycle({
+            nowMs: twin.nowMs,
+            symbols: activeSymbols,
+            bars1hBySymbol: direct1h,
+            bars4hBySymbol: direct4h,
+            macroEvents: opts.macroEvents,
+            instrumentOverrides: opts.instruments,
+            klineRollRetryDelayMs: 0,
+            postOnlyVerifyDelayMs: 0,
+          });
+        const usePitScope = Boolean(opts.pitUniverseResolver || opts.activeSymbolsByMonth);
+        const scanRes = usePitScope
+          ? await withPitUniverseScope(activeSymbols, runScan)
+          : await runScan();
 
         // 5. If IOC_LIMIT filled immediately at XX:00:05, run immediate post-scan reconcile at XX:00:15
         if (config.executionMode === 'AUTO_LIVE' && scanRes.ordersPlaced.length > 0) {

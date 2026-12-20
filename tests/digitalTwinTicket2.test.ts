@@ -4,9 +4,9 @@ import { BybitV5Client } from '../src/server/execution/bybitV5Client.ts';
 import { evaluateAdverseFundingVeto } from '../src/server/execution/safetyKernel.ts';
 import { ONE_HOUR_MS } from '../src/server/quant/pureSensorV7.ts';
 import { BybitV5DigitalTwin } from '../src/server/verification/bybitV5DigitalTwin.ts';
-import { runFullStackReplay } from '../src/server/verification/fullStackReplay.ts';
-import type { OhlcvBar } from '../src/shared/types.ts';
-import { MAJ10_SYMBOLS } from '../src/shared/universe.ts';
+import { evaluateParityGate, runFullStackReplay } from '../src/server/verification/fullStackReplay.ts';
+import type { BybitInstrumentSpec, OhlcvBar } from '../src/shared/types.ts';
+import { APEX_V7_UNIVERSE, MAJ10_SYMBOLS } from '../src/shared/universe.ts';
 
 test('Ticket 2 Paket 2: Causal time-varying fundingIntervalHour in Digital Twin fixes GUARD-2 scaleTo8h veto flip on interval switchers', async () => {
   const t0 = Date.UTC(2026, 10, 20, 0, 0, 0);
@@ -530,3 +530,110 @@ test('Ticket 2 Nachpatch 2: Causal PIT rotation blocks entries on immature/out-o
   }
   assert.ok(res.fourWayR && res.fourWayR.maxConservationErr < 1e-9);
 });
+
+test('Ticket 2 Regression: Dynamic PIT Top-40 universe (<32 static overlap) produces >0 trades under ALL40_40PCT and restores APEX_V7_UNIVERSE', async () => {
+  const savedUniverse = [...APEX_V7_UNIVERSE];
+  // 25 static APEX_V7_UNIVERSE + 15 non-static PIT symbols (< 32 static overlap!)
+  const pitSymbols = [
+    ...APEX_V7_UNIVERSE.slice(0, 25),
+    ...Array.from({ length: 15 }, (_, i) => `PIT${i}USDT`),
+  ];
+  const baseOpenMs = Date.UTC(2024, 9, 1, 0, 0, 0);
+  const warmupBars = 700;
+  const evalBars = 120; // 5 days (matches 2024-11-01..2024-11-06 repro window length)
+  const totalBars = warmupBars + evalBars;
+  const startMs = baseOpenMs + warmupBars * ONE_HOUR_MS;
+  const endMs = baseOpenMs + (totalBars - 2) * ONE_HOUR_MS;
+
+  const bars1hBySymbol = new Map<string, OhlcvBar[]>();
+  const instruments = new Map<string, BybitInstrumentSpec>();
+
+  pitSymbols.forEach((sym, symIdx) => {
+    const bars: OhlcvBar[] = [];
+    let p = 100 + symIdx * 20;
+    for (let i = 0; i < totalBars; i++) {
+      const cyc = (i + symIdx * 3) % 72;
+      let r = 0.0045;
+      if (cyc >= 14 && cyc <= 15) r = -0.003;
+      else if (cyc >= 24 && cyc <= 26) r = -0.0075;
+      else if (cyc === 27 || cyc === 28) r = 0.009;
+      else if (cyc >= 54 && cyc <= 57) r = -0.017;
+      const open = p;
+      const close = Math.max(5, open * (1 + r));
+      bars.push({
+        open_time: baseOpenMs + i * ONE_HOUR_MS,
+        open: Number(open.toFixed(4)),
+        high: Number((Math.max(open, close) * 1.003).toFixed(4)),
+        low: Number((Math.min(open, close) * 0.997).toFixed(4)),
+        close: Number(close.toFixed(4)),
+        volume: 100_000,
+      });
+      p = close;
+    }
+    bars1hBySymbol.set(sym, bars);
+    instruments.set(sym, {
+      symbol: sym,
+      minQty: 0.001,
+      qtyStep: 0.001,
+      tickSize: 0.001,
+      minNotionalUsd: 5,
+      maxLeverage: 20,
+      fundingIntervalMin: 480,
+      contractStatus: 'Trading',
+    });
+  });
+
+  const replayOpts = {
+    symbols: pitSymbols,
+    pitUniverseResolver: () => pitSymbols,
+    bars1hBySymbol,
+    instruments,
+    startMs,
+    endMs,
+    initialEquityUsd: 700,
+    passBarsDirectlyToScan: true,
+    exitOnlyWick: true,
+    slippagePreset: 'PHASE1A_0BP_PARITY' as const,
+    configOverrides: {
+      executionMode: 'AUTO_LIVE' as const,
+      breadthMode: 'ALL40_40PCT' as const,
+      entryOrderType: 'POST_ONLY' as const,
+      chandelierMode: 'BAR_1H_MARK' as const,
+      riskPct: 0.5,
+      inverseVolEnabled: false,
+      cppiMode: 'OFF' as const,
+      maxSameDir: 3,
+      maxEquityDdPct: 25,
+      e1AdverseFundingVetoBps: 2.0,
+      s4bMaxSlPct: 4.5,
+    },
+  };
+
+  const run1 = await runFullStackReplay(replayOpts);
+  const run2 = await runFullStackReplay(replayOpts);
+
+  // Global APEX_V7_UNIVERSE must be restored identically after replay
+  assert.deepEqual([...APEX_V7_UNIVERSE], savedUniverse);
+
+  assert.equal(run1.violations.length, 0, '0 invariant violations expected');
+  assert.ok(run1.closedPositions.length > 0, `Expected >0 trades under dynamic PIT ALL40_40PCT, got ${run1.closedPositions.length}`);
+
+  const parity = evaluateParityGate(run1, run2, 'abc123');
+  assert.equal(parity.ok, true);
+  assert.equal(parity.gate, 'PASS');
+  assert.equal(parity.tradeDiffs, 0);
+  assert.equal(parity.equityDriftUsd, 0);
+});
+
+test('Ticket 2 Fail-Closed Guard: GATE_PARITY_LOCKED MUST return FAIL when closedPositions.length === 0', () => {
+  const emptyRun = {
+    closedPositions: [],
+    finalEquityUsd: 700,
+    violations: [],
+  };
+  const res = evaluateParityGate(emptyRun, emptyRun, 'valid_schedule_hash');
+  assert.equal(res.ok, false, '0 == 0 must NEVER pass bit-parity');
+  assert.equal(res.gate, 'FAIL', 'GATE_PARITY_LOCKED must be FAIL when n === 0');
+  assert.equal(res.reason, 'ZERO_TRADES');
+});
+

@@ -30,7 +30,7 @@ import {
   extractSleeveDailyRSeries,
   runBlockBootstrapMeanR,
 } from '../src/server/research/statsV2.ts';
-import { runFullStackReplay } from '../src/server/verification/fullStackReplay.ts';
+import { evaluateParityGate, runFullStackReplay } from '../src/server/verification/fullStackReplay.ts';
 
 function parseDateMs(raw: string, fallback: string): number {
   const iso = raw.trim() || fallback;
@@ -236,34 +236,6 @@ function calcProfitFactorFromR(values: readonly number[]): number {
   return neg > 0 ? pos / neg : pos > 0 ? Number.POSITIVE_INFINITY : 0;
 }
 
-function compareBitParity(
-  a: Awaited<ReturnType<typeof runFullStackReplay>>,
-  b: Awaited<ReturnType<typeof runFullStackReplay>>
-): { tradeDiffs: number; equityDriftUsd: number; ok: boolean } {
-  let tradeDiffs = Math.abs(a.closedPositions.length - b.closedPositions.length);
-  const len = Math.min(a.closedPositions.length, b.closedPositions.length);
-  for (let i = 0; i < len; i++) {
-    const pa = a.closedPositions[i];
-    const pb = b.closedPositions[i];
-    if (
-      pa.symbol !== pb.symbol ||
-      pa.side !== pb.side ||
-      pa.openedAtMs !== pb.openedAtMs ||
-      pa.closedAtMs !== pb.closedAtMs ||
-      Math.abs((pa.realisedPnlUsd ?? 0) - (pb.realisedPnlUsd ?? 0)) > 1e-6 ||
-      Math.abs((pa.trueR ?? 0) - (pb.trueR ?? 0)) > 1e-6
-    ) {
-      tradeDiffs += 1;
-    }
-  }
-  const equityDriftUsd = Math.abs(a.finalEquityUsd - b.finalEquityUsd);
-  return {
-    tradeDiffs,
-    equityDriftUsd: Number(equityDriftUsd.toFixed(6)),
-    ok: tradeDiffs === 0 && equityDriftUsd === 0 && a.violations.length === 0 && b.violations.length === 0,
-  };
-}
-
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
@@ -350,7 +322,7 @@ async function main(): Promise<void> {
     ...sharedReplayOpts,
     slippagePreset: 'PHASE1A_0BP_PARITY',
   });
-  const parity = compareBitParity(parityRun1, parityRun2);
+  const parity = evaluateParityGate(parityRun1, parityRun2, manifest.pit_schedule_hash);
 
   // (b) C1_VIP0_BASE cost-matrix baseline inventory — Option A: tier costs booked NATIVELY in Digital Twin
   //     (does NOT count as a strategy trial; K remains 0)
@@ -428,7 +400,7 @@ async function main(): Promise<void> {
     Number.isFinite(n) ? Number(n.toFixed(4)) : n > 0 ? 'INF' : 0;
 
   const gates: Record<string, string> = {
-    GATE_PARITY_LOCKED: parity.ok && Boolean(manifest.pit_schedule_hash) ? 'PASS' : 'FAIL',
+    GATE_PARITY_LOCKED: parity.gate,
     GATE_TRIAL_REGISTER: register.K === 0 ? 'PASS' : 'FAIL',
     GATE_FOUR_WAY_R:
       paritySummary.maxConservationErr < 1e-9 && vip0Summary.maxConservationErr < 1e-9
