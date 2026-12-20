@@ -39,6 +39,10 @@ function makeMeta(overrides: Partial<PitInstrumentMeta> & { symbol: string }): P
 test('Ticket 2 Paket 1: First-candle 180d maturity ignores +1024d/+1078d launchTime sentinels and applies NON_CRYPTO_TAXONOMY_RE (SPXUSDT kept)', () => {
   assert.equal(isCryptoEligibleSymbol('XAUUSDT'), false);
   assert.equal(isCryptoEligibleSymbol('SNDKUSDT'), false);
+  assert.equal(isCryptoEligibleSymbol('MUUSDT'), false, 'Micron equity perp must be excluded');
+  assert.equal(isCryptoEligibleSymbol('SKHYNIXUSDT'), false, 'SK Hynix equity perp must be excluded');
+  assert.equal(isCryptoEligibleSymbol('TSMUSDT'), false);
+  assert.equal(isCryptoEligibleSymbol('AVGOUSDT'), false);
   assert.equal(isCryptoEligibleSymbol('USDCUSDT'), false);
   assert.equal(isCryptoEligibleSymbol('TSLAUSDT'), false);
   assert.equal(isCryptoEligibleSymbol('SPXUSDT'), true, 'Crypto memecoin SPXUSDT must stay eligible');
@@ -257,6 +261,72 @@ test('Ticket 2 Paket 1: singleOpenInterest Factor-2 guard rejects mixed-unit rat
     assert.equal(m1.manifest.specs_hash, m2.manifest.specs_hash);
     store.saveManifest(m1.stored);
     assert.equal(store.getManifest(m1.manifest.pit_snapshot_id)?.universe_hash, m1.manifest.universe_hash);
+  } finally {
+    store.close();
+  }
+});
+
+test('Ticket 2 Mini-Fix: active trading window OI coverage denominator scores 180d coin at 100% instead of ~12.3%', () => {
+  const store = new ResearchPitStore(':memory:');
+  try {
+    const startMs = Date.UTC(2022, 11, 1, 0, 0, 0);
+    const endMs = startMs + 1461 * DAY_MS; // 48M window (~1461d)
+    const youngStartMs = endMs - 180 * DAY_MS; // 180d active coin
+    const delistStartMs = endMs - 200 * DAY_MS;
+    const delistEndMs = endMs - 20 * DAY_MS; // 180d active before delisting
+
+    const oiYoung = [];
+    for (let ts = youngStartMs; ts <= endMs; ts += FOUR_HOUR_MS_PIT) {
+      oiYoung.push({
+        symbol: 'NEWCOINUSDT',
+        interval: '4h' as const,
+        tsMs: ts,
+        singleOi: 1000,
+        rawOpenInterest: 2000,
+        unitRatio: 2.0,
+      });
+    }
+    store.upsertOiRows(oiYoung);
+
+    const oiDelist = [];
+    for (let ts = delistStartMs; ts <= delistEndMs; ts += FOUR_HOUR_MS_PIT) {
+      oiDelist.push({
+        symbol: 'OLDCOINUSDT',
+        interval: '4h' as const,
+        tsMs: ts,
+        singleOi: 500,
+        rawOpenInterest: 1000,
+        unitRatio: 2.0,
+      });
+    }
+    store.upsertOiRows(oiDelist);
+
+    // Without active windows, denominator is the full 1461d window (~12.32%)
+    const naive = store.computeOiCoverageReport(
+      ['NEWCOINUSDT', 'OLDCOINUSDT'],
+      '4h',
+      startMs,
+      endMs,
+      ['NEWCOINUSDT', 'OLDCOINUSDT']
+    );
+    assert.ok(naive.top30MinCoveragePct < 13, `Expected naive coverage < 13%, got ${naive.top30MinCoveragePct}`);
+
+    // With active windows [max(fromMs, firstClosedCandleMs), min(toMs, deliveryTimeMs ?? toMs)], both are 100%
+    const activeWindows = new Map<string, { startMs: number; endMs: number }>([
+      ['NEWCOINUSDT', { startMs: youngStartMs, endMs }],
+      ['OLDCOINUSDT', { startMs: delistStartMs, endMs: delistEndMs }],
+    ]);
+    const active = store.computeOiCoverageReport(
+      ['NEWCOINUSDT', 'OLDCOINUSDT'],
+      '4h',
+      startMs,
+      endMs,
+      ['NEWCOINUSDT', 'OLDCOINUSDT'],
+      activeWindows
+    );
+    assert.equal(active.top30MinCoveragePct, 100);
+    assert.equal(active.top30MedianCoveragePct, 100);
+    assert.equal(active.factor2JumpCount, 0);
   } finally {
     store.close();
   }

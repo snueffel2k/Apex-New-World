@@ -464,10 +464,10 @@ export class ResearchPitStore {
     interval: '1h' | '4h',
     startMs: number,
     endMs: number,
-    top30List?: readonly string[]
+    top30List?: readonly string[],
+    symbolWindows?: ReadonlyMap<string, { startMs: number; endMs: number }>
   ): PitOiCoverageReport {
     const stepMs = interval === '1h' ? ONE_HOUR_MS_PIT : FOUR_HOUR_MS_PIT;
-    const expectedBase = Math.max(1, Math.floor((endMs - startMs) / stepMs) + 1);
     const top30Set = new Set((top30List ?? symbols.slice(0, 30)).map(normalizeBybitSymbol));
 
     const entries: PitOiCoverageEntry[] = [];
@@ -475,7 +475,17 @@ export class ResearchPitStore {
 
     for (const rawSym of symbols) {
       const sym = normalizeBybitSymbol(rawSym);
-      const rows = this.getOiRows(sym, interval, startMs, endMs);
+      const win = symbolWindows?.get(sym);
+      const symStartMs = win ? Math.max(startMs, win.startMs) : startMs;
+      const symEndMs = win ? Math.min(endMs, win.endMs) : endMs;
+      const alignedStart = Math.ceil(symStartMs / stepMs) * stepMs;
+      const alignedEnd = Math.floor(symEndMs / stepMs) * stepMs;
+      const expectedBars =
+        alignedEnd >= alignedStart
+          ? Math.max(1, Math.floor((alignedEnd - alignedStart) / stepMs) + 1)
+          : 1;
+
+      const rows = this.getOiRows(sym, interval, symStartMs, symEndMs);
       let maxGapHours = 0;
       let unitFlipWarnings = 0;
       let minRatio: number | null = null;
@@ -503,11 +513,11 @@ export class ResearchPitStore {
       }
       totalFactor2Jumps += unitFlipWarnings;
 
-      const coveragePct = Math.min(100, Number(((rows.length / expectedBase) * 100).toFixed(4)));
+      const coveragePct = Math.min(100, Number(((rows.length / expectedBars) * 100).toFixed(4)));
       entries.push({
         symbol: sym,
         interval,
-        expectedBars: expectedBase,
+        expectedBars,
         actualBars: rows.length,
         coveragePct,
         maxGapHours: Number(maxGapHours.toFixed(2)),
@@ -541,6 +551,13 @@ export class ResearchPitStore {
       factor2JumpCount: totalFactor2Jumps,
       entries,
     };
+  }
+
+  public getSymbolsWithOi(): string[] {
+    const rows = this.db
+      .prepare('SELECT DISTINCT symbol FROM pit_oi ORDER BY symbol ASC')
+      .all() as Array<{ symbol: string }>;
+    return rows.map((r) => normalizeBybitSymbol(String(r.symbol)));
   }
 
   public saveManifest(manifest: StoredPitManifest): void {

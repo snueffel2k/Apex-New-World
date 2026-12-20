@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { parseArgs } from 'node:util';
 import {
   BybitPublicPitClient,
@@ -265,14 +266,19 @@ async function main(): Promise<void> {
       'no-resume': { type: 'boolean', default: false },
       'skip-oi': { type: 'boolean', default: false },
       'only-oi': { type: 'boolean', default: false },
+      'report-only': { type: 'boolean', default: false },
     },
   });
 
   const isSmoke = Boolean(values.smoke);
   const offlineFixture = Boolean(values['offline-fixture']);
+  const reportOnly = Boolean(values['report-only']);
   const runId = values['run-id']?.trim() || (isSmoke ? 'fallc_ticket2_oi_smoke' : 'fallc_ticket2_backfill');
   const dbPath =
     values.db?.trim() || (isSmoke ? ':memory:' : DEFAULT_RESEARCH_PIT_DB_PATH);
+  if (reportOnly && dbPath !== ':memory:' && !fs.existsSync(dbPath)) {
+    throw new Error(`--report-only requires an existing SQLite DB at ${dbPath}`);
+  }
   const endMs = parseDateMs(values.to ?? '2026-12-01', '2026-12-01');
   const startMs = isSmoke
     ? endMs - 14 * DAY_MS
@@ -293,9 +299,18 @@ async function main(): Promise<void> {
     let closedCount = 0;
     let factor2RejectCount = 0;
     let instruments: PitInstrumentMeta[] = [];
-    let dataSource: 'offline_fixture' | 'bybit_public_v5' = 'bybit_public_v5';
+    let dataSource: 'offline_fixture' | 'sqlite_report_only' | 'bybit_public_v5' = 'bybit_public_v5';
 
-    if (offlineFixture) {
+    if (reportOnly) {
+      dataSource = 'sqlite_report_only';
+      instruments = store.getInstruments();
+      const oiSet = new Set(store.getSymbolsWithOi());
+      const eligibleMeta = instruments.filter((i) => isCryptoEligibleSymbol(i.symbol));
+      targetSymbols = eligibleMeta
+        .map((i) => i.symbol)
+        .filter((s) => oiSet.has(s));
+      closedCount = eligibleMeta.filter((i) => oiSet.has(i.symbol) && i.status === 'Closed').length;
+    } else if (offlineFixture) {
       dataSource = 'offline_fixture';
       const seeded = seedOfflineSmokeFixture(store, startMs, endMs);
       targetSymbols = seeded.symbols;
@@ -448,6 +463,21 @@ async function main(): Promise<void> {
       });
     }
 
+    targetSymbols = targetSymbols.filter(isCryptoEligibleSymbol);
+    const metaBySymbolAll = new Map<string, PitInstrumentMeta>();
+    for (const i of instruments) metaBySymbolAll.set(i.symbol, i);
+    const activeWindows = new Map<string, { startMs: number; endMs: number }>();
+    for (const sym of targetSymbols) {
+      const meta = metaBySymbolAll.get(sym);
+      const { effectiveFirstMs } = store.getFirstClosedKlineMs(sym);
+      const symStartMs = effectiveFirstMs !== null ? Math.max(startMs, effectiveFirstMs) : startMs;
+      const symEndMs =
+        meta?.deliveryTimeMs !== null && meta?.deliveryTimeMs !== undefined
+          ? Math.min(endMs, meta.deliveryTimeMs)
+          : endMs;
+      activeWindows.set(sym, { startMs: symStartMs, endMs: symEndMs });
+    }
+
     const pitUniverse = buildCausalPitUniverse(store, {
       asOfMs: endMs,
       minMaturityDays: 180,
@@ -462,14 +492,16 @@ async function main(): Promise<void> {
       '4h',
       startMs,
       endMs,
-      top30List.length > 0 ? top30List : targetSymbols.slice(0, 30)
+      top30List.length > 0 ? top30List : targetSymbols.slice(0, 30),
+      activeWindows
     );
     const oiCov1h = store.computeOiCoverageReport(
       targetSymbols,
       '1h',
       startMs,
       endMs,
-      top30List.length > 0 ? top30List : targetSymbols.slice(0, 30)
+      top30List.length > 0 ? top30List : targetSymbols.slice(0, 30),
+      activeWindows
     );
 
     const { manifest, stored } = buildVersionedManifest({
@@ -482,6 +514,7 @@ async function main(): Promise<void> {
     store.saveManifest(stored);
 
     const elapsedSec = Number(((Date.now() - t0) / 1000).toFixed(2));
+    const runMode = reportOnly ? 'report-only' : isSmoke ? 'smoke' : 'full';
     const gateOiPersisted =
       !isSmoke &&
       oiCov4h.top30Symbols >= 30 &&
@@ -498,7 +531,7 @@ async function main(): Promise<void> {
     const briefing = [
       `# Fall-C Ticket 2 — PIT/OI Backfill (${runId})`,
       '',
-      `- **Mode:** \`${isSmoke ? 'smoke' : 'full'}\` (\`${dataSource}\`) | **DB:** \`${dbPath}\` | **Elapsed:** \`${elapsedSec}s\` | **K:** \`${register.K}\``,
+      `- **Mode:** \`${runMode}\` (\`${dataSource}\`) | **DB:** \`${dbPath}\` | **Elapsed:** \`${elapsedSec}s\` | **K:** \`${register.K}\``,
       `- **Window:** \`${new Date(startMs).toISOString().slice(0, 10)}\` .. \`${new Date(endMs).toISOString().slice(0, 10)}\``,
       `- **Manifest:** \`${manifest.pit_snapshot_id}\` (\`universe_hash=${manifest.universe_hash.slice(0, 12)}\`, \`specs_hash=${manifest.specs_hash.slice(0, 12)}\`)`,
       `- **GATE_OI_PERSISTED:** \`${gateOiPersisted}\``,
@@ -516,7 +549,7 @@ async function main(): Promise<void> {
       '| Symbol | Status | Age (first closed candle) |',
       '| :--- | :--- | ---: |',
       ...targetSymbols.map((sym) => {
-        const meta = instruments.find((i) => i.symbol === sym);
+        const meta = metaBySymbolAll.get(sym);
         const age = store.computeFirstCandleAgeDays(sym, endMs);
         return `| \`${sym}\` | \`${meta?.status ?? 'Unknown'}\` | \`${age !== null ? `${age.toFixed(1)}d` : 'n/a'}\` |`;
       }),
@@ -555,6 +588,7 @@ async function main(): Promise<void> {
         notes: [
           'Closed funding uses endTime-only pagination (no startTime).',
           '180d listing maturity computed strictly from earliest closed 1D/1h kline.',
+          'OI coverage denominator uses active symbol window [max(fromMs, firstClosedCandleMs), min(toMs, deliveryTimeMs ?? toMs)].',
         ],
       },
       briefingMarkdown: briefing,
