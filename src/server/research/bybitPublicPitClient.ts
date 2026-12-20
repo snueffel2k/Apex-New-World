@@ -155,6 +155,7 @@ export class BybitPublicPitClient {
   private readonly minRequestGapMs: number;
   private readonly nowFn: () => number;
   private lastReqAtMs = 0;
+  private reqSlot: Promise<void> = Promise.resolve();
 
   constructor(opts: BybitPublicPitClientOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? BYBIT_PUBLIC_MAINNET_URL).replace(/\/+$/, '');
@@ -163,6 +164,25 @@ export class BybitPublicPitClient {
     this.retryDelayMs = opts.retryDelayMs ?? 300;
     this.minRequestGapMs = opts.minRequestGapMs ?? 45;
     this.nowFn = opts.nowFn ?? (() => Date.now());
+  }
+
+  private async waitRequestSlot(): Promise<void> {
+    if (this.minRequestGapMs <= 0) return;
+    const prev = this.reqSlot;
+    let release!: () => void;
+    this.reqSlot = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      const elapsed = Date.now() - this.lastReqAtMs;
+      if (elapsed < this.minRequestGapMs) {
+        await sleep(this.minRequestGapMs - elapsed);
+      }
+      this.lastReqAtMs = Date.now();
+    } finally {
+      release();
+    }
   }
 
   private async getJson<T>(endpoint: string, params: Record<string, string | number | undefined>): Promise<T> {
@@ -175,11 +195,7 @@ export class BybitPublicPitClient {
 
     let lastErr: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
-      const elapsed = Date.now() - this.lastReqAtMs;
-      if (this.minRequestGapMs > 0 && elapsed < this.minRequestGapMs) {
-        await sleep(this.minRequestGapMs - elapsed);
-      }
-      this.lastReqAtMs = Date.now();
+      await this.waitRequestSlot();
 
       try {
         const res = await this.fetchFn(url.toString(), {

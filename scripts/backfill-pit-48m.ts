@@ -6,6 +6,7 @@ import {
 import { loadTrialRegister, writeHandoverArtifacts } from '../src/server/research/handoverWriter.ts';
 import {
   buildCausalPitUniverse,
+  buildMonthlyPitUniverseSchedule,
   buildVersionedManifest,
   isCryptoEligibleSymbol,
 } from '../src/server/research/pitUniverse.ts';
@@ -16,6 +17,7 @@ import {
   ONE_HOUR_MS_PIT,
   ResearchPitStore,
 } from '../src/server/research/researchPitStore.ts';
+import { MAJ10_SYMBOLS } from '../src/shared/universe.ts';
 
 function parseDateMs(raw: string, fallback: string): number {
   const iso = raw.trim() || fallback;
@@ -179,6 +181,75 @@ function seedOfflineSmokeFixture(
   return { symbols, closedSymbol, instruments };
 }
 
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  const limit = Math.max(1, Math.min(Math.trunc(concurrency) || 1, Math.max(1, items.length)));
+  let nextIdx = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+}
+
+function isStage1Complete(
+  store: ResearchPitStore,
+  symbol: string,
+  symEndMs: number
+): boolean {
+  const st = store.getSymbolRangeStatus(symbol);
+  return st.d1Count > 0 && st.d1MaxTs !== null && st.d1MaxTs >= symEndMs - 2 * DAY_MS;
+}
+
+function isStage2Complete(
+  store: ResearchPitStore,
+  symbol: string,
+  startMs: number,
+  symEndMs: number,
+  opts: { onlyOi: boolean; skipOi: boolean }
+): boolean {
+  const st = store.getSymbolRangeStatus(symbol);
+  if (!opts.onlyOi) {
+    if (st.h1Count === 0 || st.h1MaxTs === null || st.h1MaxTs < symEndMs - 2 * ONE_HOUR_MS_PIT) {
+      return false;
+    }
+    if (
+      st.fundingCount === 0 ||
+      st.fundingMaxTs === null ||
+      st.fundingMaxTs < symEndMs - 24 * ONE_HOUR_MS_PIT
+    ) {
+      return false;
+    }
+  }
+  if (!opts.skipOi) {
+    const earliestNeeded =
+      st.h1MinTs !== null ? Math.max(startMs, st.h1MinTs) : startMs;
+    if (
+      st.oi4hCount === 0 ||
+      st.oi4hMaxTs === null ||
+      st.oi4hMaxTs < symEndMs - 8 * ONE_HOUR_MS_PIT ||
+      (st.oi4hMinTs !== null && st.oi4hMinTs > earliestNeeded + 2 * DAY_MS)
+    ) {
+      return false;
+    }
+    if (
+      st.oi1hCount === 0 ||
+      st.oi1hMaxTs === null ||
+      st.oi1hMaxTs < symEndMs - 2 * ONE_HOUR_MS_PIT ||
+      (st.oi1hMinTs !== null && st.oi1hMinTs > earliestNeeded + 2 * DAY_MS)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
@@ -189,6 +260,9 @@ async function main(): Promise<void> {
       to: { type: 'string', default: '2026-12-01' },
       'run-id': { type: 'string', default: '' },
       'max-symbols': { type: 'string', default: '0' },
+      'stage1-concurrency': { type: 'string', default: '5' },
+      'stage2-concurrency': { type: 'string', default: '3' },
+      'no-resume': { type: 'boolean', default: false },
       'skip-oi': { type: 'boolean', default: false },
       'only-oi': { type: 'boolean', default: false },
     },
@@ -204,6 +278,11 @@ async function main(): Promise<void> {
     ? endMs - 14 * DAY_MS
     : parseDateMs(values.from ?? '2022-12-01', '2022-12-01');
   const maxSymbols = Math.max(0, Number(values['max-symbols'] ?? '0') || 0);
+  const stage1Concurrency = Math.max(1, Number(values['stage1-concurrency'] ?? '5') || 5);
+  const stage2Concurrency = Math.max(1, Number(values['stage2-concurrency'] ?? '3') || 3);
+  const allowResume = !Boolean(values['no-resume']);
+  const onlyOi = Boolean(values['only-oi']);
+  const skipOi = Boolean(values['skip-oi']);
 
   const t0 = Date.now();
   const store = new ResearchPitStore(dbPath);
@@ -233,7 +312,7 @@ async function main(): Promise<void> {
           (i.deliveryTimeMs === null || i.deliveryTimeMs >= startMs)
       );
 
-      let chosen: PitInstrumentMeta[];
+      let stage1Targets: PitInstrumentMeta[];
       if (isSmoke) {
         const tradingPick = cryptoEligible
           .filter((i) => i.status === 'Trading')
@@ -243,60 +322,130 @@ async function main(): Promise<void> {
           .filter((i) => i.status === 'Closed' && i.deliveryTimeMs !== null)
           .sort((a, b) => (b.deliveryTimeMs ?? 0) - (a.deliveryTimeMs ?? 0))
           .slice(0, 1);
-        chosen = [...tradingPick, ...closedPick];
+        stage1Targets = [...tradingPick, ...closedPick];
       } else {
-        chosen = maxSymbols > 0 ? cryptoEligible.slice(0, maxSymbols) : cryptoEligible;
+        stage1Targets = maxSymbols > 0 ? cryptoEligible.slice(0, maxSymbols) : cryptoEligible;
       }
-
-      targetSymbols = chosen.map((i) => i.symbol);
-      closedCount = chosen.filter((i) => i.status === 'Closed').length;
 
       const d1StartMs = Math.min(startMs - 250 * DAY_MS, Date.UTC(2019, 0, 1));
       const h1WarmupStartMs = startMs - 60 * DAY_MS;
 
-      for (let idx = 0; idx < chosen.length; idx++) {
-        const meta = chosen[idx];
+      // Stage 1: Lightweight 1D klines for all eligible crypto perps
+      let s1Done = 0;
+      let s1Skipped = 0;
+      const s1Start = Date.now();
+      await runWithConcurrency(stage1Targets, stage1Concurrency, async (meta) => {
         const symEndMs = meta.deliveryTimeMs ? Math.min(endMs, meta.deliveryTimeMs) : endMs;
-        if (!values['only-oi']) {
+        if (allowResume && isStage1Complete(store, meta.symbol, symEndMs)) {
+          s1Skipped += 1;
+        } else {
           const d1Bars = await client.fetchKlinesRange(meta.symbol, '1D', d1StartMs, symEndMs);
           store.upsertKlines(meta.symbol, '1D', d1Bars);
-
-          const h1Bars = await client.fetchKlinesRange(meta.symbol, '1h', h1WarmupStartMs, symEndMs);
-          store.upsertKlines(meta.symbol, '1h', h1Bars);
-
-          // Strictly endTime-only pagination (required for Closed contracts)
-          const funding = await client.fetchFundingHistoryEndTimeOnly(meta.symbol, h1WarmupStartMs, symEndMs);
-          store.upsertFundingEvents(meta.symbol, funding);
         }
-
-        if (!values['skip-oi']) {
-          const oi4h = await client.fetchSingleOpenInterestRange(
-            meta.symbol,
-            '4h',
-            startMs,
-            symEndMs,
-            { failOnFactor2Violation: true }
+        s1Done += 1;
+        if (s1Done % 10 === 0 || s1Done === stage1Targets.length) {
+          const elapsed = ((Date.now() - s1Start) / 1000).toFixed(1);
+          console.log(
+            `[STAGE1 1D] [${s1Done}/${stage1Targets.length}] ${meta.symbol} (${meta.status}) skipped=${s1Skipped} elapsed=${elapsed}s`
           );
-          factor2RejectCount += oi4h.factor2RejectCount;
-          store.upsertOiRows(oi4h.rows);
+        }
+      });
 
-          const oi1h = await client.fetchSingleOpenInterestRange(
-            meta.symbol,
-            '1h',
-            startMs,
-            symEndMs,
-            { failOnFactor2Violation: true }
-          );
-          factor2RejectCount += oi1h.factor2RejectCount;
-          store.upsertOiRows(oi1h.rows);
+      // Causal monthly PIT schedule (180d first-candle maturity, Top-40/50 + buffer + MAJ10)
+      let stage2Targets: PitInstrumentMeta[];
+      if (isSmoke) {
+        stage2Targets = stage1Targets;
+      } else {
+        const metaBySymbol = new Map<string, PitInstrumentMeta>();
+        for (const m of stage1Targets) metaBySymbol.set(m.symbol, m);
+
+        const pitSchedule = buildMonthlyPitUniverseSchedule(store, {
+          startMs,
+          endMs,
+          minMaturityDays: 180,
+          medianTurnoverDays: 180,
+          enterTopN: 40,
+          exitKeepTopN: 50,
+        });
+        const bufferSchedule = buildMonthlyPitUniverseSchedule(store, {
+          startMs,
+          endMs,
+          minMaturityDays: 180,
+          medianTurnoverDays: 180,
+          enterTopN: 50,
+          exitKeepTopN: 60,
+        });
+
+        const unionSet = new Set<string>();
+        for (const s of pitSchedule.allSymbols) unionSet.add(s);
+        for (const s of bufferSchedule.allSymbols) unionSet.add(s);
+        for (const s of MAJ10_SYMBOLS) {
+          if (metaBySymbol.has(s)) unionSet.add(s);
         }
 
-        const done = idx + 1;
-        if (done % 10 === 0 || done === chosen.length) {
-          const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
-          console.log(`[${done}/${chosen.length}] ${meta.symbol} (${meta.status}) elapsed=${elapsed}s`);
-        }
+        stage2Targets = Array.from(unionSet)
+          .sort((a, b) => a.localeCompare(b))
+          .map((s) => metaBySymbol.get(s))
+          .filter((m): m is PitInstrumentMeta => Boolean(m));
+
+        const s1Elapsed = ((Date.now() - s1Start) / 1000).toFixed(1);
+        console.log(
+          `[STAGE1 DONE] 1d_symbols=${stage1Targets.length} pit_top40=${pitSchedule.allSymbols.length} stage2_union=${stage2Targets.length} (incl MAJ10+buffer) elapsed=${s1Elapsed}s`
+        );
       }
+
+      targetSymbols = stage2Targets.map((i) => i.symbol);
+      closedCount = stage2Targets.filter((i) => i.status === 'Closed').length;
+
+      // Stage 2: Heavyweight 1h klines, Funding (endTime-only), 4h+1h OI (Factor-2 Guard incl. 0/0)
+      let s2Done = 0;
+      let s2Skipped = 0;
+      const s2Start = Date.now();
+      await runWithConcurrency(stage2Targets, stage2Concurrency, async (meta) => {
+        const symEndMs = meta.deliveryTimeMs ? Math.min(endMs, meta.deliveryTimeMs) : endMs;
+        if (allowResume && isStage2Complete(store, meta.symbol, startMs, symEndMs, { onlyOi, skipOi })) {
+          s2Skipped += 1;
+        } else {
+          if (!onlyOi) {
+            const h1Bars = await client.fetchKlinesRange(meta.symbol, '1h', h1WarmupStartMs, symEndMs);
+            store.upsertKlines(meta.symbol, '1h', h1Bars);
+
+            // Strictly endTime-only pagination (required for Closed contracts)
+            const funding = await client.fetchFundingHistoryEndTimeOnly(meta.symbol, h1WarmupStartMs, symEndMs);
+            store.upsertFundingEvents(meta.symbol, funding);
+          }
+
+          if (!skipOi) {
+            const oi4h = await client.fetchSingleOpenInterestRange(
+              meta.symbol,
+              '4h',
+              startMs,
+              symEndMs,
+              { failOnFactor2Violation: true }
+            );
+            factor2RejectCount += oi4h.factor2RejectCount;
+            store.upsertOiRows(oi4h.rows);
+
+            const oi1h = await client.fetchSingleOpenInterestRange(
+              meta.symbol,
+              '1h',
+              startMs,
+              symEndMs,
+              { failOnFactor2Violation: true }
+            );
+            factor2RejectCount += oi1h.factor2RejectCount;
+            store.upsertOiRows(oi1h.rows);
+          }
+        }
+
+        s2Done += 1;
+        if (s2Done % 10 === 0 || s2Done === stage2Targets.length) {
+          const elapsed = ((Date.now() - s2Start) / 1000).toFixed(1);
+          console.log(
+            `[STAGE2 FULL] [${s2Done}/${stage2Targets.length}] ${meta.symbol} (${meta.status}) skipped=${s2Skipped} elapsed=${elapsed}s`
+          );
+        }
+      });
     }
 
     const pitUniverse = buildCausalPitUniverse(store, {

@@ -564,6 +564,59 @@ export class ResearchPitStore {
       );
   }
 
+  public getSymbolRangeStatus(symbol: string): {
+    d1Count: number;
+    d1MaxTs: number | null;
+    h1Count: number;
+    h1MinTs: number | null;
+    h1MaxTs: number | null;
+    fundingCount: number;
+    fundingMaxTs: number | null;
+    oi4hCount: number;
+    oi4hMinTs: number | null;
+    oi4hMaxTs: number | null;
+    oi1hCount: number;
+    oi1hMinTs: number | null;
+    oi1hMaxTs: number | null;
+  } {
+    const norm = normalizeBybitSymbol(symbol);
+    const klineRow = (iv: '1D' | '1h') =>
+      this.db
+        .prepare(
+          'SELECT COUNT(*) AS cnt, MIN(open_time) AS min_ts, MAX(open_time) AS max_ts FROM pit_klines WHERE symbol = ? AND interval = ?'
+        )
+        .get(norm, iv) as { cnt: number; min_ts: number | null; max_ts: number | null };
+    const oiRow = (iv: '1h' | '4h') =>
+      this.db
+        .prepare(
+          'SELECT COUNT(*) AS cnt, MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts FROM pit_oi WHERE symbol = ? AND interval = ?'
+        )
+        .get(norm, iv) as { cnt: number; min_ts: number | null; max_ts: number | null };
+    const fRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt, MAX(ts_ms) AS max_ts FROM pit_funding WHERE symbol = ?')
+      .get(norm) as { cnt: number; max_ts: number | null };
+
+    const d1 = klineRow('1D');
+    const h1 = klineRow('1h');
+    const o4 = oiRow('4h');
+    const o1 = oiRow('1h');
+    return {
+      d1Count: Number(d1.cnt),
+      d1MaxTs: d1.max_ts === null ? null : Number(d1.max_ts),
+      h1Count: Number(h1.cnt),
+      h1MinTs: h1.min_ts === null ? null : Number(h1.min_ts),
+      h1MaxTs: h1.max_ts === null ? null : Number(h1.max_ts),
+      fundingCount: Number(fRow.cnt),
+      fundingMaxTs: fRow.max_ts === null ? null : Number(fRow.max_ts),
+      oi4hCount: Number(o4.cnt),
+      oi4hMinTs: o4.min_ts === null ? null : Number(o4.min_ts),
+      oi4hMaxTs: o4.max_ts === null ? null : Number(o4.max_ts),
+      oi1hCount: Number(o1.cnt),
+      oi1hMinTs: o1.min_ts === null ? null : Number(o1.min_ts),
+      oi1hMaxTs: o1.max_ts === null ? null : Number(o1.max_ts),
+    };
+  }
+
   public getManifest(snapshotId: string): StoredPitManifest | null {
     const row = this.db
       .prepare('SELECT * FROM pit_manifests WHERE pit_snapshot_id = ?')
