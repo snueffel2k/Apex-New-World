@@ -21,6 +21,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   breadthMode: 'ALL40_40PCT',
   s4bEnabled: true,
   s4bAllowLong: true,
+  e1MaxPitRank: 0,
   s4bRebalanceUtcHour: 0,
   maxOpenSlots: 5,
   maxSameDir: 3,
@@ -82,6 +83,11 @@ export function clampS4bMaxSlPct(val: number): number {
 export function clampS4bRebalanceUtcHour(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour;
   return Math.max(0, Math.min(23, Math.floor(val)));
+}
+
+export function clampE1MaxPitRank(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  return Math.floor(val);
 }
 
 export function clampHourlyScanDelaySec(val: number): number {
@@ -180,6 +186,9 @@ export function loadRuntimeConfigFromEnv(
   );
   const s4bEnabled = parseBooleanEnv(env.S4B_ENABLED, DEFAULT_RUNTIME_CONFIG.s4bEnabled);
   const s4bAllowLong = parseBooleanEnv(env.S4B_ALLOW_LONG, DEFAULT_RUNTIME_CONFIG.s4bAllowLong);
+  const e1MaxPitRank = clampE1MaxPitRank(
+    parseNumberEnv(env.E1_MAX_PIT_RANK, DEFAULT_RUNTIME_CONFIG.e1MaxPitRank)
+  );
   const s4bRebalanceUtcHour = clampS4bRebalanceUtcHour(
     parseNumberEnv(env.S4B_REBALANCE_UTC_HOUR, DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour)
   );
@@ -227,6 +236,7 @@ export function loadRuntimeConfigFromEnv(
     s4bRiskPct,
     s4bEnabled,
     s4bAllowLong,
+    e1MaxPitRank,
     s4bRebalanceUtcHour,
     inverseVolEnabled,
     cppiMode,

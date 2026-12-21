@@ -253,6 +253,7 @@ export interface RuntimeConfig {
   breadthMode: BreadthMode;
   s4bEnabled: boolean;
   s4bAllowLong: boolean;
+  e1MaxPitRank: number;
   s4bRebalanceUtcHour: number;
   maxOpenSlots: number;
   maxSameDir: number;

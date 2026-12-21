@@ -158,6 +158,7 @@ export interface PitMonthlyScheduleEntry {
 export interface PitMonthlySchedule {
   months: PitMonthlyScheduleEntry[];
   byMonthKey: Map<string, string[]>;
+  rankByMonthKey?: Map<string, Map<string, number>>;
   allSymbols: string[];
   scheduleHash: string;
 }
@@ -194,6 +195,7 @@ export function buildMonthlyPitUniverseSchedule(
 
   const months: PitMonthlyScheduleEntry[] = [];
   const byMonthKey = new Map<string, string[]>();
+  const rankByMonthKey = new Map<string, Map<string, number>>();
   const allSymbolsSet = new Set<string>();
   let prevUniverse: string[] = [];
 
@@ -212,6 +214,11 @@ export function buildMonthlyPitUniverseSchedule(
     const monthKey = formatUtcMonthKey(asOfMs);
     months.push({ monthKey, asOfMs, symbols: snap.symbols });
     byMonthKey.set(monthKey, snap.symbols);
+    const rankMap = new Map<string, number>();
+    for (const r of snap.ranked) {
+      rankMap.set(r.symbol, r.rank);
+    }
+    rankByMonthKey.set(monthKey, rankMap);
     for (const s of snap.symbols) allSymbolsSet.add(s);
     prevUniverse = snap.symbols;
 
@@ -226,6 +233,7 @@ export function buildMonthlyPitUniverseSchedule(
   return {
     months,
     byMonthKey,
+    rankByMonthKey,
     allSymbols: Array.from(allSymbolsSet).sort((a, b) => a.localeCompare(b)),
     scheduleHash,
   };
@@ -248,6 +256,27 @@ export function resolvePitUniverseForTs(
     else break;
   }
   return chosen;
+}
+
+/**
+ * Resolves the causal 1-based PIT turnover rank map (`symbol -> rank`) for `tsMs`.
+ * Returns an empty map if `rankByMonthKey` was not populated on the schedule.
+ */
+export function resolvePitRankMapForTs(
+  schedule: Pick<PitMonthlySchedule, 'months' | 'rankByMonthKey'>,
+  tsMs: number
+): ReadonlyMap<string, number> {
+  const byMonth = schedule.rankByMonthKey;
+  if (!byMonth) return new Map<string, number>();
+  const key = formatUtcMonthKey(tsMs);
+  const exact = byMonth.get(key);
+  if (exact) return exact;
+  let chosenKey: string | null = null;
+  for (const m of schedule.months) {
+    if (m.asOfMs <= tsMs) chosenKey = m.monthKey;
+    else break;
+  }
+  return (chosenKey ? byMonth.get(chosenKey) : undefined) ?? new Map<string, number>();
 }
 
 export interface BenchmarkManifestSpecEntry {

@@ -71,6 +71,8 @@ export interface FullStackReplayOptions {
   symbols: readonly string[];
   /** Optional causal PIT universe resolver returning eligible symbols for new scans at `tsMs`. */
   pitUniverseResolver?: (tsMs: number) => readonly string[];
+  /** Optional causal monthly PIT turnover rank resolver (`symbol -> 1-based rank`) for `tsMs`. */
+  pitRankResolver?: (tsMs: number) => ReadonlyMap<string, number>;
   /** Optional monthly PIT universe map keyed by UTC `'YYYY-MM'` (fallback when no resolver passed). */
   activeSymbolsByMonth?: ReadonlyMap<string, readonly string[]>;
   bars1hBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>;
@@ -313,6 +315,12 @@ export async function runFullStackReplay(
     shadowEquityUsd: initialEquityUsd,
     ...opts.configOverrides,
   };
+
+  if ((config.e1MaxPitRank ?? 0) > 0 && !opts.pitRankResolver) {
+    throw new Error(
+      `e1MaxPitRank=${config.e1MaxPitRank} requires a causal pitRankResolver in runFullStackReplay (fail-closed).`
+    );
+  }
 
   const client = new BybitV5Client({
     apiKey: twin.apiKey,
@@ -598,6 +606,10 @@ export async function runFullStackReplay(
           }
         }
 
+        const pitRankBySymbol =
+          (config.e1MaxPitRank ?? 0) > 0 && opts.pitRankResolver
+            ? opts.pitRankResolver(hourOpenMs)
+            : undefined;
         const runScan = () =>
           engine.runHourlyScanCycle({
             nowMs: twin.nowMs,
@@ -606,6 +618,7 @@ export async function runFullStackReplay(
             bars4hBySymbol: direct4h,
             macroEvents: opts.macroEvents,
             instrumentOverrides: opts.instruments,
+            pitRankBySymbol,
             klineRollRetryDelayMs: 0,
             postOnlyVerifyDelayMs: 0,
           });

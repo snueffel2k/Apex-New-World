@@ -108,6 +108,11 @@ export interface ScanCycleOptions {
    * Default: `20m` (strictly `< 60m` so prior-hour blocked signals can NEVER zombie-fire an hour late or post-GATE-01!).
    */
   entryFreshnessMs?: number;
+  /**
+   * Optional causal monthly PIT turnover rank map (`symbol -> 1-based rank`).
+   * Used exclusively for `E1_PURE` when `config.e1MaxPitRank > 0`. Never affects `S4B_XSEC` or prod default (`0`).
+   */
+  pitRankBySymbol?: ReadonlyMap<string, number>;
   postOnlyVerifyDelayMs?: number;
   klineRollRetryDelayMs?: number;
 }
@@ -1074,8 +1079,16 @@ export class ExecutionEngineV7 {
     }
 
     const allSignals: PureSignalV7[] = [];
+    const e1MaxPitRank = config.e1MaxPitRank ?? 0;
+    const pitRankBySymbol = options.pitRankBySymbol;
 
     for (const symbol of symbols) {
+      if (e1MaxPitRank > 0 && pitRankBySymbol) {
+        const rank = pitRankBySymbol.get(symbol);
+        if (rank === undefined || !Number.isFinite(rank) || rank < 1 || rank > e1MaxPitRank) {
+          continue;
+        }
+      }
       const ltfBars = bars1hBySymbol.get(symbol);
       const htfBars = bars4hBySymbol.get(symbol);
       if (!ltfBars || !htfBars || ltfBars.length === 0) continue;

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "K": 1,
-  "updated_at": "2026-12-21T09:52:00Z",
+  "K": 2,
+  "updated_at": "2026-12-21T13:00:00Z",
   "baseline_ref": "artifacts/trial_register.json",
   "entry_schema": [
     "trial_id",
@@ -45,6 +45,22 @@
         "s4bAllowLong": false
       },
       "hypothesis": "Disabling S4B_XSEC LONG entries (0 new numeric parameters, no curve-fitting) removes the structurally losing leg observed identically in both Eras of K=0 (Era 1: -22.6R, Era 2: -20.1R, Net -42.73R, PF 0.76), improving Era-1/Era-2 stability and reducing drawdowns under the active 25% SAFE-04 kill-switch.",
+      "status": "REGISTERED",
+      "metrics": {},
+      "dsr": null
+    },
+    {
+      "trial_id": "K2_E1_TOP15_LIQUIDITY",
+      "k_index": 2,
+      "sleeve": "E1_PURE",
+      "created_at": "2026-12-21T13:00:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "s4bAllowLong": false,
+        "e1MaxPitRank": 15
+      },
+      "hypothesis": "Restricting E1_PURE entries to the monthly causal PIT Top-15 most liquid symbols (e1MaxPitRank: 15, cumulative on K=1 s4bAllowLong: false; S4B_SHORT unchanged on full universe) eliminates 440 fee-intensive zero-edge altcoin trades (PIT Rank 16+: Era 1 +2.53R Gross/-13.83R Net, Era 2 +0.21R Gross/-13.84R Net, total -27.67R Net and -30.82R C1 fees), lifting portfolio Sharpe/DSR, stabilizing Era 1, and preventing SAFE-04 25% kill-switch under C2_POST_CASCADE (40 bps Alts).",
       "status": "REGISTERED",
       "metrics": {},
       "dsr": null
