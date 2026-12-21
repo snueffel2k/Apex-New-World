@@ -20,6 +20,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   maxRiskPct: 2.5,
   breadthMode: 'ALL40_40PCT',
   s4bEnabled: true,
+  s4bAllowLong: true,
   s4bRebalanceUtcHour: 0,
   maxOpenSlots: 5,
   maxSameDir: 3,
@@ -178,6 +179,7 @@ export function loadRuntimeConfigFromEnv(
     maxRiskPct
   );
   const s4bEnabled = parseBooleanEnv(env.S4B_ENABLED, DEFAULT_RUNTIME_CONFIG.s4bEnabled);
+  const s4bAllowLong = parseBooleanEnv(env.S4B_ALLOW_LONG, DEFAULT_RUNTIME_CONFIG.s4bAllowLong);
   const s4bRebalanceUtcHour = clampS4bRebalanceUtcHour(
     parseNumberEnv(env.S4B_REBALANCE_UTC_HOUR, DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour)
   );
@@ -224,6 +226,7 @@ export function loadRuntimeConfigFromEnv(
     riskPct,
     s4bRiskPct,
     s4bEnabled,
+    s4bAllowLong,
     s4bRebalanceUtcHour,
     inverseVolEnabled,
     cppiMode,

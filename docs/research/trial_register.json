@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "K": 1,
+  "updated_at": "2026-12-21T09:52:00Z",
+  "baseline_ref": "artifacts/trial_register.json",
+  "entry_schema": [
+    "trial_id",
+    "k_index",
+    "sleeve",
+    "created_at",
+    "is_neighbor_check",
+    "preset",
+    "parameter_delta",
+    "hypothesis",
+    "status",
+    "metrics",
+    "dsr"
+  ],
+  "trials": [
+    {
+      "trial_id": "K0_BASELINE_P1_H1_H2_H3_700",
+      "k_index": 0,
+      "sleeve": "PORTFOLIO_DUAL_SLEEVE",
+      "created_at": "2026-12-18T00:00:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {},
+      "hypothesis": "Frozen Fall-C Ticket 2 48M PIT truth-engine baseline (E1_PURE + S4B_XSEC LONG & SHORT, P1_H1_H2_H3_700).",
+      "status": "BASELINE",
+      "metrics": {
+        "source": "docs/research/fallc_ticket2_briefing.md",
+        "s4b_long_note": "n=292, Era1=-22.6R, Era2=-20.1R, Gross=-19.01R, Net=-42.73R, PF=0.76 (no-killswitch diagnostic)",
+        "s4b_short_note": "n=641, Era1=+23.0R, Era2=+39.9R, Gross=+118.91R, Net=+62.84R, PF=1.19 (no-killswitch diagnostic)"
+      },
+      "dsr": null
+    },
+    {
+      "trial_id": "K1_S4B_SHORT_ONLY",
+      "k_index": 1,
+      "sleeve": "S4B_XSEC",
+      "created_at": "2026-12-21T09:52:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "s4bAllowLong": false
+      },
+      "hypothesis": "Disabling S4B_XSEC LONG entries (0 new numeric parameters, no curve-fitting) removes the structurally losing leg observed identically in both Eras of K=0 (Era 1: -22.6R, Era 2: -20.1R, Net -42.73R, PF 0.76), improving Era-1/Era-2 stability and reducing drawdowns under the active 25% SAFE-04 kill-switch.",
+      "status": "REGISTERED",
+      "metrics": {},
+      "dsr": null
+    }
+  ]
+}

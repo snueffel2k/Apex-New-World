@@ -1118,6 +1118,7 @@ export class ExecutionEngineV7 {
           timeStopHours: config.s4bTimeStopHours,
           trailR: config.s4bTrailR,
           activationR: config.s4bActivationR,
+          allowLong: config.s4bAllowLong ?? true,
           includeRejected: true,
         },
       });

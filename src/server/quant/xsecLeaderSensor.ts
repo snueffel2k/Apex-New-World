@@ -40,6 +40,7 @@ export interface XsecLeaderSensorOptions {
   timeStopHours?: number;
   trailR?: number;
   activationR?: number;
+  allowLong?: boolean;
   includeRejected?: boolean;
 }
 
@@ -158,6 +159,7 @@ export function scanXsecLeaderV7(input: XsecLeaderSensorInput): PureSignalV7[] {
   const timeStopHours = opts.timeStopHours ?? S4B_DEFAULT_TIME_STOP_HOURS;
   const trailR = opts.trailR ?? S4B_DEFAULT_TRAIL_R;
   const activationR = opts.activationR ?? S4B_DEFAULT_ACTIVATION_R;
+  const allowLong = opts.allowLong ?? true;
   const includeRejected = opts.includeRejected ?? true;
 
   if (topN === 0) return [];
@@ -282,7 +284,7 @@ export function scanXsecLeaderV7(input: XsecLeaderSensorInput): PureSignalV7[] {
 
   const candidates: Array<{ item: ScoredXsecCandidate; side: SignalDirection }> = [];
 
-  if (input.breadth.all40BullShare >= longMinBreadth) {
+  if (allowLong && input.breadth.all40BullShare >= longMinBreadth) {
     const longPicks = scored.slice(0, topN);
     for (const item of longPicks) {
       candidates.push({ item, side: 'LONG' });
