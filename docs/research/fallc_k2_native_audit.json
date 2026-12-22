@@ -1,0 +1,1427 @@
+{
+  "run_id": "fallc_k2_native_audit",
+  "generated_at_iso": "2026-12-22T08:30:58.592Z",
+  "mode": "full",
+  "from_dumps": false,
+  "multiple_testing_K": 2,
+  "trial_id": "K2_E1_TOP15_LIQUIDITY",
+  "gate_prod_untouched": "ACTIVE",
+  "safe04": "ACTIVE_25PCT",
+  "elapsed_sec": 1184.1,
+  "section1_parity": {
+    "C1_VIP0_BASE": {
+      "meta": {
+        "presetKey": "C1_VIP0_BASE",
+        "slippagePreset": "C1_VIP0_BASE",
+        "trialId": "K2_E1_TOP15_LIQUIDITY",
+        "multipleTestingK": 2,
+        "mode": "full",
+        "startMs": 1669852800000,
+        "endMs": 1796083200000,
+        "midMs": 1732968000000,
+        "elapsedSec": 1182.96,
+        "initialEquityUsd": 700,
+        "finalEquityUsd": 1387.4825,
+        "replayIntrabarMaxDdPct": 18.3615,
+        "dailyCloseMaxDdPct": 18.0191,
+        "walletDbDriftUsd": 0.0005,
+        "oracleViolations": 0,
+        "violationCodes": [],
+        "killSwitchEvent": null,
+        "s4bLongCount": 0,
+        "e1RankGt15Count": 0,
+        "e1UnrankedCount": 0,
+        "fourWayR": {
+          "presetId": "C1_VIP0_BASE",
+          "tradeCount": 1152,
+          "gross_price_R": 218.31683360050428,
+          "fee_slippage_R": -91.11163071421701,
+          "funding_R": -1.3826682578495135,
+          "net_true_R": 125.82253462843785,
+          "avgGrossPriceR": 0.18951114027821553,
+          "avgFeeSlippageR": -0.07908995721720227,
+          "avgFundingR": -0.0012002328627165916,
+          "avgNetTrueR": 0.10922095019829675,
+          "profitFactorNetR": 1.2149290950671319,
+          "winRatePct": 38.02083333333333,
+          "maxConservationErr": 9.947598300641403e-14
+        },
+        "manifestSnapshotId": "fallc_k2_native_audit_2dc32135_f3fd6455_ae6f9302",
+        "manifestUniverseSize": 92,
+        "manifestMonths": 49,
+        "manifestScheduleHash": "ae6f9302a3e8042c0c9eb32a998a17a82ac8cc2abadcd7758acea1c59538c9b7"
+      },
+      "ref_diff": {
+        "dN": 0,
+        "dNetR": 0,
+        "dEq": 0,
+        "dDd": 0
+      }
+    },
+    "C2_POST_CASCADE": {
+      "meta": {
+        "presetKey": "C2_POST_CASCADE",
+        "slippagePreset": "C2_POST_CASCADE",
+        "trialId": "K2_E1_TOP15_LIQUIDITY",
+        "multipleTestingK": 2,
+        "mode": "full",
+        "startMs": 1669852800000,
+        "endMs": 1796083200000,
+        "midMs": 1732968000000,
+        "elapsedSec": 1175.49,
+        "initialEquityUsd": 700,
+        "finalEquityUsd": 936.4147,
+        "replayIntrabarMaxDdPct": 21.1996,
+        "dailyCloseMaxDdPct": 20.7679,
+        "walletDbDriftUsd": 0.0004,
+        "oracleViolations": 0,
+        "violationCodes": [],
+        "killSwitchEvent": null,
+        "s4bLongCount": 0,
+        "e1RankGt15Count": 0,
+        "e1UnrankedCount": 0,
+        "fourWayR": {
+          "presetId": "C2_POST_CASCADE",
+          "tradeCount": 1151,
+          "gross_price_R": 216.9917280615692,
+          "fee_slippage_R": -149.11576178084857,
+          "funding_R": -1.3889304690174866,
+          "net_true_R": 66.4870358117033,
+          "avgGrossPriceR": 0.18852452481456924,
+          "avgFeeSlippageR": -0.12955322483131934,
+          "avgFundingR": -0.0012067163067050275,
+          "avgNetTrueR": 0.057764583676545,
+          "profitFactorNetR": 1.1067688873554715,
+          "winRatePct": 37.27193744569939,
+          "maxConservationErr": 1.4210854715202004e-13
+        },
+        "manifestSnapshotId": "fallc_k2_native_audit_2dc32135_f3fd6455_ae6f9302",
+        "manifestUniverseSize": 92,
+        "manifestMonths": 49,
+        "manifestScheduleHash": "ae6f9302a3e8042c0c9eb32a998a17a82ac8cc2abadcd7758acea1c59538c9b7"
+      },
+      "ref_diff": {
+        "dN": 0,
+        "dNetR": 0,
+        "dEq": 0,
+        "dDd": 0
+      }
+    }
+  },
+  "section2_g5": {
+    "iterations": 10000,
+    "horizon_days": 365,
+    "seed": 42,
+    "primary_block": 5,
+    "c1_primary": {
+      "presetKey": "C1_VIP0_BASE",
+      "blockSize": 5,
+      "iterations": 10000,
+      "horizonDays": 365,
+      "seed": 42,
+      "probDd25Pct": 6.72,
+      "probDd20Pct": 18.66,
+      "probDd15Pct": 44.64,
+      "g5Status": "PASS",
+      "intrabarRatio": 1.019,
+      "intrabarScaleFactor": 1.019,
+      "probScaledDd25Pct": 7.56,
+      "ddP50Pct": 14.2521,
+      "ddP95Pct": 26.3249,
+      "ddP99Pct": 32.208,
+      "retP05Pct": -14.5922,
+      "retP50Pct": 17.4447,
+      "retP95Pct": 66.219
+    },
+    "c2_primary": {
+      "presetKey": "C2_POST_CASCADE",
+      "blockSize": 5,
+      "iterations": 10000,
+      "horizonDays": 365,
+      "seed": 42,
+      "probDd25Pct": 16,
+      "probDd20Pct": 33.83,
+      "probDd15Pct": 62.62,
+      "g5Status": "FAIL",
+      "intrabarRatio": 1.0208,
+      "intrabarScaleFactor": 1.0208,
+      "probScaledDd25Pct": 17.34,
+      "ddP50Pct": 17.0248,
+      "ddP95Pct": 30.9574,
+      "ddP99Pct": 37.2188,
+      "retP05Pct": -22.5061,
+      "retP50Pct": 6.5,
+      "retP95Pct": 50.8797
+    },
+    "all_blocks": [
+      {
+        "presetKey": "C1_VIP0_BASE",
+        "blockSize": 3,
+        "iterations": 10000,
+        "horizonDays": 365,
+        "seed": 42,
+        "probDd25Pct": 6.45,
+        "probDd20Pct": 18.42,
+        "probDd15Pct": 44.2,
+        "g5Status": "PASS",
+        "intrabarRatio": 1.019,
+        "intrabarScaleFactor": 1.019,
+        "probScaledDd25Pct": 7.2,
+        "ddP50Pct": 14.1961,
+        "ddP95Pct": 26.127,
+        "ddP99Pct": 31.9457,
+        "retP05Pct": -14.5437,
+        "retP50Pct": 17.2846,
+        "retP95Pct": 66.5634
+      },
+      {
+        "presetKey": "C1_VIP0_BASE",
+        "blockSize": 5,
+        "iterations": 10000,
+        "horizonDays": 365,
+        "seed": 42,
+        "probDd25Pct": 6.72,
+        "probDd20Pct": 18.66,
+        "probDd15Pct": 44.64,
+        "g5Status": "PASS",
+        "intrabarRatio": 1.019,
+        "intrabarScaleFactor": 1.019,
+        "probScaledDd25Pct": 7.56,
+        "ddP50Pct": 14.2521,
+        "ddP95Pct": 26.3249,
+        "ddP99Pct": 32.208,
+        "retP05Pct": -14.5922,
+        "retP50Pct": 17.4447,
+        "retP95Pct": 66.219
+      },
+      {
+        "presetKey": "C1_VIP0_BASE",
+        "blockSize": 10,
+        "iterations": 10000,
+        "horizonDays": 365,
+        "seed": 42,
+        "probDd25Pct": 7.15,
+        "probDd20Pct": 18.89,
+        "probDd15Pct": 45.39,
+        "g5Status": "PASS",
+        "intrabarRatio": 1.019,
+        "intrabarScaleFactor": 1.019,
+        "probScaledDd25Pct": 7.78,
+        "ddP50Pct": 14.4263,
+        "ddP95Pct": 26.4165,
+        "ddP99Pct": 33.069,
+        "retP05Pct": -14.932,
+        "retP50Pct": 17.692,
+        "retP95Pct": 69.1971
+      },
+      {
+        "presetKey": "C2_POST_CASCADE",
+        "blockSize": 3,
+        "iterations": 10000,
+        "horizonDays": 365,
+        "seed": 42,
+        "probDd25Pct": 15.44,
+        "probDd20Pct": 34.07,
+        "probDd15Pct": 61.97,
+        "g5Status": "FAIL",
+        "intrabarRatio": 1.0208,
+        "intrabarScaleFactor": 1.0208,
+        "probScaledDd25Pct": 16.97,
+        "ddP50Pct": 16.9494,
+        "ddP95Pct": 30.7119,
+        "ddP99Pct": 37.1591,
+        "retP05Pct": -22.4869,
+        "retP50Pct": 6.3016,
+        "retP95Pct": 50.9128
+      },
+      {
+        "presetKey": "C2_POST_CASCADE",
+        "blockSize": 5,
+        "iterations": 10000,
+        "horizonDays": 365,
+        "seed": 42,
+        "probDd25Pct": 16,
+        "probDd20Pct": 33.83,
+        "probDd15Pct": 62.62,
+        "g5Status": "FAIL",
+        "intrabarRatio": 1.0208,
+        "intrabarScaleFactor": 1.0208,
+        "probScaledDd25Pct": 17.34,
+        "ddP50Pct": 17.0248,
+        "ddP95Pct": 30.9574,
+        "ddP99Pct": 37.2188,
+        "retP05Pct": -22.5061,
+        "retP50Pct": 6.5,
+        "retP95Pct": 50.8797
+      },
+      {
+        "presetKey": "C2_POST_CASCADE",
+        "blockSize": 10,
+        "iterations": 10000,
+        "horizonDays": 365,
+        "seed": 42,
+        "probDd25Pct": 15.91,
+        "probDd20Pct": 34.59,
+        "probDd15Pct": 63.36,
+        "g5Status": "FAIL",
+        "intrabarRatio": 1.0208,
+        "intrabarScaleFactor": 1.0208,
+        "probScaledDd25Pct": 17.26,
+        "ddP50Pct": 17.1349,
+        "ddP95Pct": 31.1844,
+        "ddP99Pct": 37.964,
+        "retP05Pct": -23.0528,
+        "retP50Pct": 6.7066,
+        "retP95Pct": 53.1781
+      }
+    ]
+  },
+  "section3_stability": {
+    "best_half_year": "2026-H1",
+    "total_all": {
+      "total": {
+        "n": 1152,
+        "winRatePct": 38.0208,
+        "grossR": 218.3168,
+        "feeSlipR": -91.1116,
+        "fundingR": -1.3827,
+        "netR": 125.8225,
+        "avgNetR": 0.1092,
+        "pf": 1.2149
+      },
+      "e1": {
+        "n": 448,
+        "winRatePct": 39.5089,
+        "grossR": 88.0098,
+        "feeSlipR": -29.3668,
+        "fundingR": -1.1516,
+        "netR": 57.4914,
+        "avgNetR": 0.1283,
+        "pf": 1.2708
+      },
+      "s4b": {
+        "n": 704,
+        "winRatePct": 37.0739,
+        "grossR": 130.3071,
+        "feeSlipR": -61.7449,
+        "fundingR": -0.2311,
+        "netR": 68.3311,
+        "avgNetR": 0.0971,
+        "pf": 1.1832
+      }
+    },
+    "total_ex_best": {
+      "total": {
+        "n": 998,
+        "winRatePct": 37.2745,
+        "grossR": 166.8597,
+        "feeSlipR": -78.1406,
+        "fundingR": 0.3647,
+        "netR": 89.0839,
+        "avgNetR": 0.0893,
+        "pf": 1.1731
+      },
+      "e1": {
+        "n": 390,
+        "winRatePct": 39.7436,
+        "grossR": 75.5528,
+        "feeSlipR": -24.7446,
+        "fundingR": -1.0161,
+        "netR": 49.7921,
+        "avgNetR": 0.1277,
+        "pf": 1.2712
+      },
+      "s4b": {
+        "n": 608,
+        "winRatePct": 35.6908,
+        "grossR": 91.307,
+        "feeSlipR": -53.396,
+        "fundingR": 1.3808,
+        "netR": 39.2918,
+        "avgNetR": 0.0646,
+        "pf": 1.1187
+      }
+    },
+    "half_years": [
+      {
+        "halfYear": "2022-H2",
+        "total": {
+          "n": 33,
+          "winRatePct": 42.4242,
+          "grossR": 25.7867,
+          "feeSlipR": -3.5985,
+          "fundingR": -0.231,
+          "netR": 21.9572,
+          "avgNetR": 0.6654,
+          "pf": 2.7769
+        },
+        "e1": {
+          "n": 11,
+          "winRatePct": 18.1818,
+          "grossR": -3.4467,
+          "feeSlipR": -1.4107,
+          "fundingR": 0.0828,
+          "netR": -4.7747,
+          "avgNetR": -0.4341,
+          "pf": 0.2116
+        },
+        "s4b": {
+          "n": 22,
+          "winRatePct": 54.5455,
+          "grossR": 29.2335,
+          "feeSlipR": -2.1878,
+          "fundingR": -0.3138,
+          "netR": 26.7319,
+          "avgNetR": 1.2151,
+          "pf": 5.2426
+        }
+      },
+      {
+        "halfYear": "2023-H1",
+        "total": {
+          "n": 142,
+          "winRatePct": 33.0986,
+          "grossR": 15.625,
+          "feeSlipR": -12.8197,
+          "fundingR": 0.0036,
+          "netR": 2.809,
+          "avgNetR": 0.0198,
+          "pf": 1.0351
+        },
+        "e1": {
+          "n": 54,
+          "winRatePct": 27.7778,
+          "grossR": -4.4626,
+          "feeSlipR": -3.699,
+          "fundingR": -0.1845,
+          "netR": -8.346,
+          "avgNetR": -0.1546,
+          "pf": 0.7495
+        },
+        "s4b": {
+          "n": 88,
+          "winRatePct": 36.3636,
+          "grossR": 20.0876,
+          "feeSlipR": -9.1207,
+          "fundingR": 0.1881,
+          "netR": 11.155,
+          "avgNetR": 0.1268,
+          "pf": 1.2391
+        }
+      },
+      {
+        "halfYear": "2023-H2",
+        "total": {
+          "n": 133,
+          "winRatePct": 39.8496,
+          "grossR": 18.0885,
+          "feeSlipR": -12.4467,
+          "fundingR": 0.0694,
+          "netR": 5.7112,
+          "avgNetR": 0.0429,
+          "pf": 1.0868
+        },
+        "e1": {
+          "n": 60,
+          "winRatePct": 38.3333,
+          "grossR": 8.7227,
+          "feeSlipR": -4.6896,
+          "fundingR": -0.3022,
+          "netR": 3.7309,
+          "avgNetR": 0.0622,
+          "pf": 1.134
+        },
+        "s4b": {
+          "n": 73,
+          "winRatePct": 41.0959,
+          "grossR": 9.3658,
+          "feeSlipR": -7.757,
+          "fundingR": 0.3716,
+          "netR": 1.9803,
+          "avgNetR": 0.0271,
+          "pf": 1.0522
+        }
+      },
+      {
+        "halfYear": "2024-H1",
+        "total": {
+          "n": 142,
+          "winRatePct": 40.1408,
+          "grossR": 18.1052,
+          "feeSlipR": -10.2617,
+          "fundingR": 0.6724,
+          "netR": 8.5159,
+          "avgNetR": 0.06,
+          "pf": 1.1138
+        },
+        "e1": {
+          "n": 50,
+          "winRatePct": 44,
+          "grossR": 3.9345,
+          "feeSlipR": -2.864,
+          "fundingR": -0.0991,
+          "netR": 0.9714,
+          "avgNetR": 0.0194,
+          "pf": 1.0382
+        },
+        "s4b": {
+          "n": 92,
+          "winRatePct": 38.0435,
+          "grossR": 14.1707,
+          "feeSlipR": -7.3977,
+          "fundingR": 0.7715,
+          "netR": 7.5445,
+          "avgNetR": 0.082,
+          "pf": 1.1528
+        }
+      },
+      {
+        "halfYear": "2024-H2",
+        "total": {
+          "n": 134,
+          "winRatePct": 38.0597,
+          "grossR": 24.1357,
+          "feeSlipR": -8.8124,
+          "fundingR": -0.1792,
+          "netR": 15.1441,
+          "avgNetR": 0.113,
+          "pf": 1.2323
+        },
+        "e1": {
+          "n": 59,
+          "winRatePct": 42.3729,
+          "grossR": 18.7714,
+          "feeSlipR": -2.9397,
+          "fundingR": -0.3027,
+          "netR": 15.529,
+          "avgNetR": 0.2632,
+          "pf": 1.6298
+        },
+        "s4b": {
+          "n": 75,
+          "winRatePct": 34.6667,
+          "grossR": 5.3643,
+          "feeSlipR": -5.8726,
+          "fundingR": 0.1235,
+          "netR": -0.3848,
+          "avgNetR": -0.0051,
+          "pf": 0.9905
+        }
+      },
+      {
+        "halfYear": "2025-H1",
+        "total": {
+          "n": 138,
+          "winRatePct": 33.3333,
+          "grossR": 8.0068,
+          "feeSlipR": -8.5384,
+          "fundingR": 0.126,
+          "netR": -0.4055,
+          "avgNetR": -0.0029,
+          "pf": 0.9942
+        },
+        "e1": {
+          "n": 54,
+          "winRatePct": 37.037,
+          "grossR": 5.8873,
+          "feeSlipR": -2.4631,
+          "fundingR": -0.0686,
+          "netR": 3.3556,
+          "avgNetR": 0.0621,
+          "pf": 1.1404
+        },
+        "s4b": {
+          "n": 84,
+          "winRatePct": 30.9524,
+          "grossR": 2.1195,
+          "feeSlipR": -6.0753,
+          "fundingR": 0.1946,
+          "netR": -3.7611,
+          "avgNetR": -0.0448,
+          "pf": 0.919
+        }
+      },
+      {
+        "halfYear": "2025-H2",
+        "total": {
+          "n": 147,
+          "winRatePct": 36.7347,
+          "grossR": 28.2453,
+          "feeSlipR": -10.7725,
+          "fundingR": -0.3266,
+          "netR": 17.1462,
+          "avgNetR": 0.1166,
+          "pf": 1.2157
+        },
+        "e1": {
+          "n": 53,
+          "winRatePct": 47.1698,
+          "grossR": 31.7983,
+          "feeSlipR": -3.1281,
+          "fundingR": -0.1071,
+          "netR": 28.5631,
+          "avgNetR": 0.5389,
+          "pf": 2.3615
+        },
+        "s4b": {
+          "n": 94,
+          "winRatePct": 30.8511,
+          "grossR": -3.553,
+          "feeSlipR": -7.6444,
+          "fundingR": -0.2195,
+          "netR": -11.4169,
+          "avgNetR": -0.1215,
+          "pf": 0.8049
+        }
+      },
+      {
+        "halfYear": "2026-H1",
+        "total": {
+          "n": 154,
+          "winRatePct": 42.8571,
+          "grossR": 51.4571,
+          "feeSlipR": -12.971,
+          "fundingR": -1.7474,
+          "netR": 36.7386,
+          "avgNetR": 0.2386,
+          "pf": 1.5196
+        },
+        "e1": {
+          "n": 58,
+          "winRatePct": 37.931,
+          "grossR": 12.457,
+          "feeSlipR": -4.6222,
+          "fundingR": -0.1355,
+          "netR": 7.6993,
+          "avgNetR": 0.1327,
+          "pf": 1.2682
+        },
+        "s4b": {
+          "n": 96,
+          "winRatePct": 45.8333,
+          "grossR": 39.0001,
+          "feeSlipR": -8.3488,
+          "fundingR": -1.6119,
+          "netR": 29.0394,
+          "avgNetR": 0.3025,
+          "pf": 1.6915
+        }
+      },
+      {
+        "halfYear": "2026-H2",
+        "total": {
+          "n": 129,
+          "winRatePct": 38.7597,
+          "grossR": 28.8663,
+          "feeSlipR": -10.8907,
+          "fundingR": 0.2301,
+          "netR": 18.2057,
+          "avgNetR": 0.1411,
+          "pf": 1.2724
+        },
+        "e1": {
+          "n": 49,
+          "winRatePct": 46.9388,
+          "grossR": 14.3478,
+          "feeSlipR": -3.5503,
+          "fundingR": -0.0347,
+          "netR": 10.7628,
+          "avgNetR": 0.2196,
+          "pf": 1.5018
+        },
+        "s4b": {
+          "n": 80,
+          "winRatePct": 33.75,
+          "grossR": 14.5186,
+          "feeSlipR": -7.3404,
+          "fundingR": 0.2648,
+          "netR": 7.4429,
+          "avgNetR": 0.093,
+          "pf": 1.164
+        }
+      }
+    ],
+    "concentration_summary": {
+      "TOTAL": [
+        {
+          "label": "All",
+          "stats": {
+            "n": 1152,
+            "winRatePct": 38.0208,
+            "grossR": 218.3168,
+            "feeSlipR": -91.1116,
+            "fundingR": -1.3827,
+            "netR": 125.8225,
+            "avgNetR": 0.1092,
+            "pf": 1.2149
+          },
+          "removedSymbols": []
+        },
+        {
+          "label": "exTop1",
+          "stats": {
+            "n": 1118,
+            "winRatePct": 38.0143,
+            "grossR": 197.0009,
+            "feeSlipR": -88.0807,
+            "fundingR": -1.3015,
+            "netR": 107.6187,
+            "avgNetR": 0.0963,
+            "pf": 1.1892
+          },
+          "removedSymbols": [
+            "XRPUSDT"
+          ]
+        },
+        {
+          "label": "exTop3",
+          "stats": {
+            "n": 1037,
+            "winRatePct": 37.4156,
+            "grossR": 161.4237,
+            "feeSlipR": -81.9371,
+            "fundingR": -0.8343,
+            "netR": 78.6522,
+            "avgNetR": 0.0758,
+            "pf": 1.1478
+          },
+          "removedSymbols": [
+            "XRPUSDT",
+            "BNBUSDT",
+            "SOLUSDT"
+          ]
+        },
+        {
+          "label": "exTop5",
+          "stats": {
+            "n": 959,
+            "winRatePct": 36.8092,
+            "grossR": 128.591,
+            "feeSlipR": -75.5157,
+            "fundingR": -0.9102,
+            "netR": 52.1651,
+            "avgNetR": 0.0544,
+            "pf": 1.1048
+          },
+          "removedSymbols": [
+            "XRPUSDT",
+            "BNBUSDT",
+            "SOLUSDT",
+            "AVAXUSDT",
+            "OPUSDT"
+          ]
+        }
+      ],
+      "E1_PURE": [
+        {
+          "label": "All",
+          "stats": {
+            "n": 448,
+            "winRatePct": 39.5089,
+            "grossR": 88.0098,
+            "feeSlipR": -29.3668,
+            "fundingR": -1.1516,
+            "netR": 57.4914,
+            "avgNetR": 0.1283,
+            "pf": 1.2708
+          },
+          "removedSymbols": []
+        },
+        {
+          "label": "exTop1",
+          "stats": {
+            "n": 422,
+            "winRatePct": 39.0995,
+            "grossR": 63.7621,
+            "feeSlipR": -27.2764,
+            "fundingR": -1.03,
+            "netR": 35.4557,
+            "avgNetR": 0.084,
+            "pf": 1.1768
+          },
+          "removedSymbols": [
+            "XRPUSDT"
+          ]
+        },
+        {
+          "label": "exTop3",
+          "stats": {
+            "n": 339,
+            "winRatePct": 37.4631,
+            "grossR": 37.3966,
+            "feeSlipR": -22.4462,
+            "fundingR": -0.3329,
+            "netR": 14.6175,
+            "avgNetR": 0.0431,
+            "pf": 1.0893
+          },
+          "removedSymbols": [
+            "XRPUSDT",
+            "BTCUSDT",
+            "SOLUSDT"
+          ]
+        },
+        {
+          "label": "exTop5",
+          "stats": {
+            "n": 315,
+            "winRatePct": 36.1905,
+            "grossR": 25.3509,
+            "feeSlipR": -21.2526,
+            "fundingR": -0.3073,
+            "netR": 3.791,
+            "avgNetR": 0.012,
+            "pf": 1.0242
+          },
+          "removedSymbols": [
+            "XRPUSDT",
+            "BTCUSDT",
+            "SOLUSDT",
+            "ENAUSDT",
+            "TIAUSDT"
+          ]
+        }
+      ],
+      "S4B_SHORT": [
+        {
+          "label": "All",
+          "stats": {
+            "n": 704,
+            "winRatePct": 37.0739,
+            "grossR": 130.3071,
+            "feeSlipR": -61.7449,
+            "fundingR": -0.2311,
+            "netR": 68.3311,
+            "avgNetR": 0.0971,
+            "pf": 1.1832
+          },
+          "removedSymbols": []
+        },
+        {
+          "label": "exTop1",
+          "stats": {
+            "n": 681,
+            "winRatePct": 36.417,
+            "grossR": 113.0064,
+            "feeSlipR": -59.3759,
+            "fundingR": -0.3266,
+            "netR": 53.3039,
+            "avgNetR": 0.0783,
+            "pf": 1.1463
+          },
+          "removedSymbols": [
+            "AVAXUSDT"
+          ]
+        },
+        {
+          "label": "exTop3",
+          "stats": {
+            "n": 651,
+            "winRatePct": 35.7911,
+            "grossR": 82.9213,
+            "feeSlipR": -56.4247,
+            "fundingR": -0.3581,
+            "netR": 26.1386,
+            "avgNetR": 0.0402,
+            "pf": 1.0749
+          },
+          "removedSymbols": [
+            "AVAXUSDT",
+            "BNBUSDT",
+            "GALAUSDT"
+          ]
+        },
+        {
+          "label": "exTop5",
+          "stats": {
+            "n": 613,
+            "winRatePct": 35.0734,
+            "grossR": 57.263,
+            "feeSlipR": -53.4744,
+            "fundingR": -0.2012,
+            "netR": 3.5874,
+            "avgNetR": 0.0059,
+            "pf": 1.0108
+          },
+          "removedSymbols": [
+            "AVAXUSDT",
+            "BNBUSDT",
+            "GALAUSDT",
+            "GMTUSDT",
+            "OPUSDT"
+          ]
+        }
+      ]
+    },
+    "top10_total": [
+      {
+        "symbol": "XRPUSDT",
+        "n": 34,
+        "winRatePct": 38.2353,
+        "grossR": 21.3159,
+        "feeSlipR": -3.031,
+        "fundingR": -0.0811,
+        "netR": 18.2038,
+        "avgNetR": 0.5354,
+        "pf": 2.0936,
+        "era1NetR": 1.6348,
+        "era2NetR": 16.569
+      },
+      {
+        "symbol": "BNBUSDT",
+        "n": 25,
+        "winRatePct": 44,
+        "grossR": 18.5526,
+        "feeSlipR": -3.0935,
+        "fundingR": -0.1886,
+        "netR": 15.2704,
+        "avgNetR": 0.6108,
+        "pf": 2.1489,
+        "era1NetR": 3.9063,
+        "era2NetR": 11.3641
+      },
+      {
+        "symbol": "SOLUSDT",
+        "n": 56,
+        "winRatePct": 46.4286,
+        "grossR": 17.0247,
+        "feeSlipR": -3.05,
+        "fundingR": -0.2786,
+        "netR": 13.696,
+        "avgNetR": 0.2446,
+        "pf": 1.5873,
+        "era1NetR": 0.9822,
+        "era2NetR": 12.7138
+      },
+      {
+        "symbol": "AVAXUSDT",
+        "n": 41,
+        "winRatePct": 46.3415,
+        "grossR": 17.2815,
+        "feeSlipR": -3.9598,
+        "fundingR": 0.1767,
+        "netR": 13.4984,
+        "avgNetR": 0.3292,
+        "pf": 1.7636,
+        "era1NetR": 2.7494,
+        "era2NetR": 10.749
+      },
+      {
+        "symbol": "OPUSDT",
+        "n": 37,
+        "winRatePct": 43.2432,
+        "grossR": 15.5511,
+        "feeSlipR": -2.4617,
+        "fundingR": -0.1008,
+        "netR": 12.9887,
+        "avgNetR": 0.351,
+        "pf": 1.7808,
+        "era1NetR": 4.2821,
+        "era2NetR": 8.7066
+      },
+      {
+        "symbol": "SUIUSDT",
+        "n": 37,
+        "winRatePct": 43.2432,
+        "grossR": 15.3281,
+        "feeSlipR": -2.5403,
+        "fundingR": 0.1445,
+        "netR": 12.9324,
+        "avgNetR": 0.3495,
+        "pf": 1.7934,
+        "era1NetR": 2.3841,
+        "era2NetR": 10.5482
+      },
+      {
+        "symbol": "BTCUSDT",
+        "n": 58,
+        "winRatePct": 44.8276,
+        "grossR": 16.3414,
+        "feeSlipR": -3.6298,
+        "fundingR": -0.2343,
+        "netR": 12.4772,
+        "avgNetR": 0.2151,
+        "pf": 1.4639,
+        "era1NetR": 12.9643,
+        "era2NetR": -0.4871
+      },
+      {
+        "symbol": "GMTUSDT",
+        "n": 16,
+        "winRatePct": 50,
+        "grossR": 13.4531,
+        "feeSlipR": -1.3117,
+        "fundingR": -0.0846,
+        "netR": 12.0569,
+        "avgNetR": 0.7536,
+        "pf": 2.7461,
+        "era1NetR": 12.0569,
+        "era2NetR": 0
+      },
+      {
+        "symbol": "GALAUSDT",
+        "n": 15,
+        "winRatePct": 46.6667,
+        "grossR": 12.5592,
+        "feeSlipR": -1.2966,
+        "fundingR": 0.205,
+        "netR": 11.4676,
+        "avgNetR": 0.7645,
+        "pf": 2.506,
+        "era1NetR": 13.6458,
+        "era2NetR": -2.1782
+      },
+      {
+        "symbol": "BITUSDT",
+        "n": 8,
+        "winRatePct": 50,
+        "grossR": 9.4777,
+        "feeSlipR": -0.9973,
+        "fundingR": 0.0658,
+        "netR": 8.5463,
+        "avgNetR": 1.0683,
+        "pf": 3.7192,
+        "era1NetR": 8.5463,
+        "era2NetR": 0
+      }
+    ],
+    "flop5_total": [
+      {
+        "symbol": "WLDUSDT",
+        "n": 28,
+        "winRatePct": 21.4286,
+        "grossR": -12.2852,
+        "feeSlipR": -1.749,
+        "fundingR": -0.1052,
+        "netR": -14.1394,
+        "avgNetR": -0.505,
+        "pf": 0.2904,
+        "era1NetR": -3.2039,
+        "era2NetR": -10.9356
+      },
+      {
+        "symbol": "LINKUSDT",
+        "n": 30,
+        "winRatePct": 30,
+        "grossR": -6.429,
+        "feeSlipR": -2.7046,
+        "fundingR": 0.1164,
+        "netR": -9.0172,
+        "avgNetR": -0.3006,
+        "pf": 0.5026,
+        "era1NetR": -8.196,
+        "era2NetR": -0.8212
+      },
+      {
+        "symbol": "TONUSDT",
+        "n": 19,
+        "winRatePct": 15.7895,
+        "grossR": -7.1577,
+        "feeSlipR": -1.8153,
+        "fundingR": 0.093,
+        "netR": -8.88,
+        "avgNetR": -0.4674,
+        "pf": 0.3676,
+        "era1NetR": -4.1779,
+        "era2NetR": -4.7021
+      },
+      {
+        "symbol": "NEARUSDT",
+        "n": 17,
+        "winRatePct": 23.5294,
+        "grossR": -5.9829,
+        "feeSlipR": -1.3165,
+        "fundingR": -0.0163,
+        "netR": -7.3157,
+        "avgNetR": -0.4303,
+        "pf": 0.3448,
+        "era1NetR": 0.9209,
+        "era2NetR": -8.2366
+      },
+      {
+        "symbol": "LTCUSDT",
+        "n": 26,
+        "winRatePct": 30.7692,
+        "grossR": -4.7271,
+        "feeSlipR": -2.5082,
+        "fundingR": 0.0534,
+        "netR": -7.1819,
+        "avgNetR": -0.2762,
+        "pf": 0.4419,
+        "era1NetR": -5.3209,
+        "era2NetR": -1.861
+      }
+    ]
+  },
+  "section4_e1_deep_dive": {
+    "pit_rank": [
+      {
+        "label": "Rank 1-5",
+        "era1": {
+          "n": 86,
+          "winRatePct": 46.5116,
+          "grossR": 26.3681,
+          "feeSlipR": -5.5605,
+          "fundingR": -0.8411,
+          "netR": 19.9665,
+          "avgNetR": 0.2322,
+          "pf": 1.5239
+        },
+        "era2": {
+          "n": 73,
+          "winRatePct": 41.0959,
+          "grossR": 31.079,
+          "feeSlipR": -4.9277,
+          "fundingR": -0.3502,
+          "netR": 25.8012,
+          "avgNetR": 0.3534,
+          "pf": 1.7395
+        },
+        "total": {
+          "n": 159,
+          "winRatePct": 44.0252,
+          "grossR": 57.4472,
+          "feeSlipR": -10.4882,
+          "fundingR": -1.1913,
+          "netR": 45.7676,
+          "avgNetR": 0.2878,
+          "pf": 1.6269
+        }
+      },
+      {
+        "label": "Rank 6-10",
+        "era1": {
+          "n": 72,
+          "winRatePct": 34.7222,
+          "grossR": 6.4585,
+          "feeSlipR": -4.5407,
+          "fundingR": -0.0728,
+          "netR": 1.8451,
+          "avgNetR": 0.0256,
+          "pf": 1.0522
+        },
+        "era2": {
+          "n": 72,
+          "winRatePct": 38.8889,
+          "grossR": 13.4395,
+          "feeSlipR": -4.2391,
+          "fundingR": 0.0407,
+          "netR": 9.2411,
+          "avgNetR": 0.1283,
+          "pf": 1.2748
+        },
+        "total": {
+          "n": 144,
+          "winRatePct": 36.8056,
+          "grossR": 19.898,
+          "feeSlipR": -8.7798,
+          "fundingR": -0.0321,
+          "netR": 11.0862,
+          "avgNetR": 0.077,
+          "pf": 1.1607
+        }
+      },
+      {
+        "label": "Rank 11-15",
+        "era1": {
+          "n": 69,
+          "winRatePct": 27.5362,
+          "grossR": -13.5279,
+          "feeSlipR": -5.1903,
+          "fundingR": 0.1441,
+          "netR": -18.5742,
+          "avgNetR": -0.2692,
+          "pf": 0.5586
+        },
+        "era2": {
+          "n": 76,
+          "winRatePct": 46.0526,
+          "grossR": 24.1925,
+          "feeSlipR": -4.9085,
+          "fundingR": -0.0723,
+          "netR": 19.2118,
+          "avgNetR": 0.2528,
+          "pf": 1.6794
+        },
+        "total": {
+          "n": 145,
+          "winRatePct": 37.2414,
+          "grossR": 10.6646,
+          "feeSlipR": -10.0988,
+          "fundingR": 0.0717,
+          "netR": 0.6376,
+          "avgNetR": 0.0044,
+          "pf": 1.0091
+        }
+      }
+    ],
+    "coin_atr_pct": [
+      {
+        "label": "< 0.8%",
+        "era1": {
+          "n": 36,
+          "winRatePct": 36.1111,
+          "grossR": 9.9497,
+          "feeSlipR": -4.1306,
+          "fundingR": -0.1617,
+          "netR": 5.6575,
+          "avgNetR": 0.1572,
+          "pf": 1.2974
+        },
+        "era2": {
+          "n": 31,
+          "winRatePct": 35.4839,
+          "grossR": 10.5255,
+          "feeSlipR": -3.6523,
+          "fundingR": -0.154,
+          "netR": 6.7193,
+          "avgNetR": 0.2168,
+          "pf": 1.3841
+        },
+        "total": {
+          "n": 67,
+          "winRatePct": 35.8209,
+          "grossR": 20.4753,
+          "feeSlipR": -7.7828,
+          "fundingR": -0.3157,
+          "netR": 12.3767,
+          "avgNetR": 0.1847,
+          "pf": 1.3389
+        }
+      },
+      {
+        "label": "0.8-1.5%",
+        "era1": {
+          "n": 101,
+          "winRatePct": 40.5941,
+          "grossR": 12.1742,
+          "feeSlipR": -7.3232,
+          "fundingR": -0.467,
+          "netR": 4.384,
+          "avgNetR": 0.0434,
+          "pf": 1.0881
+        },
+        "era2": {
+          "n": 87,
+          "winRatePct": 42.5287,
+          "grossR": 20.3223,
+          "feeSlipR": -6.085,
+          "fundingR": -0.3235,
+          "netR": 13.9138,
+          "avgNetR": 0.1599,
+          "pf": 1.3733
+        },
+        "total": {
+          "n": 188,
+          "winRatePct": 41.4894,
+          "grossR": 32.4965,
+          "feeSlipR": -13.4082,
+          "fundingR": -0.7905,
+          "netR": 18.2978,
+          "avgNetR": 0.0973,
+          "pf": 1.2103
+        }
+      },
+      {
+        "label": "1.5-2.5%",
+        "era1": {
+          "n": 64,
+          "winRatePct": 32.8125,
+          "grossR": -7.3881,
+          "feeSlipR": -3.0148,
+          "fundingR": -0.0374,
+          "netR": -10.4403,
+          "avgNetR": -0.1631,
+          "pf": 0.6858
+        },
+        "era2": {
+          "n": 68,
+          "winRatePct": 45.5882,
+          "grossR": 35.8395,
+          "feeSlipR": -3.2036,
+          "fundingR": 0.1222,
+          "netR": 32.7582,
+          "avgNetR": 0.4817,
+          "pf": 2.2164
+        },
+        "total": {
+          "n": 132,
+          "winRatePct": 39.3939,
+          "grossR": 28.4514,
+          "feeSlipR": -6.2183,
+          "fundingR": 0.0848,
+          "netR": 22.3179,
+          "avgNetR": 0.1691,
+          "pf": 1.371
+        }
+      },
+      {
+        "label": "> 2.5%",
+        "era1": {
+          "n": 26,
+          "winRatePct": 34.6154,
+          "grossR": 4.5629,
+          "feeSlipR": -0.823,
+          "fundingR": -0.1037,
+          "netR": 3.6361,
+          "avgNetR": 0.1399,
+          "pf": 1.2688
+        },
+        "era2": {
+          "n": 35,
+          "winRatePct": 40,
+          "grossR": 2.0238,
+          "feeSlipR": -1.1344,
+          "fundingR": -0.0265,
+          "netR": 0.8628,
+          "avgNetR": 0.0247,
+          "pf": 1.0571
+        },
+        "total": {
+          "n": 61,
+          "winRatePct": 37.7049,
+          "grossR": 6.5866,
+          "feeSlipR": -1.9574,
+          "fundingR": -0.1302,
+          "netR": 4.499,
+          "avgNetR": 0.0738,
+          "pf": 1.1572
+        }
+      }
+    ],
+    "sl_dist_pct": [
+      {
+        "label": "<= 2.5%",
+        "era1": {
+          "n": 63,
+          "winRatePct": 33.3333,
+          "grossR": 11.3611,
+          "feeSlipR": -7.565,
+          "fundingR": -0.1833,
+          "netR": 3.6128,
+          "avgNetR": 0.0573,
+          "pf": 1.102
+        },
+        "era2": {
+          "n": 56,
+          "winRatePct": 41.0714,
+          "grossR": 15.1186,
+          "feeSlipR": -6.4566,
+          "fundingR": -0.284,
+          "netR": 8.378,
+          "avgNetR": 0.1496,
+          "pf": 1.2972
+        },
+        "total": {
+          "n": 119,
+          "winRatePct": 36.9748,
+          "grossR": 26.4798,
+          "feeSlipR": -14.0216,
+          "fundingR": -0.4674,
+          "netR": 11.9908,
+          "avgNetR": 0.1008,
+          "pf": 1.1885
+        }
+      },
+      {
+        "label": "2.5-3.5%",
+        "era1": {
+          "n": 39,
+          "winRatePct": 41.0256,
+          "grossR": -1.2112,
+          "feeSlipR": -2.5144,
+          "fundingR": -0.264,
+          "netR": -3.9896,
+          "avgNetR": -0.1023,
+          "pf": 0.7811
+        },
+        "era2": {
+          "n": 37,
+          "winRatePct": 40.5405,
+          "grossR": 7.5203,
+          "feeSlipR": -2.726,
+          "fundingR": -0.0086,
+          "netR": 4.7857,
+          "avgNetR": 0.1293,
+          "pf": 1.2649
+        },
+        "total": {
+          "n": 76,
+          "winRatePct": 40.7895,
+          "grossR": 6.3091,
+          "feeSlipR": -5.2403,
+          "fundingR": -0.2726,
+          "netR": 0.7962,
+          "avgNetR": 0.0105,
+          "pf": 1.0219
+        }
+      },
+      {
+        "label": "3.5-4.5%",
+        "era1": {
+          "n": 42,
+          "winRatePct": 40.4762,
+          "grossR": 4.5317,
+          "feeSlipR": -2.3081,
+          "fundingR": -0.1498,
+          "netR": 2.0738,
+          "avgNetR": 0.0494,
+          "pf": 1.0936
+        },
+        "era2": {
+          "n": 23,
+          "winRatePct": 39.1304,
+          "grossR": 10.0328,
+          "feeSlipR": -1.1945,
+          "fundingR": -0.0401,
+          "netR": 8.7982,
+          "avgNetR": 0.3825,
+          "pf": 2.1075
+        },
+        "total": {
+          "n": 65,
+          "winRatePct": 40,
+          "grossR": 14.5644,
+          "feeSlipR": -3.5026,
+          "fundingR": -0.1899,
+          "netR": 10.872,
+          "avgNetR": 0.1673,
+          "pf": 1.3613
+        }
+      },
+      {
+        "label": "> 4.5%",
+        "era1": {
+          "n": 83,
+          "winRatePct": 36.1446,
+          "grossR": 4.6172,
+          "feeSlipR": -2.9041,
+          "fundingR": -0.1727,
+          "netR": 1.5403,
+          "avgNetR": 0.0186,
+          "pf": 1.0388
+        },
+        "era2": {
+          "n": 105,
+          "winRatePct": 43.8095,
+          "grossR": 36.0393,
+          "feeSlipR": -3.6981,
+          "fundingR": -0.049,
+          "netR": 32.2922,
+          "avgNetR": 0.3075,
+          "pf": 1.7583
+        },
+        "total": {
+          "n": 188,
+          "winRatePct": 40.4255,
+          "grossR": 40.6565,
+          "feeSlipR": -6.6023,
+          "fundingR": -0.2217,
+          "netR": 33.8325,
+          "avgNetR": 0.18,
+          "pf": 1.4109
+        }
+      }
+    ]
+  }
+}
