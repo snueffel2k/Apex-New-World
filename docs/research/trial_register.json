@@ -2,7 +2,7 @@
   "schema_version": "2.0.0",
   "schemaVersion": 2,
   "K": 2,
-  "updated_at": "2026-12-23T17:28:12.432Z",
+  "updated_at": "2026-12-23T19:14:49.370Z",
   "baseline_ref": "artifacts/trial_register.json",
   "k_eff_accounting": {
     "k_eff_legacy_v71_estimate": [
@@ -1726,12 +1726,160 @@
         "maxConcurrent": 3
       },
       "hypothesis": "Pre-registered daily 20-day Donchian breakout long sleeve on causal PIT Top-15 linear perpetuals with 1h worst-case hardware stop (2.5x Wilder ATR-14D) and 10-day Donchian low exit, designed as a low-correlation trend diversifier to P0A_K2_H3.",
-      "status": "PRE_REGISTERED",
+      "status": "HOLDOUT_FAILED_NO_GO",
       "metrics": null,
       "dsr": null,
-      "holdout_unlocked": false,
+      "holdout_unlocked": true,
       "spec_sha256": "b632110d7e9046c9d80e12aef936d4f5955cda2237c9f43e6a9e90e263f69095",
-      "results": null,
+      "results": {
+        "verdict": "NO_GO_STANDALONE_HOLDOUT_FAIL",
+        "discovery_source": "artifacts/phase3/phase3_discovery_summary.json",
+        "holdout_source": "artifacts/phase3_holdout/phase3_discovery_summary.json",
+        "discovery_gates_1500": {
+          "n_trades_ge_40": true,
+          "t1_net_r_gt_0_and_pf_ge_120": true,
+          "t2_net_r_gt_0_and_pf_ge_105": true,
+          "extop3_t1_net_r_gt_0_and_pf_ge_105": true,
+          "p0a_corr_le_025": true,
+          "p0a_combo_sharpe_lift_and_dd": true,
+          "all_evaluated_passed": true
+        },
+        "pure_oos_holdout_2024_12_to_2026_11_1500": {
+          "T1_VIP0_BASE_OPEN": {
+            "n_trades": 45,
+            "net_portfolio_r": -6.75,
+            "pf": 0.636,
+            "ex_top3_net_r": -12.31,
+            "ex_top3_pf": 0.336,
+            "sharpe_daily": -0.649,
+            "hac_t": -0.943,
+            "max_dd_close_pct": 7.75,
+            "p0a_corr": -0.0759,
+            "combo_sharpe_lift": -0.262
+          },
+          "T2_STRESS_CASCADE_OPEN": {
+            "n_trades": 45,
+            "net_portfolio_r": -7.08,
+            "pf": 0.623,
+            "ex_top3_net_r": -12.63,
+            "ex_top3_pf": 0.327,
+            "sharpe_daily": -0.667,
+            "hac_t": -0.968,
+            "max_dd_close_pct": 7.88,
+            "p0a_corr": -0.0786,
+            "combo_sharpe_lift": -0.253
+          }
+        },
+        "seamless_48m_1500": {
+          "T1_VIP0_BASE_OPEN": {
+            "strategy_id": "S2A_DONCHIAN20_LONG_V1",
+            "cost_preset": "T1_VIP0_BASE",
+            "entry_fill_mode": "OPEN",
+            "initial_equity_usd": 1500,
+            "n_trades": 92,
+            "final_eq_usd": 1798.6627,
+            "gross_r": 48.0039,
+            "fee_slip_r": -1.3365,
+            "funding_r": -7.5194,
+            "net_portfolio_r": 39.148,
+            "net_trade_r": 39.5397,
+            "avg_net_portfolio_r": 0.4255,
+            "pf": 2.0724,
+            "sharpe_daily": 0.6397,
+            "hac_t": 1.1959,
+            "max_dd_close_pct": 8.3659,
+            "max_dd_intrabar_pct": 8.9136,
+            "g5_mc_b5_pct": 0,
+            "g5_mc_b30_pct": 0,
+            "g5_mc_b5_scaled_pct": 0,
+            "g5_mc_b30_scaled_pct": 0,
+            "safe04_triggered": false,
+            "safe04_trigger_ts_ms": null,
+            "lot_reject_count": 10,
+            "reject_counts": {
+              "REJECT_MISSING_PIT_RANK": 20176,
+              "REJECT_MAX_SLOTS": 29,
+              "REJECT_SL_BOUNDS": 67,
+              "REJECT_LOT_RISK_UNDERFILL": 9,
+              "REJECT_INVALID_1D_BAR": 18,
+              "REJECT_LOT_MIN_QTY": 1
+            },
+            "max_conservation_err_usd": 1.4210854715202004e-14,
+            "exTop3": {
+              "n_trades": 89,
+              "net_portfolio_r": 4.3345,
+              "pf": 1.1187
+            },
+            "p0a_comparison": {
+              "daily_correlation": -0.0531,
+              "overlap_days": 1461,
+              "netted_conflict_count": 204,
+              "combo_window_start": "2023-01-01",
+              "combo_window_end": "2024-11-30",
+              "p0a_sharpe_daily": 0.3382,
+              "combo_sharpe_daily": 1.0538,
+              "sharpe_lift": 0.7156,
+              "p0a_max_dd_pct": 14.1981,
+              "combo_max_dd_pct": 14.1649
+            },
+            "sparsity_rejected": false
+          },
+          "T2_STRESS_CASCADE_OPEN": {
+            "strategy_id": "S2A_DONCHIAN20_LONG_V1",
+            "cost_preset": "T2_STRESS_CASCADE",
+            "entry_fill_mode": "OPEN",
+            "initial_equity_usd": 1500,
+            "n_trades": 92,
+            "final_eq_usd": 1792.442,
+            "gross_r": 48.1339,
+            "fee_slip_r": -2.1597,
+            "funding_r": -7.5234,
+            "net_portfolio_r": 38.4508,
+            "net_trade_r": 38.7343,
+            "avg_net_portfolio_r": 0.4179,
+            "pf": 2.0405,
+            "sharpe_daily": 0.628,
+            "hac_t": 1.1733,
+            "max_dd_close_pct": 8.4263,
+            "max_dd_intrabar_pct": 8.9757,
+            "g5_mc_b5_pct": 0,
+            "g5_mc_b30_pct": 0,
+            "g5_mc_b5_scaled_pct": 0,
+            "g5_mc_b30_scaled_pct": 0,
+            "safe04_triggered": false,
+            "safe04_trigger_ts_ms": null,
+            "lot_reject_count": 10,
+            "reject_counts": {
+              "REJECT_MISSING_PIT_RANK": 20176,
+              "REJECT_MAX_SLOTS": 29,
+              "REJECT_SL_BOUNDS": 67,
+              "REJECT_LOT_RISK_UNDERFILL": 9,
+              "REJECT_INVALID_1D_BAR": 18,
+              "REJECT_LOT_MIN_QTY": 1
+            },
+            "max_conservation_err_usd": 1.4210854715202004e-14,
+            "exTop3": {
+              "n_trades": 89,
+              "net_portfolio_r": 3.6678,
+              "pf": 1.0993
+            },
+            "p0a_comparison": {
+              "daily_correlation": -0.0548,
+              "overlap_days": 1461,
+              "netted_conflict_count": 204,
+              "combo_window_start": "2023-01-01",
+              "combo_window_end": "2024-11-30",
+              "p0a_sharpe_daily": -0.1298,
+              "combo_sharpe_daily": 0.6468,
+              "sharpe_lift": 0.7765,
+              "p0a_max_dd_pct": 15.3279,
+              "combo_max_dd_pct": 15.7732
+            },
+            "sparsity_rejected": false
+          }
+        },
+        "recorded_at_iso": "2026-12-23T19:14:49.370Z"
+      },
       "diagnostics": null
     },
     {
@@ -1763,12 +1911,129 @@
         "maxConcurrent": 3
       },
       "hypothesis": "Pre-registered 1h negative-funding short-squeeze long sleeve on causal PIT Top-30 linear perpetuals requiring cumFund24h <= -10bp, lastFundingRate < 0, 12h high + 24h EMA breakout, anti-depeg guard (>= 0.60 of 72h high), 1x ATR-14D hardware stop, funding-normalization exit after 12h, and 168h time-stop.",
-      "status": "PRE_REGISTERED",
+      "status": "REJECTED_DISCOVERY",
       "metrics": null,
       "dsr": null,
       "holdout_unlocked": false,
       "spec_sha256": "b632110d7e9046c9d80e12aef936d4f5955cda2237c9f43e6a9e90e263f69095",
-      "results": null,
+      "results": {
+        "verdict": "REJECTED_DISCOVERY_EXTOP3_FAIL",
+        "discovery_source": "artifacts/phase3/phase3_discovery_summary.json",
+        "discovery_gates_1500": {
+          "n_trades_ge_40": true,
+          "t1_net_r_gt_0_and_pf_ge_120": true,
+          "t2_net_r_gt_0_and_pf_ge_105": true,
+          "extop3_t1_net_r_gt_0_and_pf_ge_105": false,
+          "p0a_corr_le_025": true,
+          "p0a_combo_sharpe_lift_and_dd": true,
+          "all_evaluated_passed": false
+        },
+        "discovery_1500": {
+          "T1_VIP0_BASE_OPEN": {
+            "strategy_id": "S2B_NEGFUND_SQUEEZE_V1",
+            "cost_preset": "T1_VIP0_BASE",
+            "entry_fill_mode": "OPEN",
+            "initial_equity_usd": 1500,
+            "n_trades": 130,
+            "final_eq_usd": 1683.1087,
+            "gross_r": 19.7486,
+            "fee_slip_r": -4.3039,
+            "funding_r": 9.036,
+            "net_portfolio_r": 24.4807,
+            "net_trade_r": 24.4628,
+            "avg_net_portfolio_r": 0.1883,
+            "pf": 1.3927,
+            "sharpe_daily": 0.9309,
+            "hac_t": 1.0884,
+            "max_dd_close_pct": 6.7437,
+            "max_dd_intrabar_pct": 8.0146,
+            "g5_mc_b5_pct": 0,
+            "g5_mc_b30_pct": 0,
+            "g5_mc_b5_scaled_pct": 0,
+            "g5_mc_b30_scaled_pct": 0,
+            "safe04_triggered": false,
+            "safe04_trigger_ts_ms": null,
+            "lot_reject_count": 0,
+            "reject_counts": {
+              "REJECT_MISSING_PIT_RANK": 80113,
+              "REJECT_REENTRY_COOLDOWN": 2996,
+              "REJECT_SL_BOUNDS": 30,
+              "REJECT_MAX_SLOTS": 3
+            },
+            "max_conservation_err_usd": 7.105427357601002e-15,
+            "exTop3": {
+              "n_trades": 127,
+              "net_portfolio_r": 1.3182,
+              "pf": 1.0211
+            },
+            "p0a_comparison": {
+              "daily_correlation": -0.0708,
+              "overlap_days": 731,
+              "netted_conflict_count": 18,
+              "combo_window_start": "2023-01-01",
+              "combo_window_end": "2024-11-30",
+              "p0a_sharpe_daily": 0.3382,
+              "combo_sharpe_daily": 0.7015,
+              "sharpe_lift": 0.3633,
+              "p0a_max_dd_pct": 14.1981,
+              "combo_max_dd_pct": 16.1664
+            },
+            "sparsity_rejected": false
+          },
+          "T2_STRESS_CASCADE_OPEN": {
+            "strategy_id": "S2B_NEGFUND_SQUEEZE_V1",
+            "cost_preset": "T2_STRESS_CASCADE",
+            "entry_fill_mode": "OPEN",
+            "initial_equity_usd": 1500,
+            "n_trades": 130,
+            "final_eq_usd": 1657.9486,
+            "gross_r": 20.3284,
+            "fee_slip_r": -7.9032,
+            "funding_r": 9.0336,
+            "net_portfolio_r": 21.4588,
+            "net_trade_r": 21.4946,
+            "avg_net_portfolio_r": 0.1651,
+            "pf": 1.3349,
+            "sharpe_daily": 0.8121,
+            "hac_t": 0.9513,
+            "max_dd_close_pct": 7.0277,
+            "max_dd_intrabar_pct": 8.2967,
+            "g5_mc_b5_pct": 0,
+            "g5_mc_b30_pct": 0,
+            "g5_mc_b5_scaled_pct": 0,
+            "g5_mc_b30_scaled_pct": 0,
+            "safe04_triggered": false,
+            "safe04_trigger_ts_ms": null,
+            "lot_reject_count": 0,
+            "reject_counts": {
+              "REJECT_MISSING_PIT_RANK": 80113,
+              "REJECT_REENTRY_COOLDOWN": 2996,
+              "REJECT_SL_BOUNDS": 30,
+              "REJECT_MAX_SLOTS": 3
+            },
+            "max_conservation_err_usd": 1.4210854715202004e-14,
+            "exTop3": {
+              "n_trades": 127,
+              "net_portfolio_r": -1.5574,
+              "pf": 0.9757
+            },
+            "p0a_comparison": {
+              "daily_correlation": -0.0735,
+              "overlap_days": 731,
+              "netted_conflict_count": 18,
+              "combo_window_start": "2023-01-01",
+              "combo_window_end": "2024-11-30",
+              "p0a_sharpe_daily": -0.1298,
+              "combo_sharpe_daily": 0.2124,
+              "sharpe_lift": 0.3422,
+              "p0a_max_dd_pct": 15.3279,
+              "combo_max_dd_pct": 17.3494
+            },
+            "sparsity_rejected": false
+          }
+        },
+        "recorded_at_iso": "2026-12-23T19:14:49.370Z"
+      },
       "diagnostics": null
     }
   ]
