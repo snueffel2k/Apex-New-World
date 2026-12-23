@@ -16,6 +16,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { RuntimeConfig } from '../../src/shared/types.ts';
 import {
@@ -347,6 +349,154 @@ function updateTrialRegisterP0A(params: {
   fs.writeFileSync(params.trialRegisterPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
 }
 
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+
+interface CachedSingleRunResult {
+  specId: string;
+  preset: P0APresetKey;
+  from: string;
+  to: string;
+  elapsedSec: number;
+  metrics: P0ARunMetrics;
+}
+
+function getSingleRunCachePath(outDir: string, specId: string, preset: P0APresetKey): string {
+  return path.join(outDir, '.cache', `${specId}__${preset}.json`);
+}
+
+function parseConcurrency(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 16) {
+    throw new Error(`INVALID_CONCURRENCY: expected integer in [1, 16], got "${raw}"`);
+  }
+  return n;
+}
+
+function parseTargetH3Specs(raw: string): readonly RunSpec[] {
+  const allH3 = RUN_SPECS.slice(1);
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toUpperCase() === 'ALL') return allH3;
+  const byId = new Map(allH3.map((s) => [s.id, s]));
+  const selected: RunSpec[] = [];
+  const seen = new Set<string>();
+  for (const part of trimmed.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const spec = byId.get(part);
+    if (!spec) {
+      throw new Error(
+        `INVALID_VARIANT: "${part}". Allowed: ALL or comma-separated subset of [${allH3.map((s) => s.id).join(', ')}]`
+      );
+    }
+    if (!seen.has(spec.id)) {
+      seen.add(spec.id);
+      selected.push(spec);
+    }
+  }
+  if (selected.length === 0) {
+    throw new Error('INVALID_VARIANT: empty --variants list');
+  }
+  return selected;
+}
+
+function tryLoadCachedRun(params: {
+  outDir: string;
+  spec: RunSpec;
+  preset: P0APresetKey;
+  fromStr: string;
+  toStr: string;
+}): CachedSingleRunResult | null {
+  const cachePath = getSingleRunCachePath(params.outDir, params.spec.id, params.preset);
+  if (!fs.existsSync(cachePath)) return null;
+  const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as CachedSingleRunResult;
+  if (
+    parsed.specId !== params.spec.id ||
+    parsed.preset !== params.preset ||
+    parsed.from !== params.fromStr ||
+    parsed.to !== params.toStr ||
+    !parsed.metrics
+  ) {
+    return null;
+  }
+  if (params.spec.exportPhase3Files) {
+    const suffix = PRESET_SUFFIX[params.preset];
+    const dailyPath = path.join(
+      params.outDir,
+      `p0a_h3_${params.spec.fileTag}_daily_${params.spec.initialEquityUsd}_${suffix}.json`
+    );
+    const tradesPath = path.join(
+      params.outDir,
+      `p0a_h3_trades_${params.spec.fileTag}_${params.spec.initialEquityUsd}_${suffix}.json`
+    );
+    if (!fs.existsSync(dailyPath) || !fs.existsSync(tradesPath)) return null;
+  }
+  return parsed;
+}
+
+function spawnSingleRunWorker(params: {
+  dbPath: string;
+  outDir: string;
+  fromStr: string;
+  toStr: string;
+  spec: RunSpec;
+  preset: P0APresetKey;
+}): Promise<CachedSingleRunResult> {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '--import',
+      'tsx',
+      SCRIPT_PATH,
+      `--db=${params.dbPath}`,
+      `--out-dir=${params.outDir}`,
+      `--from=${params.fromStr}`,
+      `--to=${params.toStr}`,
+      `--single-run=${params.spec.id}:${params.preset}`,
+    ];
+    const child = spawn(process.execPath, args, {
+      stdio: 'inherit',
+      env: process.env,
+    });
+    child.on('error', (err) => reject(err));
+    child.on('exit', (code, signal) => {
+      if (code !== 0) {
+        reject(
+          new Error(
+            `WORKER_FAILED [${params.spec.id}:${params.preset}]: exitCode=${String(code)} signal=${String(signal)}`
+          )
+        );
+        return;
+      }
+      const cachePath = getSingleRunCachePath(params.outDir, params.spec.id, params.preset);
+      if (!fs.existsSync(cachePath)) {
+        reject(new Error(`WORKER_MISSING_OUTPUT [${params.spec.id}:${params.preset}]: ${cachePath}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(fs.readFileSync(cachePath, 'utf8')) as CachedSingleRunResult);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  workerFn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const poolSize = Math.min(concurrency, items.length);
+  const runners = Array.from({ length: poolSize }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      results[idx] = await workerFn(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
@@ -356,6 +506,10 @@ async function main(): Promise<void> {
       from: { type: 'string', default: '2022-12-01' },
       to: { type: 'string', default: '2026-12-01' },
       'update-register': { type: 'boolean', default: false },
+      concurrency: { type: 'string', default: '2' },
+      variants: { type: 'string', default: 'ALL' },
+      resume: { type: 'boolean', default: false },
+      'single-run': { type: 'string', default: '' },
     },
     strict: true,
   });
@@ -363,9 +517,13 @@ async function main(): Promise<void> {
   const dbPath = String(values.db);
   const outDir = String(values['out-dir']);
   const trialRegisterPath = String(values['trial-register']);
-  const startMs = parseDateMs(String(values.from), '2022-12-01');
-  const endMs = parseDateMs(String(values.to), '2026-12-01');
+  const fromStr = String(values.from);
+  const toStr = String(values.to);
+  const startMs = parseDateMs(fromStr, '2022-12-01');
+  const endMs = parseDateMs(toStr, '2026-12-01');
   const shouldUpdateRegister = Boolean(values['update-register']);
+  const resume = Boolean(values.resume);
+  const singleRunRaw = String(values['single-run']).trim();
 
   if (!fs.existsSync(dbPath)) {
     throw new Error(
@@ -374,65 +532,125 @@ async function main(): Promise<void> {
     );
   }
 
-  console.log(`[Phase 0a] Opening ${dbPath} strictly read-only...`);
-  const db = openReadOnlyPitSqlite(dbPath);
-  let data: LoadedPitMarketData;
-  try {
-    data = loadPitMarketDataFromReadOnlyDb(db, startMs, endMs);
-  } finally {
-    db.close();
+  // Worker-Modus: exakt ein (spec, preset)-Lauf isoliert im eigenen Prozess
+  if (singleRunRaw) {
+    const [specId, presetRaw] = singleRunRaw.split(':');
+    const spec = RUN_SPECS.find((s) => s.id === specId);
+    const preset = PRESETS.find((p) => p === presetRaw);
+    if (!spec || !preset) {
+      throw new Error(`INVALID_SINGLE_RUN: "${singleRunRaw}". Expected <specId>:<C1_VIP0_BASE|C2_POST_CASCADE>`);
+    }
+    const t0 = Date.now();
+    const db = openReadOnlyPitSqlite(dbPath);
+    let data: LoadedPitMarketData;
+    try {
+      data = loadPitMarketDataFromReadOnlyDb(db, startMs, endMs);
+    } finally {
+      db.close();
+    }
+    console.log(
+      `[Phase 0a Worker] Started ${spec.id} (${preset}) | ${data.symbols.length} symbols / ${data.pitSchedule.months.length}m`
+    );
+    const metrics = await executeSingleRun({ spec, preset, data, outDir });
+    const elapsedSec = Number(((Date.now() - t0) / 1000).toFixed(1));
+    const cachePath = getSingleRunCachePath(outDir, spec.id, preset);
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const payload: CachedSingleRunResult = {
+      specId: spec.id,
+      preset,
+      from: fromStr,
+      to: toStr,
+      elapsedSec,
+      metrics,
+    };
+    fs.writeFileSync(cachePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    console.log(
+      `[Phase 0a Worker] Done ${spec.id} (${preset}) in ${elapsedSec}s: n=${metrics.n_trades}, eq=$${metrics.final_eq_usd}, ` +
+        `netPortR=${metrics.net_portfolio_r}, PF=${metrics.pf}, Sharpe=${metrics.sharpe_daily}, ` +
+        `hacT=${metrics.hac_t}, G5(b5)=${metrics.g5_mc_b5_pct}%, DD=${metrics.max_dd_intrabar_pct}%`
+    );
+    return;
   }
+
+  // Orchestrator-Modus
+  const concurrency = parseConcurrency(String(values.concurrency));
+  const targetH3Specs = parseTargetH3Specs(String(values.variants));
+  const isFullSuite = targetH3Specs.length === RUN_SPECS.slice(1).length;
+  if (shouldUpdateRegister && !isFullSuite) {
+    throw new Error(
+      `INVALID_ARGS: --update-register requires --variants=ALL (all 4 H3 variants) to prevent partial register updates.`
+    );
+  }
+
+  const suiteT0 = Date.now();
   console.log(
-    `[Phase 0a] Loaded ${data.symbols.length} PIT symbols across ${data.pitSchedule.months.length} months.`
+    `[Phase 0a] Orchestrator start | db=${dbPath} | window=${fromStr}..${toStr} | concurrency=${concurrency} | resume=${resume} | h3Variants=${targetH3Specs.map((s) => s.id).join(',')}`
   );
 
   const runs: Record<string, Record<P0APresetKey, P0ARunMetrics>> = {};
   const controlParity = {} as Record<P0APresetKey, ControlParityCheckResult>;
 
-  // 1. Mandatory LEGACY_CONTROL regression gate first!
+  const runJob = async (spec: RunSpec, preset: P0APresetKey): Promise<CachedSingleRunResult> => {
+    if (resume) {
+      const cached = tryLoadCachedRun({ outDir, spec, preset, fromStr, toStr });
+      if (cached) {
+        console.log(`[Phase 0a] Reusing cached ${spec.id} (${preset}) [n=${cached.metrics.n_trades}, eq=$${cached.metrics.final_eq_usd}]`);
+        return cached;
+      }
+    }
+    return spawnSingleRunWorker({ dbPath, outDir, fromStr, toStr, spec, preset });
+  };
+
+  // Stufe 1: Pflicht-Regressionsgate LEGACY_CONTROL_700 (C1 & C2 parallel)
   const legacySpec = RUN_SPECS[0];
   runs[legacySpec.id] = {} as Record<P0APresetKey, P0ARunMetrics>;
-  for (const preset of PRESETS) {
-    console.log(`[Phase 0a] Running ${legacySpec.id} (${preset})...`);
-    const metrics = await executeSingleRun({ spec: legacySpec, preset, data, outDir });
-    runs[legacySpec.id][preset] = metrics;
+  const legacyResults = await runWithConcurrency(
+    PRESETS.map((preset) => ({ spec: legacySpec, preset })),
+    Math.min(concurrency, PRESETS.length),
+    ({ spec, preset }) => runJob(spec, preset)
+  );
 
-    const parity = evaluateLegacyControlParity(preset, metrics);
-    controlParity[preset] = parity;
+  for (const res of legacyResults) {
+    runs[legacySpec.id][res.preset] = res.metrics;
+    const parity = evaluateLegacyControlParity(res.preset, res.metrics);
+    controlParity[res.preset] = parity;
     console.log(
-      `[Phase 0a] Control Parity (${preset}): trades=${parity.actualTrades} (ref ${parity.refTrades}, Δ=${parity.deltaTrades}), ` +
+      `[Phase 0a] Control Parity (${res.preset}): trades=${parity.actualTrades} (ref ${parity.refTrades}, Δ=${parity.deltaTrades}), ` +
         `netR=${parity.actualNetR} (ref ${parity.refNetR}, Δ=${parity.deltaNetR}), ` +
         `finalEq=$${parity.actualFinalEqUsd} (ref $${parity.refFinalEqUsd}) -> ${parity.passed ? 'PASS' : 'FAIL'}`
     );
     if (!parity.passed) {
       throw new Error(
-        `CONTROL_PARITY_FAIL [${preset}]: Δtrades=${parity.deltaTrades} (max 1), ΔnetR=${parity.deltaNetR} (max 0.5). Aborting before H3 runs.`
+        `CONTROL_PARITY_FAIL [${res.preset}]: Δtrades=${parity.deltaTrades} (max 1), ΔnetR=${parity.deltaNetR} (max 0.5). Aborting before H3 runs.`
       );
     }
   }
 
-  // 2. H3_EQUAL_RISK & H3_VOL_PARITY ($700 and $1500)
-  for (const spec of RUN_SPECS.slice(1)) {
+  // Stufe 2: H3_EQUAL_RISK & H3_VOL_PARITY parallel im Worker-Pool
+  const h3Jobs: Array<{ spec: RunSpec; preset: P0APresetKey }> = [];
+  for (const spec of targetH3Specs) {
     runs[spec.id] = {} as Record<P0APresetKey, P0ARunMetrics>;
     for (const preset of PRESETS) {
-      console.log(`[Phase 0a] Running ${spec.id} (${preset})...`);
-      const metrics = await executeSingleRun({ spec, preset, data, outDir });
-      runs[spec.id][preset] = metrics;
-      console.log(
-        `[Phase 0a] ${spec.id} (${preset}): n=${metrics.n_trades}, eq=$${metrics.final_eq_usd}, ` +
-          `netPortR=${metrics.net_portfolio_r}, PF=${metrics.pf}, Sharpe=${metrics.sharpe_daily}, ` +
-          `hacT=${metrics.hac_t}, G5(b5)=${metrics.g5_mc_b5_pct}%, DD=${metrics.max_dd_intrabar_pct}%`
-      );
+      h3Jobs.push({ spec, preset });
     }
+  }
+
+  const h3Results = await runWithConcurrency(h3Jobs, concurrency, ({ spec, preset }) =>
+    runJob(spec, preset)
+  );
+  for (const res of h3Results) {
+    runs[res.specId][res.preset] = res.metrics;
   }
 
   fs.mkdirSync(outDir, { recursive: true });
   const summaryPath = path.join(outDir, 'p0a_h3_summary.json');
   const summaryPayload = {
     generated_at_utc: new Date().toISOString(),
+    elapsed_total_sec: Number(((Date.now() - suiteT0) / 1000).toFixed(1)),
     db_path: dbPath,
     window_start_iso: new Date(startMs).toISOString(),
     window_end_iso: new Date(endMs).toISOString(),
+    partial_suite: !isFullSuite,
     g5_bootstrap: {
       seed: 42,
       iterations: 10_000,
@@ -443,7 +661,9 @@ async function main(): Promise<void> {
     runs,
   };
   fs.writeFileSync(summaryPath, `${JSON.stringify(summaryPayload, null, 2)}\n`, 'utf8');
-  console.log(`[Phase 0a] Summary written to ${summaryPath}`);
+  console.log(
+    `[Phase 0a] Summary written to ${summaryPath} (total ${summaryPayload.elapsed_total_sec}s)`
+  );
 
   if (shouldUpdateRegister) {
     updateTrialRegisterP0A({

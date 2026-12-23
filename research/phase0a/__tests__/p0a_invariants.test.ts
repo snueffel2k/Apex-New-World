@@ -271,7 +271,7 @@ test('H3: missing s4bRiskPct throws fail-closed; explicit 0.005/0.005 and 0.0059
 // ============================================================================
 test('Phase-3 export contract: buildP0ADailyExport validates 1:1 with computeP0AComparison including netted_conflict_count', () => {
   const startMs = Date.UTC(2023, 0, 1, 0, 0, 0);
-  const endMs = Date.UTC(2023, 0, 10, 0, 0, 0);
+  const endMs = Date.UTC(2024, 10, 30, 0, 0, 0);
 
   const syntheticTrades: P0ATradeRecord[] = [
     {
@@ -348,7 +348,7 @@ test('Phase-3 export contract: buildP0ADailyExport validates 1:1 with computeP0A
   // Round-trip through JSON exactly like `run_s2_discovery.ts --p0a-daily-c1`
   const parsed = JSON.parse(JSON.stringify(exported)) as P0ADailyDump;
   assert.ok(Array.isArray(parsed.days));
-  assert.equal(parsed.days.length, 10);
+  assert.equal(parsed.days.length, 700);
   assert.equal(parsed.days[0].dayKey, '2023-01-01');
 
   // Build synthetic S2 daily series overlapping BTCUSDT on 2023-01-02 and 2023-01-03 (2 conflict days)
@@ -364,7 +364,7 @@ test('Phase-3 export contract: buildP0ADailyExport validates 1:1 with computeP0A
 
   const comparison = computeP0AComparison(s2DailySeries, parsed);
   assert.ok(comparison !== null);
-  assert.equal(comparison.overlap_days, 10);
+  assert.equal(comparison.overlap_days, 700);
   assert.equal(comparison.netted_conflict_count, 2);
   assert.ok(Number.isFinite(comparison.daily_correlation));
   assert.ok(Number.isFinite(comparison.sharpe_lift));
@@ -453,6 +453,11 @@ test('In-memory node:sqlite PIT loader builds causal schedule, excludes non-cryp
 
     const loaded = loadPitMarketDataFromReadOnlyDb(db, startMs, endMs);
     assert.deepEqual(loaded.symbols, ['BTCUSDT', 'SPXUSDT']);
+    // Plain-JS-Object V8 IC-Safety: bars must be monomorphic plain JS objects with numeric turnover
+    const firstBar = loaded.bars1hBySymbol.get('BTCUSDT')?.[0] as unknown as Record<string, unknown>;
+    assert.equal(Object.getPrototypeOf(firstBar), Object.prototype);
+    assert.equal(typeof firstBar.turnover, 'number');
+    assert.ok(Number.isFinite(firstBar.turnover));
     assert.ok(!loaded.symbols.includes('USDCUSDT'));
 
     const resolver = createGuardedPitUniverseResolver({

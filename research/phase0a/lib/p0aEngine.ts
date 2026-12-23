@@ -325,7 +325,7 @@ export function loadPitMarketDataFromReadOnlyDb(
 
   const warmupStart = startMs - 90 * DAY_MS;
   const klineStmt = db.prepare(
-    `SELECT open_time, open, high, low, close, volume
+    `SELECT open_time, open, high, low, close, volume, turnover
      FROM pit_klines
      WHERE symbol = ? AND interval = '1h' AND open_time >= ? AND open_time <= ?
      ORDER BY open_time ASC`
@@ -346,18 +346,29 @@ export function loadPitMarketDataFromReadOnlyDb(
   for (const sym of pitSchedule.allSymbols) {
     const meta = metaBySym.get(sym);
     if (!meta) continue;
-    const bars = klineStmt.all(sym, warmupStart, endMs) as unknown as OhlcvBar[];
-    if (bars.length === 0) continue;
+    const rawBars = klineStmt.all(sym, warmupStart, endMs) as Array<Record<string, unknown>>;
+    if (rawBars.length === 0) continue;
+
+    // Map raw node:sqlite null-prototype rows into monomorphic plain JS objects (prevents V8 LoadIC_Miss)
+    const bars: OhlcvBar[] = rawBars.map(
+      (r) =>
+        ({
+          open_time: Number(r.open_time),
+          open: Number(r.open),
+          high: Number(r.high),
+          low: Number(r.low),
+          close: Number(r.close),
+          volume: Number(r.volume),
+          turnover: Number(r.turnover ?? 0),
+        }) as OhlcvBar
+    );
 
     symbols.push(sym);
     bars1hBySymbol.set(sym, bars);
 
-    const fundRows = fundingStmt.all(sym, warmupStart, endMs) as Array<{
-      ts_ms: number;
-      funding_rate: number;
-    }>;
+    const fundRows = fundingStmt.all(sym, warmupStart, endMs) as Array<Record<string, unknown>>;
     const fundMap = new Map<number, number>();
-    for (const f of fundRows) fundMap.set(f.ts_ms, f.funding_rate);
+    for (const f of fundRows) fundMap.set(Number(f.ts_ms), Number(f.funding_rate));
     fundingBySymbol.set(sym, fundMap);
 
     if (meta.delivery_time_ms !== null) {
