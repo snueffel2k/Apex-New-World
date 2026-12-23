@@ -1,8 +1,15 @@
 {
-  "schemaVersion": 1,
+  "schema_version": "2.0.0",
+  "schemaVersion": 2,
   "K": 2,
-  "updated_at": "2026-12-21T13:00:00Z",
+  "updated_at": "2026-12-23T08:48:00Z",
   "baseline_ref": "artifacts/trial_register.json",
+  "k_eff_accounting": {
+    "k_eff_legacy_v71_estimate": [20, 40],
+    "k_eff_phase3_budget_max": 3,
+    "k_eff_phase3_consumed": 0,
+    "screening_log_policy": "append_only_never_delete_failed_trials"
+  },
   "entry_schema": [
     "trial_id",
     "k_index",
@@ -14,7 +21,11 @@
     "hypothesis",
     "status",
     "metrics",
-    "dsr"
+    "dsr",
+    "holdout_unlocked",
+    "spec_sha256",
+    "results",
+    "diagnostics"
   ],
   "trials": [
     {
@@ -36,6 +47,7 @@
     },
     {
       "trial_id": "K1_S4B_SHORT_ONLY",
+      "alias": "FALLC_K1_BASELINE",
       "k_index": 1,
       "sleeve": "S4B_XSEC",
       "created_at": "2026-12-21T09:52:00Z",
@@ -45,12 +57,89 @@
         "s4bAllowLong": false
       },
       "hypothesis": "Disabling S4B_XSEC LONG entries (0 new numeric parameters, no curve-fitting) removes the structurally losing leg observed identically in both Eras of K=0 (Era 1: -22.6R, Era 2: -20.1R, Net -42.73R, PF 0.76), improving Era-1/Era-2 stability and reducing drawdowns under the active 25% SAFE-04 kill-switch.",
-      "status": "REGISTERED",
-      "metrics": {},
-      "dsr": null
+      "status": "COMPLETED",
+      "metrics": {
+        "source": "docs/research/fallc_trial_k1_report.json",
+        "run_id": "fallc_trial_k1",
+        "generated_at_iso": "2026-12-21T12:23:28.769Z",
+        "vip0_final_eq_usd": 1184.3593,
+        "vip0_max_dd_pct": 20.1015,
+        "vip0_wallet_db_drift_usd": 0.0004,
+        "oracle_violations": 0,
+        "max_4way_err": 2.8421709430404007e-13,
+        "era1_pf": 1.0659,
+        "era2_pf": 1.1993,
+        "hac_t": 1.4053,
+        "sharpe_ann": 0.7522,
+        "psr_pct": 94.452,
+        "dsr": 0.9445,
+        "boot_ci95": [-0.0201, 0.1577],
+        "cluster_t_48h": 1.384,
+        "kill_switch_vip0": {
+          "triggered": false
+        },
+        "kill_switch_c1_stress": {
+          "triggered": false
+        },
+        "kill_switch_c2_stress": {
+          "triggered": true,
+          "tsMs": 1749008100000,
+          "iso": "2025-06-04T03:35:00.000Z",
+          "closedTradesAtTrigger": 832,
+          "equityUsd": 621.2804,
+          "peakEquityUsd": 828.9585,
+          "drawdownPct": 25.0529
+        },
+        "four_way_r": {
+          "C1_VIP0_BASE": {
+            "n": 1375,
+            "gross": 198.6454,
+            "fee_slip": -105.9593,
+            "funding": -0.8373,
+            "net": 91.8488,
+            "avg_net": 0.0668,
+            "pf": 1.1325,
+            "max_dd_pct": 20.1015,
+            "max_err": 2.8421709430404007e-13
+          },
+          "C1_VIP0_STRESS": {
+            "n": 1374,
+            "gross": 198.3109,
+            "fee_slip": -132.5208,
+            "funding": -0.8598,
+            "net": 64.9303,
+            "avg_net": 0.0473,
+            "pf": 1.0917,
+            "max_dd_pct": 23.2515,
+            "max_err": 2.1316282072803006e-13
+          },
+          "C2_POST_CASCADE": {
+            "n": 834,
+            "gross": 91.1062,
+            "fee_slip": -106.0951,
+            "funding": 0.8754,
+            "net": -14.1136,
+            "avg_net": -0.0169,
+            "pf": 0.9686,
+            "max_dd_pct": 25.5628,
+            "max_err": 6.039613253960852e-14
+          }
+        },
+        "g1_to_g5": {
+          "G1_SIGNIFICANCE": "FAIL",
+          "G2_REGIME_24M": "FAIL",
+          "G3_DUAL_SLEEVE": "FAIL",
+          "G4_MARGIN": "FAIL",
+          "G5_TAIL_RISK_1Y": "PENDING_LOCAL_MC",
+          "passedCount": 0,
+          "evaluatedCount": 4
+        }
+      },
+      "dsr": 0.9445
     },
     {
       "trial_id": "K2_E1_TOP15_LIQUIDITY",
+      "alias": "FALLC_K2_E1_TOP15",
       "k_index": 2,
       "sleeve": "E1_PURE",
       "created_at": "2026-12-21T13:00:00Z",
@@ -61,9 +150,176 @@
         "e1MaxPitRank": 15
       },
       "hypothesis": "Restricting E1_PURE entries to the monthly causal PIT Top-15 most liquid symbols (e1MaxPitRank: 15, cumulative on K=1 s4bAllowLong: false; S4B_SHORT unchanged on full universe) eliminates 440 fee-intensive zero-edge altcoin trades (PIT Rank 16+: Era 1 +2.53R Gross/-13.83R Net, Era 2 +0.21R Gross/-13.84R Net, total -27.67R Net and -30.82R C1 fees), lifting portfolio Sharpe/DSR, stabilizing Era 1, and preventing SAFE-04 25% kill-switch under C2_POST_CASCADE (40 bps Alts).",
-      "status": "REGISTERED",
-      "metrics": {},
-      "dsr": null
+      "status": "COMPLETED",
+      "metrics": {
+        "source": "docs/research/fallc_k2_native_audit.json",
+        "supplementary_source": "docs/research/fallc_trial_k2_report.json",
+        "run_id": "fallc_k2_native_audit",
+        "generated_at_iso": "2026-12-22T08:30:58.592Z",
+        "C1_VIP0_BASE": {
+          "initialEquityUsd": 700,
+          "finalEquityUsd": 1387.4825,
+          "replayIntrabarMaxDdPct": 18.3615,
+          "dailyCloseMaxDdPct": 18.0191,
+          "walletDbDriftUsd": 0.0005,
+          "oracleViolations": 0,
+          "killSwitchEvent": null,
+          "fourWayR": {
+            "tradeCount": 1152,
+            "gross_price_R": 218.31683360050428,
+            "fee_slippage_R": -91.11163071421701,
+            "funding_R": -1.3826682578495135,
+            "net_true_R": 125.82253462843785,
+            "avgNetTrueR": 0.10922095019829675,
+            "profitFactorNetR": 1.2149290950671319,
+            "winRatePct": 38.02083333333333,
+            "maxConservationErr": 9.947598300641403e-14
+          },
+          "g5_primary_b5": {
+            "blockSize": 5,
+            "iterations": 10000,
+            "horizonDays": 365,
+            "seed": 42,
+            "probDd25Pct": 6.72,
+            "probScaledDd25Pct": 7.56,
+            "g5Status": "PASS",
+            "ddP50Pct": 14.2521,
+            "ddP95Pct": 26.3249,
+            "ddP99Pct": 32.208,
+            "retP05Pct": -14.5922,
+            "retP50Pct": 17.4447,
+            "retP95Pct": 66.219
+          }
+        },
+        "C2_POST_CASCADE": {
+          "initialEquityUsd": 700,
+          "finalEquityUsd": 936.4147,
+          "replayIntrabarMaxDdPct": 21.1996,
+          "dailyCloseMaxDdPct": 20.7679,
+          "walletDbDriftUsd": 0.0004,
+          "oracleViolations": 0,
+          "killSwitchEvent": null,
+          "fourWayR": {
+            "tradeCount": 1151,
+            "gross_price_R": 216.9917280615692,
+            "fee_slippage_R": -149.11576178084857,
+            "funding_R": -1.3889304690174866,
+            "net_true_R": 66.4870358117033,
+            "avgNetTrueR": 0.057764583676545,
+            "profitFactorNetR": 1.1067688873554715,
+            "winRatePct": 37.27193744569939,
+            "maxConservationErr": 1.4210854715202004e-13
+          },
+          "g5_primary_b5": {
+            "blockSize": 5,
+            "iterations": 10000,
+            "horizonDays": 365,
+            "seed": 42,
+            "probDd25Pct": 16,
+            "probScaledDd25Pct": 17.34,
+            "g5Status": "FAIL",
+            "ddP50Pct": 17.0248,
+            "ddP95Pct": 30.9574,
+            "ddP99Pct": 37.2188,
+            "retP05Pct": -22.5061,
+            "retP50Pct": 6.5,
+            "retP95Pct": 50.8797
+          }
+        },
+        "era1_pf": 1.1461,
+        "era2_pf": 1.285,
+        "hac_t": 1.7812,
+        "sharpe_ann": 0.9552,
+        "psr_pct": 98.0391,
+        "dsr": 0.9333,
+        "boot_ci95": [0.0082, 0.2121],
+        "cluster_t_48h": 1.9608
+      },
+      "dsr": 0.9333
+    },
+    {
+      "trial_id": "P0A_K2_H3_RISK_PARITY_BASELINE",
+      "k_index": null,
+      "phase": "PHASE3_BASELINE",
+      "sleeve": "PORTFOLIO_DUAL_SLEEVE",
+      "created_at": "2026-12-23T08:48:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "s4bAllowLong": false,
+        "e1MaxPitRank": 15,
+        "riskParity": "H3"
+      },
+      "hypothesis": "Phase 3 reference baseline (K=2 H3 Risk-Parity) for daily return correlation (<= 0.25) and portfolio combination Sharpe-Lift (>= +0.20) evaluation against S2-A and S2-B.",
+      "status": "PENDING_EXECUTION",
+      "metrics": null,
+      "dsr": null,
+      "holdout_unlocked": false,
+      "spec_sha256": "b632110d7e9046c9d80e12aef936d4f5955cda2237c9f43e6a9e90e263f69095",
+      "results": null,
+      "diagnostics": null
+    },
+    {
+      "trial_id": "S2A_DONCHIAN20_LONG_V1",
+      "k_index": null,
+      "phase": "PHASE3_DISCOVERY",
+      "sleeve": "S2A_DONCHIAN20_LONG",
+      "created_at": "2026-12-23T08:48:00Z",
+      "is_neighbor_check": false,
+      "preset": "T1_VIP0_BASE",
+      "parameter_delta": {
+        "direction": "LONG",
+        "pitMaxRank": 15,
+        "donchianEntryDays": 20,
+        "donchianExitDays": 10,
+        "atrPeriodDays": 14,
+        "slAtrMultiple": 2.5,
+        "slDistPctBounds": [0.025, 0.18],
+        "riskPct": 0.005,
+        "maxConcurrent": 3
+      },
+      "hypothesis": "Pre-registered daily 20-day Donchian breakout long sleeve on causal PIT Top-15 linear perpetuals with 1h worst-case hardware stop (2.5x Wilder ATR-14D) and 10-day Donchian low exit, designed as a low-correlation trend diversifier to P0A_K2_H3.",
+      "status": "PRE_REGISTERED",
+      "metrics": null,
+      "dsr": null,
+      "holdout_unlocked": false,
+      "spec_sha256": "b632110d7e9046c9d80e12aef936d4f5955cda2237c9f43e6a9e90e263f69095",
+      "results": null,
+      "diagnostics": null
+    },
+    {
+      "trial_id": "S2B_NEGFUND_SQUEEZE_V1",
+      "k_index": null,
+      "phase": "PHASE3_DISCOVERY",
+      "sleeve": "S2B_NEGFUND_SQUEEZE",
+      "created_at": "2026-12-23T08:48:00Z",
+      "is_neighbor_check": false,
+      "preset": "T1_VIP0_BASE",
+      "parameter_delta": {
+        "direction": "LONG",
+        "pitMaxRank": 30,
+        "cumFund24hMax": -0.001,
+        "breakoutLookbackHours": 12,
+        "exitLowLookbackHours": 6,
+        "depegLookbackHours": 72,
+        "depegMinRatio": 0.6,
+        "emaHours": 24,
+        "slAtrMultiple": 1.0,
+        "slDistPctBounds": [0.025, 0.12],
+        "minHoldHoursForFundExit": 12,
+        "timeStopHours": 168,
+        "reentryCooldownHours": 24,
+        "riskPct": 0.005,
+        "maxConcurrent": 3
+      },
+      "hypothesis": "Pre-registered 1h negative-funding short-squeeze long sleeve on causal PIT Top-30 linear perpetuals requiring cumFund24h <= -10bp, lastFundingRate < 0, 12h high + 24h EMA breakout, anti-depeg guard (>= 0.60 of 72h high), 1x ATR-14D hardware stop, funding-normalization exit after 12h, and 168h time-stop.",
+      "status": "PRE_REGISTERED",
+      "metrics": null,
+      "dsr": null,
+      "holdout_unlocked": false,
+      "spec_sha256": "b632110d7e9046c9d80e12aef936d4f5955cda2237c9f43e6a9e90e263f69095",
+      "results": null,
+      "diagnostics": null
     }
   ]
 }
