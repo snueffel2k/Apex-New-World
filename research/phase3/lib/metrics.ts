@@ -1,9 +1,11 @@
+import fs from 'node:fs';
 import {
   BOOTSTRAP_HORIZON_DAYS,
   BOOTSTRAP_ITERATIONS,
   BOOTSTRAP_SEED,
   type CostPresetId,
   type DailyEquityPoint,
+  type DiscoveryGateEvaluation,
   type EntryFillMode,
   type ExTop3Metrics,
   type P0AComparisonMetrics,
@@ -12,6 +14,9 @@ import {
   type StrategyId,
   type TradeRecord,
 } from './types.ts';
+
+const ISO_DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+export const MIN_P0A_COMBO_OVERLAP_DAYS = 700;
 
 export function round6(x: number): number {
   return Number.isFinite(x) ? Number(x.toFixed(6)) : 0;
@@ -80,26 +85,40 @@ export function computeDailySharpe(dailyReturns: readonly number[], periodsPerYe
   return (mean / sampleStd) * Math.sqrt(periodsPerYear);
 }
 
+export interface BlockBootstrapG5Result {
+  probDd25Pct: number;
+  probScaledDd25Pct: number;
+}
+
 /**
  * Circular moving-block bootstrap for G5 `P(MaxDD >= 25%)` over a 365-day horizon
- * (identical methodology to `scripts/audit-fallc-k2-native.ts`, fixed seed `42071`).
+ * (identical methodology to `scripts/audit-fallc-k2-native.ts`, fixed seed `42071`),
+ * returning both unscaled daily-close probability and intrabar-scaled probability.
  */
-export function runBlockBootstrapG5(params: {
+export function runBlockBootstrapG5WithScale(params: {
   dailyReturns: readonly number[];
   blockSize: number;
+  intrabarScaleFactor?: number;
   iterations?: number;
   horizonDays?: number;
   seed?: number;
-}): number {
+}): BlockBootstrapG5Result {
   const n = params.dailyReturns.length;
-  if (n === 0) return 0;
+  if (n === 0) return { probDd25Pct: 0, probScaledDd25Pct: 0 };
   const iterations = Math.max(1, Math.trunc(params.iterations ?? BOOTSTRAP_ITERATIONS));
   const blockSize = Math.max(1, Math.min(n, Math.trunc(params.blockSize)));
   const horizonDays = Math.max(1, Math.trunc(params.horizonDays ?? BOOTSTRAP_HORIZON_DAYS));
+  const scaleFactor = Math.max(
+    1,
+    params.intrabarScaleFactor !== undefined && Number.isFinite(params.intrabarScaleFactor)
+      ? params.intrabarScaleFactor
+      : 1
+  );
   const rng = mulberry32(params.seed ?? BOOTSTRAP_SEED);
 
   const blocksNeeded = Math.ceil(horizonDays / blockSize);
   let countDd25 = 0;
+  let countScaledDd25 = 0;
 
   for (let p = 0; p < iterations; p++) {
     let eq = 1.0;
@@ -120,9 +139,27 @@ export function runBlockBootstrapG5(params: {
     }
 
     if (maxDd >= 25.0) countDd25 += 1;
+    if (maxDd * scaleFactor >= 25.0) countScaledDd25 += 1;
   }
 
-  return (countDd25 / iterations) * 100;
+  return {
+    probDd25Pct: (countDd25 / iterations) * 100,
+    probScaledDd25Pct: (countScaledDd25 / iterations) * 100,
+  };
+}
+
+/**
+ * Circular moving-block bootstrap for G5 `P(MaxDD >= 25%)` over a 365-day horizon
+ * (identical methodology to `scripts/audit-fallc-k2-native.ts`, fixed seed `42071`).
+ */
+export function runBlockBootstrapG5(params: {
+  dailyReturns: readonly number[];
+  blockSize: number;
+  iterations?: number;
+  horizonDays?: number;
+  seed?: number;
+}): number {
+  return runBlockBootstrapG5WithScale(params).probDd25Pct;
 }
 
 export function computeProfitFactor(rs: readonly number[]): number {
@@ -188,14 +225,108 @@ export function computePearsonCorrelation(xs: readonly number[], ys: readonly nu
   return den > 1e-15 ? num / den : 0;
 }
 
+/**
+ * Strictly parses and validates a P0A/K2 daily return dump.
+ * Accepts BOTH `{ dayKey, dailyReturn }` (Phase 0A export) AND `{ date, dailyRetPct }`
+ * (K=2 native audit dump in `artifacts/fallc_k2_daily_*.json`), validating `YYYY-MM-DD`
+ * and `Number.isFinite` on every row. Fail-closed on any schema violation.
+ */
+export function parseP0ADailyDump(raw: unknown, sourceLabel = 'P0A dump'): P0ADailyDump {
+  const rawRows: unknown = Array.isArray(raw)
+    ? raw
+    : raw !== null && typeof raw === 'object' && Array.isArray((raw as { days?: unknown }).days)
+      ? (raw as { days: unknown[] }).days
+      : null;
+
+  if (!Array.isArray(rawRows) || rawRows.length === 0) {
+    throw new Error(
+      `INVALID_P0A_DAILY_DUMP (${sourceLabel}): expected non-empty array or { days: [...] }.`
+    );
+  }
+
+  const normalized: P0ADailyDump['days'] = [];
+  for (let i = 0; i < rawRows.length; i++) {
+    const row = rawRows[i];
+    if (row === null || typeof row !== 'object') {
+      throw new Error(`INVALID_P0A_DAILY_DUMP (${sourceLabel}): row[${i}] is not an object.`);
+    }
+    const rec = row as Record<string, unknown>;
+    const rawKey = rec.dayKey !== undefined ? rec.dayKey : rec.date;
+    if (typeof rawKey !== 'string' || !ISO_DAY_KEY_RE.test(rawKey)) {
+      throw new Error(
+        `INVALID_P0A_DAILY_DUMP (${sourceLabel}): row[${i}] missing valid YYYY-MM-DD dayKey/date (got ${String(rawKey)}).`
+      );
+    }
+    if (
+      rec.dayKey !== undefined &&
+      rec.date !== undefined &&
+      String(rec.dayKey) !== String(rec.date)
+    ) {
+      throw new Error(
+        `INVALID_P0A_DAILY_DUMP (${sourceLabel}): row[${i}] conflicting dayKey="${String(rec.dayKey)}" vs date="${String(rec.date)}".`
+      );
+    }
+
+    const rawRet = rec.dailyReturn !== undefined ? rec.dailyReturn : rec.dailyRetPct;
+    if (typeof rawRet !== 'number' || !Number.isFinite(rawRet)) {
+      throw new Error(
+        `INVALID_P0A_DAILY_DUMP (${sourceLabel}): row[${i}] (${rawKey}) missing finite numeric dailyReturn/dailyRetPct (got ${String(rawRet)}).`
+      );
+    }
+
+    let activeSymbols: string[] | undefined;
+    if (rec.activeSymbols !== undefined) {
+      if (!Array.isArray(rec.activeSymbols) || !rec.activeSymbols.every((s) => typeof s === 'string')) {
+        throw new Error(
+          `INVALID_P0A_DAILY_DUMP (${sourceLabel}): row[${i}] (${rawKey}) has invalid activeSymbols.`
+        );
+      }
+      activeSymbols = rec.activeSymbols;
+    }
+
+    normalized.push(
+      activeSymbols !== undefined
+        ? { dayKey: rawKey, dailyReturn: rawRet, activeSymbols }
+        : { dayKey: rawKey, dailyReturn: rawRet }
+    );
+  }
+
+  return { days: normalized };
+}
+
+export function loadP0ADailyDump(filePath: string | undefined): P0ADailyDump | null {
+  if (!filePath) return null;
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`P0A daily dump file not found: ${filePath}`);
+  }
+  const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  return parseP0ADailyDump(parsed, filePath);
+}
+
 export function computeP0AComparison(
   dailySeries: readonly DailyEquityPoint[],
-  p0aDump: P0ADailyDump | null
+  p0aDump: P0ADailyDump | null,
+  opts?: { minComboOverlapDays?: number }
 ): P0AComparisonMetrics | null {
-  if (!p0aDump || p0aDump.days.length === 0) return null;
+  if (!p0aDump) return null;
+  if (p0aDump.days.length === 0) {
+    throw new Error('P0A_OVERLAP_INSUFFICIENT: P0A daily dump contains 0 rows.');
+  }
 
+  const minComboOverlapDays = opts?.minComboOverlapDays ?? MIN_P0A_COMBO_OVERLAP_DAYS;
   const p0aMap = new Map<string, { dailyReturn: number; activeSymbols?: string[] }>();
-  for (const d of p0aDump.days) {
+  for (let i = 0; i < p0aDump.days.length; i++) {
+    const d = p0aDump.days[i];
+    if (typeof d.dayKey !== 'string' || !ISO_DAY_KEY_RE.test(d.dayKey)) {
+      throw new Error(
+        `INVALID_P0A_DAILY_DUMP: row[${i}] has invalid dayKey="${String(d.dayKey)}".`
+      );
+    }
+    if (typeof d.dailyReturn !== 'number' || !Number.isFinite(d.dailyReturn)) {
+      throw new Error(
+        `INVALID_P0A_DAILY_DUMP: row[${i}] (${d.dayKey}) has non-finite dailyReturn.`
+      );
+    }
     p0aMap.set(d.dayKey, { dailyReturn: d.dailyReturn, activeSymbols: d.activeSymbols });
   }
 
@@ -229,6 +360,12 @@ export function computeP0AComparison(
     }
   }
 
+  if (comboS2.length < minComboOverlapDays) {
+    throw new Error(
+      `P0A_OVERLAP_INSUFFICIENT: expected >= ${minComboOverlapDays} overlap days in ${comboStart}..${comboEnd}, got ${comboS2.length} (total overlap=${allS2.length}).`
+    );
+  }
+
   const comboCombined = comboP0A.map((r, i) => r + comboS2[i]);
   const p0aSharpe = computeDailySharpe(comboP0A);
   const comboSharpe = computeDailySharpe(comboCombined);
@@ -247,6 +384,42 @@ export function computeP0AComparison(
   };
 }
 
+/**
+ * Fail-closed Discovery Gate evaluation (`$1,500` reference run).
+ * Requires ALL 6 pre-registered gates including P0A correlation & combo Sharpe-lift;
+ * when `p0a_comparison === null`, `all_evaluated_passed` is strictly `false`.
+ */
+export function evaluateDiscoveryGates1500(
+  t1: RunMetrics,
+  t2: RunMetrics
+): DiscoveryGateEvaluation {
+  const nOk = t1.n_trades >= 40;
+  const t1Ok = t1.net_portfolio_r > 0 && t1.pf >= 1.2;
+  const t2Ok = t2.net_portfolio_r > 0 && t2.pf >= 1.05;
+  const exTop3Ok = t1.exTop3.net_portfolio_r > 0 && t1.exTop3.pf >= 1.05;
+
+  const p0a = t1.p0a_comparison;
+  const corrOk = p0a !== null ? p0a.daily_correlation <= 0.25 : null;
+  const comboOk =
+    p0a !== null
+      ? p0a.sharpe_lift >= 0.2 &&
+        (p0a.combo_max_dd_pct <= p0a.p0a_max_dd_pct || p0a.combo_max_dd_pct <= 18.0)
+      : null;
+
+  const allEvaluated =
+    nOk && t1Ok && t2Ok && exTop3Ok && corrOk === true && comboOk === true;
+
+  return {
+    n_trades_ge_40: nOk,
+    t1_net_r_gt_0_and_pf_ge_120: t1Ok,
+    t2_net_r_gt_0_and_pf_ge_105: t2Ok,
+    extop3_t1_net_r_gt_0_and_pf_ge_105: exTop3Ok,
+    p0a_corr_le_025: corrOk,
+    p0a_combo_sharpe_lift_and_dd: comboOk,
+    all_evaluated_passed: allEvaluated,
+  };
+}
+
 export function buildRunMetrics(params: {
   strategyId: StrategyId;
   costPreset: CostPresetId;
@@ -262,6 +435,7 @@ export function buildRunMetrics(params: {
   rejectCounts: Record<string, number>;
   p0aDump: P0ADailyDump | null;
   bootstrapIterations?: number;
+  minP0AComboOverlapDays?: number;
 }): RunMetrics {
   const nTrades = params.trades.length;
   const grossR = params.trades.reduce((s, t) => s + t.grossR, 0);
@@ -275,16 +449,23 @@ export function buildRunMetrics(params: {
   const dailyReturns = params.dailySeries.map((d) => d.dailyReturn);
   const sharpeDaily = computeDailySharpe(dailyReturns);
   const hacT = computeNeweyWestHacT(dailyReturns);
-  const g5B5 = runBlockBootstrapG5({
+
+  const intrabarRatio =
+    params.maxDdClosePct > 0 ? params.maxDdIntrabarPct / params.maxDdClosePct : 1.0;
+  const intrabarScaleFactor = Math.max(1, Number.isFinite(intrabarRatio) ? intrabarRatio : 1);
+
+  const g5B5 = runBlockBootstrapG5WithScale({
     dailyReturns,
     blockSize: 5,
+    intrabarScaleFactor,
     iterations: params.bootstrapIterations ?? BOOTSTRAP_ITERATIONS,
     horizonDays: BOOTSTRAP_HORIZON_DAYS,
     seed: BOOTSTRAP_SEED,
   });
-  const g5B30 = runBlockBootstrapG5({
+  const g5B30 = runBlockBootstrapG5WithScale({
     dailyReturns,
     blockSize: 30,
+    intrabarScaleFactor,
     iterations: params.bootstrapIterations ?? BOOTSTRAP_ITERATIONS,
     horizonDays: BOOTSTRAP_HORIZON_DAYS,
     seed: BOOTSTRAP_SEED,
@@ -318,15 +499,19 @@ export function buildRunMetrics(params: {
     hac_t: round4(hacT),
     max_dd_close_pct: round4(params.maxDdClosePct),
     max_dd_intrabar_pct: round4(params.maxDdIntrabarPct),
-    g5_mc_b5_pct: round4(g5B5),
-    g5_mc_b30_pct: round4(g5B30),
+    g5_mc_b5_pct: round4(g5B5.probDd25Pct),
+    g5_mc_b30_pct: round4(g5B30.probDd25Pct),
+    g5_mc_b5_scaled_pct: round4(g5B5.probScaledDd25Pct),
+    g5_mc_b30_scaled_pct: round4(g5B30.probScaledDd25Pct),
     safe04_triggered: params.safe04Triggered,
     safe04_trigger_ts_ms: params.safe04TriggerTsMs,
     lot_reject_count: lotRejectCount,
     reject_counts: { ...params.rejectCounts },
     max_conservation_err_usd: maxConservationErr,
     exTop3: computeExTop3(params.trades),
-    p0a_comparison: computeP0AComparison(params.dailySeries, params.p0aDump),
+    p0a_comparison: computeP0AComparison(params.dailySeries, params.p0aDump, {
+      minComboOverlapDays: params.minP0AComboOverlapDays,
+    }),
     sparsity_rejected: nTrades < 40,
   };
 }

@@ -5,6 +5,7 @@ import {
   computeDonchianLowPrior,
   computeEmaSeries,
   computeWilderAtrSeries,
+  isValidBar1h,
 } from './aggregation.ts';
 import {
   computeEntryPrices,
@@ -78,6 +79,7 @@ export interface StrategySimulationInput {
   p0aDump?: P0ADailyDump | null;
   bootstrapIterations?: number;
   enforceWarmupDateFloor?: boolean;
+  minP0AComboOverlapDays?: number;
 }
 
 interface SymbolRuntimeState {
@@ -119,6 +121,26 @@ function computePriorMinLow1h(history: readonly Bar1h[], lookback: number): numb
   return Number.isFinite(minL) ? minL : null;
 }
 
+/**
+ * Determines whether a symbol's ending bar series represents a real contract delisting (`P0-03`):
+ * true iff `deliveryTimeMs` falls within the simulation window (`<= endMs + 1h`) OR
+ * data ends strictly more than 24h before `timelineLastTs`.
+ * Active perpetuals merely missing a boundary bar at window end are closed via `WINDOW_END`.
+ */
+function isSymbolDelistedInWindow(
+  spec: InstrumentSpec | undefined,
+  lastBarTsMs: number,
+  timelineLastTs: number,
+  endMs: number
+): boolean {
+  const hasDeliveryInWindow =
+    spec !== undefined &&
+    spec.deliveryTimeMs !== null &&
+    spec.deliveryTimeMs <= endMs + ONE_HOUR_MS;
+  const dataEndsLongBeforeWindowEnd = timelineLastTs - lastBarTsMs > DAY_MS;
+  return hasDeliveryInWindow || dataEndsLongBeforeWindowEnd;
+}
+
 export function runStrategySimulation(input: StrategySimulationInput): StrategySimulationResult {
   const enforceDateFloor = input.enforceWarmupDateFloor ?? true;
   const minEntryMs =
@@ -142,13 +164,14 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
     }
 
     const funding = [...(input.fundingBySymbol.get(sym) ?? [])].sort((a, b) => a.tsMs - b.tsMs);
+    const firstValidBar = sortedBars.find(isValidBar1h);
 
     states.set(sym, {
       symbol: sym,
       barByTs,
       sortedBars,
       lastBarTsMs: sortedBars[sortedBars.length - 1].open_time,
-      lastKnownClose: sortedBars[0].close,
+      lastKnownClose: firstValidBar ? firstValidBar.close : sortedBars[0].close,
       funding,
       valid1dBars: [],
       latest1dBar: null,
@@ -160,6 +183,7 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
   }
 
   const timeline = Array.from(allTimestampsSet).sort((a, b) => a - b);
+  const timelineLastTs = timeline.length > 0 ? timeline[timeline.length - 1] : input.endMs;
   const openPositions = new Map<string, OpenPosition>();
   let pendingEntries: PendingEntry[] = [];
 
@@ -186,12 +210,40 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
     return st.lastKnownClose;
   };
 
+  const computeMtMEquityAtOpen = (currentBarPrices: Map<string, Bar1h>): number => {
+    let unrealizedOpenUsd = 0;
+    for (const pos of openPositions.values()) {
+      const b = currentBarPrices.get(pos.symbol);
+      const st = states.get(pos.symbol)!;
+      const markOpen = b && isValidBar1h(b) ? b.open : st.lastKnownClose;
+      unrealizedOpenUsd += pos.qty * (markOpen - pos.entryFillPrice);
+    }
+    return equityUsd + unrealizedOpenUsd;
+  };
+
+  const checkDrawdownAndSafe04 = (eqNow: number, tsMs: number): void => {
+    if (eqNow > peakIntrabarEquityUsd) peakIntrabarEquityUsd = eqNow;
+    const ddPct =
+      peakIntrabarEquityUsd > 0
+        ? ((peakIntrabarEquityUsd - eqNow) / peakIntrabarEquityUsd) * 100
+        : 0;
+    if (ddPct > maxDdIntrabarPct) maxDdIntrabarPct = ddPct;
+    if (!safe04Triggered && ddPct >= SAFE04_MAX_DD_PCT) {
+      safe04Triggered = true;
+      safe04TriggerTsMs = tsMs;
+    }
+  };
+
   const closePosition = (
     pos: OpenPosition,
     exitFillTsMs: number,
     exitRefPrice: number,
     exitFillPrice: number,
-    exitReason: ExitReason
+    exitReason: ExitReason,
+    opts?: {
+      cooldownExitTsMs?: number;
+      currentBarPrices?: Map<string, Bar1h>;
+    }
   ): void => {
     const st = states.get(pos.symbol)!;
     const costs = getTakerCostSchedule(input.costPreset, pos.pitRank);
@@ -227,36 +279,53 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
 
     equityUsd = trade.equityAfterUsd;
     currentDayPortfolioR += trade.portfolioR;
-    st.lastExitTsMs = exitFillTsMs;
+    st.lastExitTsMs = opts?.cooldownExitTsMs ?? exitFillTsMs;
     trades.push(trade);
     openPositions.delete(pos.symbol);
+
+    // P1-02: Immediately evaluate SAFE-04 on close so subsequent same-hour pendingEntries are blocked!
+    const postCloseEq = opts?.currentBarPrices
+      ? computeMtMEquityAtOpen(opts.currentBarPrices)
+      : equityUsd;
+    checkDrawdownAndSafe04(postCloseEq, exitFillTsMs);
   };
 
   const updateIntrabarDrawdown = (tsMs: number, currentBarPrices: Map<string, Bar1h>): void => {
+    let unrealizedBestUsd = 0;
+    let unrealizedCloseUsd = 0;
     let unrealizedWorstUsd = 0;
     for (const pos of openPositions.values()) {
       const b = currentBarPrices.get(pos.symbol);
       const st = states.get(pos.symbol)!;
-      const markLow = b ? Math.max(b.low, pos.initialStopPrice) : st.lastKnownClose;
+      const validBar = b && isValidBar1h(b) ? b : null;
+      const markHigh = validBar
+        ? Math.max(validBar.high, validBar.open, validBar.close)
+        : st.lastKnownClose;
+      const markClose = validBar ? validBar.close : st.lastKnownClose;
+      const markLow = validBar
+        ? Math.max(validBar.low, pos.initialStopPrice)
+        : st.lastKnownClose;
+      unrealizedBestUsd += pos.qty * (markHigh - pos.entryFillPrice);
+      unrealizedCloseUsd += pos.qty * (markClose - pos.entryFillPrice);
       unrealizedWorstUsd += pos.qty * (markLow - pos.entryFillPrice);
     }
-    const intrabarEq = equityUsd + unrealizedWorstUsd;
-    if (intrabarEq > peakIntrabarEquityUsd) peakIntrabarEquityUsd = intrabarEq;
+
+    // P1-02: Update intrabar peak with mark-to-market highs/closes before evaluating trough DD
+    const intrabarPeakEq = equityUsd + unrealizedBestUsd;
+    const intrabarCloseEq = equityUsd + unrealizedCloseUsd;
+    if (intrabarPeakEq > peakIntrabarEquityUsd) peakIntrabarEquityUsd = intrabarPeakEq;
+    if (intrabarCloseEq > peakIntrabarEquityUsd) peakIntrabarEquityUsd = intrabarCloseEq;
     if (equityUsd > peakIntrabarEquityUsd) peakIntrabarEquityUsd = equityUsd;
-    const ddPct =
-      peakIntrabarEquityUsd > 0
-        ? ((peakIntrabarEquityUsd - intrabarEq) / peakIntrabarEquityUsd) * 100
-        : 0;
-    if (ddPct > maxDdIntrabarPct) maxDdIntrabarPct = ddPct;
-    if (!safe04Triggered && ddPct >= SAFE04_MAX_DD_PCT) {
-      safe04Triggered = true;
-      safe04TriggerTsMs = tsMs;
-    }
+    if (peakCloseEquityUsd > peakIntrabarEquityUsd) peakIntrabarEquityUsd = peakCloseEquityUsd;
+
+    const intrabarWorstEq = equityUsd + unrealizedWorstUsd;
+    checkDrawdownAndSafe04(intrabarWorstEq, tsMs);
   };
 
   for (let tIdx = 0; tIdx < timeline.length; tIdx++) {
     const ts = timeline[tIdx];
     const asOfMs = ts + ONE_HOUR_MS;
+    const isLastBar = tIdx === timeline.length - 1;
     const currentBars = new Map<string, Bar1h>();
 
     for (const st of states.values()) {
@@ -272,14 +341,18 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
       const pos = openPositions.get(sym);
       if (!pos) continue;
       const st = states.get(sym)!;
+      const spec = input.specsBySymbol.get(sym);
       const costs = getTakerCostSchedule(input.costPreset, pos.pitRank);
       const bar = currentBars.get(sym);
+      const delistedInWindow = isSymbolDelistedInWindow(spec, st.lastBarTsMs, timelineLastTs, input.endMs);
 
       if (!bar) {
-        if (ts > st.lastBarTsMs) {
+        if (ts > st.lastBarTsMs && delistedInWindow) {
           const exitRefPrice = st.lastKnownClose;
           const exitFillPrice = exitRefPrice * (1 - costs.slSlipBps / 10_000);
-          closePosition(pos, ts, exitRefPrice, exitFillPrice, 'CONTRACT_DELISTED');
+          closePosition(pos, ts, exitRefPrice, exitFillPrice, 'CONTRACT_DELISTED', {
+            currentBarPrices: currentBars,
+          });
         }
         continue;
       }
@@ -290,11 +363,15 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
         if (bar.open <= pos.initialStopPrice) {
           const exitRefPrice = bar.open;
           const exitFillPrice = bar.open * (1 - costs.slSlipBps / 10_000);
-          closePosition(pos, ts, exitRefPrice, exitFillPrice, 'HARDWARE_SL');
+          closePosition(pos, ts, exitRefPrice, exitFillPrice, 'HARDWARE_SL', {
+            currentBarPrices: currentBars,
+          });
         } else {
           const exitRefPrice = bar.open;
           const exitFillPrice = bar.open * (1 - costs.exitSlipBps / 10_000);
-          closePosition(pos, ts, exitRefPrice, exitFillPrice, pos.pendingExitReason);
+          closePosition(pos, ts, exitRefPrice, exitFillPrice, pos.pendingExitReason, {
+            currentBarPrices: currentBars,
+          });
         }
         continue;
       }
@@ -302,16 +379,29 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
       // Check worst-case intrabar hardware SL on bar[ts]
       const slCheck = evaluateWorstCaseIntrabarSl(bar, pos.initialStopPrice, costs.slSlipBps);
       if (slCheck.triggered) {
-        closePosition(pos, ts, slCheck.exitRefPrice, slCheck.exitFillPrice, 'HARDWARE_SL');
+        // P2-01: Non-gap intrabar SL uses bar close `asOfMs` for cooldown to preserve full 24h guard
+        closePosition(pos, ts, slCheck.exitRefPrice, slCheck.exitFillPrice, 'HARDWARE_SL', {
+          cooldownExitTsMs: slCheck.isGapThrough ? ts : asOfMs,
+          currentBarPrices: currentBars,
+        });
         continue;
       }
 
-      // Delisting guard if this is the final bar of the symbol strictly before timeline end
-      if (ts === st.lastBarTsMs && ts < timeline[timeline.length - 1]) {
+      // P0-03: Delisting guard ONLY for actual delistings (deliveryTimeMs in window or >24h premature end)
+      const isDeliveryBar =
+        spec !== undefined && spec.deliveryTimeMs !== null && spec.deliveryTimeMs <= asOfMs;
+      if (ts === st.lastBarTsMs && ((ts < timelineLastTs && delistedInWindow) || isDeliveryBar)) {
         const exitRefPrice = bar.close;
         const exitFillPrice = bar.close * (1 - costs.slSlipBps / 10_000);
-        closePosition(pos, asOfMs, exitRefPrice, exitFillPrice, 'CONTRACT_DELISTED');
+        closePosition(pos, asOfMs, exitRefPrice, exitFillPrice, 'CONTRACT_DELISTED', {
+          currentBarPrices: currentBars,
+        });
       }
+    }
+
+    // P1-02: Evaluate open-time MtM drawdown before executing any pending entries at Open[ts]
+    if (openPositions.size > 0) {
+      checkDrawdownAndSafe04(computeMtMEquityAtOpen(currentBars), ts);
     }
 
     // 2. Execute Pending Entries scheduled for bar[ts]
@@ -332,7 +422,7 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
 
         const bar = currentBars.get(cand.symbol);
         const spec = input.specsBySymbol.get(cand.symbol);
-        if (!bar || !spec) continue;
+        if (!bar || !isValidBar1h(bar) || !spec) continue;
 
         const costs = getTakerCostSchedule(input.costPreset, cand.pitRank);
         const { entryRefPrice, entryFillPrice } = computeEntryPrices(
@@ -341,22 +431,27 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
           input.entryFillMode
         );
 
-        const initialStopPrice =
+        // P1-01: Ex-ante sizing strictly from pre-slippage SL distance (`preFillStopPrice`)
+        const preFillStopPrice =
           input.strategyId === 'S2A_DONCHIAN20_LONG_V1' && cand.slDistAbs !== null
-            ? entryFillPrice - cand.slDistAbs
-            : entryFillPrice * (1 - cand.slDistPct);
+            ? entryRefPrice - cand.slDistAbs
+            : entryRefPrice * (1 - cand.slDistPct);
 
         let currentOpenNotionalUsd = 0;
         for (const op of openPositions.values()) {
           const opBar = currentBars.get(op.symbol);
           const opSt = states.get(op.symbol)!;
-          currentOpenNotionalUsd += op.qty * (opBar ? opBar.open : opSt.lastKnownClose);
+          const opMarkOpen = opBar && isValidBar1h(opBar) ? opBar.open : opSt.lastKnownClose;
+          currentOpenNotionalUsd += op.qty * opMarkOpen;
         }
 
+        // P1-02: Pass MtM equity at bar.open to sizing & 3.0x gross notional cap
+        const entryMtMEquityUsd = computeMtMEquityAtOpen(currentBars);
+
         const sizing = sizeLongPosition({
-          equityAtEntryUsd: equityUsd,
+          equityAtEntryUsd: entryMtMEquityUsd,
           entryRefPrice,
-          initialStopPrice,
+          initialStopPrice: preFillStopPrice,
           spec,
           currentOpenNotionalUsd,
           riskPct: RISK_PCT_PER_TRADE,
@@ -366,6 +461,13 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
           incrementReject(rejectCounts, sizing.rejectCode ?? 'REJECT_LOT_MIN_QTY');
           continue;
         }
+
+        // P1-01: Anchor hardware SL to actual post-slippage fillPrice and compute true actualRiskUsd
+        const initialStopPrice =
+          input.strategyId === 'S2A_DONCHIAN20_LONG_V1' && cand.slDistAbs !== null
+            ? entryFillPrice - cand.slDistAbs
+            : entryFillPrice * (1 - cand.slDistPct);
+        const actualRiskUsd = sizing.qty * (entryFillPrice - initialStopPrice);
 
         const pos: OpenPosition = {
           tradeId: nextTradeId++,
@@ -379,7 +481,7 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
           entryFillPrice,
           initialStopPrice,
           targetRiskUsd: sizing.targetRiskUsd,
-          actualRiskUsd: sizing.actualRiskUsd,
+          actualRiskUsd,
           pendingExitReason: null,
         };
         openPositions.set(cand.symbol, pos);
@@ -387,7 +489,10 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
         // Conservative Same-Bar Collision: if SL triggers on the entry bar itself, SL always wins!
         const sameBarSl = evaluateWorstCaseIntrabarSl(bar, pos.initialStopPrice, costs.slSlipBps);
         if (sameBarSl.triggered) {
-          closePosition(pos, ts, sameBarSl.exitRefPrice, sameBarSl.exitFillPrice, 'HARDWARE_SL');
+          closePosition(pos, ts, sameBarSl.exitRefPrice, sameBarSl.exitFillPrice, 'HARDWARE_SL', {
+            cooldownExitTsMs: sameBarSl.isGapThrough ? ts : asOfMs,
+            currentBarPrices: currentBars,
+          });
         }
       }
     }
@@ -401,7 +506,8 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
 
     for (const st of states.values()) {
       const bar = currentBars.get(st.symbol);
-      if (bar) {
+      // P0-02: Validate bar before pushing to closed1hHistory / updating EMA_24H
+      if (bar && isValidBar1h(bar)) {
         st.lastKnownClose = bar.close;
         st.closed1hHistory.push(bar);
         if (st.closed1hHistory.length >= 24) {
@@ -419,9 +525,11 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
       }
 
       if (isUtcDayClose) {
-        const dayBars1h = st.closed1hHistory.filter(
-          (b) => b.open_time >= closingDayStartMs && b.open_time < asOfMs
-        );
+        const dayBars1h: Bar1h[] = [];
+        for (let h = 0; h < 24; h++) {
+          const b1h = st.barByTs.get(closingDayStartMs + h * ONE_HOUR_MS);
+          if (b1h) dayBars1h.push(b1h);
+        }
         const d1 = aggregateUtcDayFrom1h(dayBars1h, closingDayStartMs, asOfMs);
         st.latest1dBar = d1;
         if (d1.valid) {
@@ -433,32 +541,34 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
     }
 
     // 4. Evaluate Exit Signals at bar close (`asOfMs`) -> scheduled for next 1h bar Open (`asOfMs`)
-    for (const pos of openPositions.values()) {
-      if (pos.pendingExitReason !== null) continue;
-      const st = states.get(pos.symbol)!;
-      const bar = currentBars.get(pos.symbol);
+    if (!isLastBar) {
+      for (const pos of openPositions.values()) {
+        if (pos.pendingExitReason !== null) continue;
+        const st = states.get(pos.symbol)!;
+        const bar = currentBars.get(pos.symbol);
 
-      if (input.strategyId === 'S2A_DONCHIAN20_LONG_V1') {
-        // 1D close exit from D+1 onward: Close[t] < DC_LOW_10(t)
-        if (isUtcDayClose && closingDayStartMs >= pos.entryDayStartMs) {
-          if (st.latest1dBar?.valid && st.valid1dBars.length >= 11) {
-            const idx = st.valid1dBars.length - 1;
-            const dcLow10 = computeDonchianLowPrior(st.valid1dBars, idx, 10);
-            if (dcLow10 !== null && st.latest1dBar.close < dcLow10) {
-              pos.pendingExitReason = 'SIGNAL_EXIT';
+        if (input.strategyId === 'S2A_DONCHIAN20_LONG_V1') {
+          // 1D close exit from D+1 onward: Close[t] < DC_LOW_10(t)
+          if (isUtcDayClose && closingDayStartMs >= pos.entryDayStartMs) {
+            if (st.latest1dBar?.valid && st.valid1dBars.length >= 11) {
+              const idx = st.valid1dBars.length - 1;
+              const dcLow10 = computeDonchianLowPrior(st.valid1dBars, idx, 10);
+              if (dcLow10 !== null && st.latest1dBar.close < dcLow10) {
+                pos.pendingExitReason = 'SIGNAL_EXIT';
+              }
             }
           }
-        }
-      } else {
-        // S2-B exits on closed 1h bar
-        const holdHours = (asOfMs - pos.entryFillTsMs) / ONE_HOUR_MS;
-        if (holdHours >= 168) {
-          pos.pendingExitReason = 'TIME_STOP';
-        } else if (holdHours >= 12 && bar) {
-          const fundRes = computeCausal24hFunding(st.funding, asOfMs);
-          const low6h = computePriorMinLow1h(st.closed1hHistory, 6);
-          if (fundRes.valid && fundRes.cumFund24h >= 0.0 && low6h !== null && bar.close < low6h) {
-            pos.pendingExitReason = 'SIGNAL_EXIT';
+        } else {
+          // S2-B exits on closed 1h bar
+          const holdHours = (asOfMs - pos.entryFillTsMs) / ONE_HOUR_MS;
+          if (holdHours >= 168) {
+            pos.pendingExitReason = 'TIME_STOP';
+          } else if (holdHours >= 12 && bar && isValidBar1h(bar)) {
+            const fundRes = computeCausal24hFunding(st.funding, asOfMs);
+            const low6h = computePriorMinLow1h(st.closed1hHistory, 6);
+            if (fundRes.valid && fundRes.cumFund24h >= 0.0 && low6h !== null && bar.close < low6h) {
+              pos.pendingExitReason = 'SIGNAL_EXIT';
+            }
           }
         }
       }
@@ -466,7 +576,6 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
 
     // 5. Evaluate Entry Signals at bar close (`asOfMs`) -> scheduled for next 1h bar Open (`asOfMs`)
     const warmupPassed = !enforceDateFloor || asOfMs >= minEntryMs;
-    const isLastBar = tIdx === timeline.length - 1;
 
     if (!isLastBar && warmupPassed && !safe04Triggered && openPositions.size < MAX_CONCURRENT_SLOTS) {
       const monthKey = formatUtcMonthKey(asOfMs);
@@ -527,7 +636,7 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
         for (const st of states.values()) {
           if (openPositions.has(st.symbol)) continue;
           const bar = currentBars.get(st.symbol);
-          if (!bar) continue;
+          if (!bar || !isValidBar1h(bar)) continue;
 
           const pitRank = rankMap?.get(st.symbol);
           if (pitRank === undefined) {
@@ -535,6 +644,12 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
             continue;
           }
           if (pitRank > 30) continue;
+
+          // P0-02: Fail-closed invalid 1D bar check (no stale ATR_14D forward-fill on day D+1!)
+          if (!st.latest1dBar || !st.latest1dBar.valid) {
+            incrementReject(rejectCounts, 'REJECT_INVALID_1D_BAR');
+            continue;
+          }
 
           // 24h re-entry cooldown after exit on same symbol
           if (st.lastExitTsMs !== null && asOfMs - st.lastExitTsMs < DAY_MS) {
@@ -597,6 +712,18 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
       }
     }
 
+    // P1-03: Close any remaining open positions deterministically on `isLastBar` BEFORE recording final dailySeries row
+    if (isLastBar && openPositions.size > 0) {
+      for (const sym of Array.from(openPositions.keys()).sort((a, b) => a.localeCompare(b))) {
+        const pos = openPositions.get(sym)!;
+        const st = states.get(sym)!;
+        const costs = getTakerCostSchedule(input.costPreset, pos.pitRank);
+        const exitRefPrice = st.lastKnownClose;
+        const exitFillPrice = exitRefPrice * (1 - costs.exitSlipBps / 10_000);
+        closePosition(pos, asOfMs, exitRefPrice, exitFillPrice, 'WINDOW_END');
+      }
+    }
+
     // 6. Record UTC daily close equity series
     if (isUtcDayClose) {
       let unrealizedCloseUsd = 0;
@@ -609,6 +736,8 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
       const closeDdPct =
         peakCloseEquityUsd > 0 ? ((peakCloseEquityUsd - closeEq) / peakCloseEquityUsd) * 100 : 0;
       if (closeDdPct > maxDdClosePct) maxDdClosePct = closeDdPct;
+      if (closeEq > peakIntrabarEquityUsd) peakIntrabarEquityUsd = closeEq;
+      if (closeDdPct > maxDdIntrabarPct) maxDdIntrabarPct = closeDdPct;
       if (!safe04Triggered && closeDdPct >= SAFE04_MAX_DD_PCT) {
         safe04Triggered = true;
         safe04TriggerTsMs = asOfMs;
@@ -628,17 +757,6 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
     }
   }
 
-  // Close any remaining open positions deterministically at window end
-  const finalTs = timeline.length > 0 ? timeline[timeline.length - 1] + ONE_HOUR_MS : input.endMs;
-  for (const sym of Array.from(openPositions.keys()).sort((a, b) => a.localeCompare(b))) {
-    const pos = openPositions.get(sym)!;
-    const st = states.get(sym)!;
-    const costs = getTakerCostSchedule(input.costPreset, pos.pitRank);
-    const exitRefPrice = st.lastKnownClose;
-    const exitFillPrice = exitRefPrice * (1 - costs.exitSlipBps / 10_000);
-    closePosition(pos, finalTs, exitRefPrice, exitFillPrice, 'WINDOW_END');
-  }
-
   const metrics = buildRunMetrics({
     strategyId: input.strategyId,
     costPreset: input.costPreset,
@@ -654,6 +772,7 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
     rejectCounts,
     p0aDump: input.p0aDump ?? null,
     bootstrapIterations: input.bootstrapIterations,
+    minP0AComboOverlapDays: input.minP0AComboOverlapDays,
   });
 
   return { metrics, trades, dailySeries };

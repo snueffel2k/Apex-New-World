@@ -1,13 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { evaluateDiscoveryGates1500, loadP0ADailyDump } from './lib/metrics.ts';
 import {
+  assertDiscoveryPreconditions,
   assertHoldoutLock,
   buildCausalMonthlyPitSchedule,
+  DEFAULT_PREREGISTRATION_PATH,
   loadFundingBounded,
   loadInstruments,
   loadKlinesBounded,
   openReadOnlyPitDb,
+  recordPhase3DiscoveryConsumption,
   runDryRunSchema,
   verifyPitDatabaseSchema,
 } from './lib/pitLoader.ts';
@@ -18,6 +23,7 @@ import {
   DISCOVERY_START_MS,
   type Bar1h,
   type CostPresetId,
+  type DiscoveryGateEvaluation,
   type EntryFillMode,
   type FundingEvent,
   type P0ADailyDump,
@@ -25,11 +31,13 @@ import {
   type StrategyId,
 } from './lib/types.ts';
 
+export { evaluateDiscoveryGates1500, loadP0ADailyDump };
+
 const DEFAULT_DB_PATH = path.join('data', 'research_pit_48m.sqlite');
 const DEFAULT_TRIAL_REGISTER_PATH = path.join('docs', 'research', 'trial_register.json');
 const DEFAULT_OUT_DIR = path.join('artifacts', 'phase3');
 
-const STRATEGIES: readonly StrategyId[] = [
+const ALL_STRATEGIES: readonly StrategyId[] = [
   'S2A_DONCHIAN20_LONG_V1',
   'S2B_NEGFUND_SQUEEZE_V1',
 ];
@@ -37,59 +45,18 @@ const STRATEGIES: readonly StrategyId[] = [
 const INITIAL_EQUITIES = [1500, 700] as const;
 const COST_PRESETS: readonly CostPresetId[] = ['T1_VIP0_BASE', 'T2_STRESS_CASCADE'];
 
-function loadP0ADailyDump(filePath: string | undefined): P0ADailyDump | null {
-  if (!filePath) return null;
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`P0A daily dump file not found: ${filePath}`);
+export function resolveTargetStrategies(rawStrategy: string): StrategyId[] {
+  const norm = rawStrategy.trim().toUpperCase();
+  if (norm === 'ALL') return [...ALL_STRATEGIES];
+  if (norm === 'S2A' || norm === 'S2-A' || norm === 'S2A_DONCHIAN20_LONG_V1') {
+    return ['S2A_DONCHIAN20_LONG_V1'];
   }
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as
-    | P0ADailyDump
-    | Array<{ dayKey: string; dailyReturn: number; activeSymbols?: string[] }>;
-  if (Array.isArray(parsed)) {
-    return { days: parsed };
+  if (norm === 'S2B' || norm === 'S2-B' || norm === 'S2B_NEGFUND_SQUEEZE_V1') {
+    return ['S2B_NEGFUND_SQUEEZE_V1'];
   }
-  if (!parsed || !Array.isArray(parsed.days)) {
-    throw new Error(`Invalid P0A daily dump format in ${filePath}: expected { days: [...] }`);
-  }
-  return parsed;
-}
-
-interface DiscoveryGateEvaluation {
-  n_trades_ge_40: boolean;
-  t1_net_r_gt_0_and_pf_ge_120: boolean;
-  t2_net_r_gt_0_and_pf_ge_105: boolean;
-  extop3_t1_net_r_gt_0_and_pf_ge_105: boolean;
-  p0a_corr_le_025: boolean | null;
-  p0a_combo_sharpe_lift_and_dd: boolean | null;
-  all_evaluated_passed: boolean;
-}
-
-function evaluateDiscoveryGates1500(t1: RunMetrics, t2: RunMetrics): DiscoveryGateEvaluation {
-  const nOk = t1.n_trades >= 40;
-  const t1Ok = t1.net_portfolio_r > 0 && t1.pf >= 1.2;
-  const t2Ok = t2.net_portfolio_r > 0 && t2.pf >= 1.05;
-  const exTop3Ok = t1.exTop3.net_portfolio_r > 0 && t1.exTop3.pf >= 1.05;
-
-  const p0a = t1.p0a_comparison;
-  const corrOk = p0a !== null ? p0a.daily_correlation <= 0.25 : null;
-  const comboOk =
-    p0a !== null
-      ? p0a.sharpe_lift >= 0.2 &&
-        (p0a.combo_max_dd_pct <= p0a.p0a_max_dd_pct || p0a.combo_max_dd_pct <= 18.0)
-      : null;
-
-  const allEvaluated =
-    nOk && t1Ok && t2Ok && exTop3Ok && (corrOk ?? true) && (comboOk ?? true);
-
-  return {
-    n_trades_ge_40: nOk,
-    t1_net_r_gt_0_and_pf_ge_120: t1Ok,
-    t2_net_r_gt_0_and_pf_ge_105: t2Ok,
-    extop3_t1_net_r_gt_0_and_pf_ge_105: exTop3Ok,
-    p0a_corr_le_025: corrOk,
-    p0a_combo_sharpe_lift_and_dd: comboOk,
-    all_evaluated_passed: allEvaluated,
-  };
+  throw new Error(
+    `Invalid --strategy="${rawStrategy}". Expected S2A | S2B | ALL.`
+  );
 }
 
 function main(): void {
@@ -98,10 +65,12 @@ function main(): void {
       'dry-run-schema': { type: 'boolean', default: false },
       'execute-discovery': { type: 'boolean', default: false },
       'unlock-holdout': { type: 'boolean', default: false },
+      strategy: { type: 'string', default: 'ALL' },
       'p0a-daily-c1': { type: 'string' },
       'p0a-daily-c2': { type: 'string' },
       db: { type: 'string', default: DEFAULT_DB_PATH },
       'trial-register': { type: 'string', default: DEFAULT_TRIAL_REGISTER_PATH },
+      preregistration: { type: 'string', default: DEFAULT_PREREGISTRATION_PATH },
       'out-dir': { type: 'string', default: DEFAULT_OUT_DIR },
       'end-iso': { type: 'string' },
     },
@@ -121,8 +90,10 @@ function main(): void {
 
   const dbPath = String(values.db);
   const trialRegisterPath = String(values['trial-register']);
+  const preregistrationPath = String(values.preregistration);
   const outDir = String(values['out-dir']);
   const unlockHoldout = Boolean(values['unlock-holdout']);
+  const targetStrategies = resolveTargetStrategies(String(values.strategy));
 
   const startMs = DISCOVERY_START_MS;
   const endMs = values['end-iso'] ? Date.parse(values['end-iso']) : DISCOVERY_END_MS;
@@ -135,8 +106,18 @@ function main(): void {
     endMs,
     unlockHoldout,
     trialRegisterPath,
-    trialIds: STRATEGIES,
+    trialIds: targetStrategies,
   });
+
+  // P0-04: Fail-closed spec_sha256 & k_eff budget verification before --execute-discovery
+  if (isExecute) {
+    assertDiscoveryPreconditions({
+      trialRegisterPath,
+      preregistrationPath,
+      trialIds: targetStrategies,
+      requireBudget: !unlockHoldout,
+    });
+  }
 
   const db = openReadOnlyPitDb(dbPath);
   try {
@@ -176,7 +157,7 @@ function main(): void {
     const summaryRuns: Record<string, Record<string, RunMetrics>> = {};
     const gatesByStrategy: Record<string, DiscoveryGateEvaluation> = {};
 
-    for (const strategyId of STRATEGIES) {
+    for (const strategyId of targetStrategies) {
       summaryRuns[strategyId] = {};
       const runConfigs: Array<{
         key: string;
@@ -244,12 +225,23 @@ function main(): void {
       );
     }
 
+    // P0-04: Record consumed Phase 3 discovery trials in trial_register.json
+    let kEffConsumedAfter: number | null = null;
+    if (!unlockHoldout) {
+      kEffConsumedAfter = recordPhase3DiscoveryConsumption({
+        trialRegisterPath,
+        trialIds: targetStrategies,
+      });
+    }
+
     const reportPath = path.join(outDir, 'phase3_discovery_summary.json');
     const summaryPayload = {
       generated_at_utc: new Date().toISOString(),
       window_start_iso: new Date(startMs).toISOString(),
       window_end_iso: new Date(endMs).toISOString(),
+      strategies: targetStrategies,
       holdout_unlocked: unlockHoldout,
+      k_eff_phase3_consumed_after: kEffConsumedAfter,
       runs: summaryRuns,
       discovery_gates_1500: gatesByStrategy,
     };
@@ -260,4 +252,9 @@ function main(): void {
   }
 }
 
-main();
+const isEntryPoint =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntryPoint) {
+  main();
+}

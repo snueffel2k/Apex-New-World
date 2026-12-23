@@ -8,7 +8,7 @@ export interface CausalFunding24hResult {
   rejectCode?: 'REJECT_MISSING_FUNDING';
 }
 
-function isValidBar1h(bar: Bar1h): boolean {
+export function isValidBar1h(bar: Bar1h): boolean {
   if (
     !Number.isFinite(bar.open_time) ||
     !Number.isFinite(bar.open) ||

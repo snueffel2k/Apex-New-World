@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { aggregateUtcDayFrom1h, computeCausal24hFunding } from './aggregation.ts';
 import {
@@ -6,12 +8,15 @@ import {
   DISCOVERY_END_MS,
   DISCOVERY_START_MS,
   ONE_HOUR_MS,
+  S2B_MIN_ENTRY_MS,
   type Bar1h,
   type DryRunSchemaReport,
   type FundingEvent,
   type InstrumentSpec,
   type StrategyId,
 } from './types.ts';
+
+export const DEFAULT_PREREGISTRATION_PATH = path.join('docs', 'research', 'phase3_preregistration.md');
 
 /**
  * Deterministic ex-ante Non-Crypto taxonomy exclusion matching `src/server/research/pitUniverse.ts`.
@@ -36,6 +41,128 @@ export function formatUtcDayKey(tsMs: number): string {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(
     d.getUTCDate()
   ).padStart(2, '0')}`;
+}
+
+export function computeFileSha256(filePath: string): string {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`PREREGISTRATION_NOT_FOUND: File not found at ${filePath}.`);
+  }
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+interface TrialRegisterDoc {
+  updated_at?: string;
+  k_eff_accounting?: {
+    k_eff_phase3_budget_max?: unknown;
+    k_eff_phase3_consumed?: unknown;
+    [k: string]: unknown;
+  };
+  trials?: Array<{
+    trial_id?: string;
+    holdout_unlocked?: unknown;
+    spec_sha256?: unknown;
+    [k: string]: unknown;
+  }>;
+  [k: string]: unknown;
+}
+
+/**
+ * Fail-closed Discovery Pre-Registration & K_eff Budget check (`P0-04`).
+ * Verifies:
+ * 1) `sha256(preregistrationPath) === entry.spec_sha256` for every target strategy, and
+ * 2) `k_eff_phase3_consumed < k_eff_phase3_budget_max` (and enough remaining budget for `trialIds.length`).
+ */
+export function assertDiscoveryPreconditions(params: {
+  trialRegisterPath: string;
+  preregistrationPath?: string;
+  trialIds: readonly StrategyId[];
+  requireBudget?: boolean;
+}): { specSha256: string; kEffConsumed: number; kEffBudgetMax: number } {
+  const preregistrationPath = params.preregistrationPath ?? DEFAULT_PREREGISTRATION_PATH;
+  if (!fs.existsSync(params.trialRegisterPath)) {
+    throw new Error(
+      `DISCOVERY_PRECONDITION_FAILED: trial_register.json not found at ${params.trialRegisterPath}.`
+    );
+  }
+  if (params.trialIds.length === 0) {
+    throw new Error('DISCOVERY_PRECONDITION_FAILED: trialIds must be non-empty.');
+  }
+
+  const actualSha256 = computeFileSha256(preregistrationPath);
+  const raw = JSON.parse(fs.readFileSync(params.trialRegisterPath, 'utf8')) as TrialRegisterDoc;
+  const acct = raw.k_eff_accounting;
+  const kEffConsumed = Number(acct?.k_eff_phase3_consumed);
+  const kEffBudgetMax = Number(acct?.k_eff_phase3_budget_max);
+
+  if (
+    !Number.isFinite(kEffConsumed) ||
+    !Number.isFinite(kEffBudgetMax) ||
+    kEffConsumed < 0 ||
+    kEffBudgetMax <= 0
+  ) {
+    throw new Error(
+      `DISCOVERY_PRECONDITION_FAILED: Invalid k_eff_accounting in ${params.trialRegisterPath}.`
+    );
+  }
+
+  if (params.requireBudget !== false) {
+    if (kEffConsumed >= kEffBudgetMax || kEffConsumed + params.trialIds.length > kEffBudgetMax) {
+      throw new Error(
+        `K_EFF_BUDGET_EXCEEDED: k_eff_phase3_consumed=${kEffConsumed}, requested=${params.trialIds.length}, ` +
+          `k_eff_phase3_budget_max=${kEffBudgetMax}.`
+      );
+    }
+  }
+
+  const trials = raw.trials ?? [];
+  for (const tid of params.trialIds) {
+    const entry = trials.find((t) => t.trial_id === tid);
+    if (!entry) {
+      throw new Error(
+        `DISCOVERY_PRECONDITION_FAILED: Trial ${tid} not registered in ${params.trialRegisterPath}.`
+      );
+    }
+    if (typeof entry.spec_sha256 !== 'string' || entry.spec_sha256 !== actualSha256) {
+      throw new Error(
+        `SPEC_SHA256_MISMATCH: Trial ${tid} spec_sha256="${String(entry.spec_sha256)}" !== ` +
+          `sha256(${preregistrationPath})="${actualSha256}".`
+      );
+    }
+  }
+
+  return { specSha256: actualSha256, kEffConsumed, kEffBudgetMax };
+}
+
+/**
+ * Increments `k_eff_accounting.k_eff_phase3_consumed` atomically in `trial_register.json`
+ * upon execution of `--execute-discovery` (`P0-04`).
+ */
+export function recordPhase3DiscoveryConsumption(params: {
+  trialRegisterPath: string;
+  trialIds: readonly StrategyId[];
+  consumedDelta?: number;
+  nowIso?: string;
+}): number {
+  const raw = JSON.parse(fs.readFileSync(params.trialRegisterPath, 'utf8')) as TrialRegisterDoc;
+  if (!raw.k_eff_accounting) {
+    throw new Error(
+      `DISCOVERY_ACCOUNTING_FAILED: Missing k_eff_accounting in ${params.trialRegisterPath}.`
+    );
+  }
+  const prev = Number(raw.k_eff_accounting.k_eff_phase3_consumed);
+  const maxBudget = Number(raw.k_eff_accounting.k_eff_phase3_budget_max);
+  const delta = params.consumedDelta ?? params.trialIds.length;
+  if (!Number.isFinite(prev) || !Number.isFinite(maxBudget) || !Number.isFinite(delta) || delta <= 0) {
+    throw new Error('DISCOVERY_ACCOUNTING_FAILED: Invalid k_eff values for consumption update.');
+  }
+  const next = prev + delta;
+  if (next > maxBudget) {
+    throw new Error(`K_EFF_BUDGET_EXCEEDED: Cannot record consumed=${next} > max=${maxBudget}.`);
+  }
+  raw.k_eff_accounting.k_eff_phase3_consumed = next;
+  raw.updated_at = params.nowIso ?? new Date().toISOString();
+  fs.writeFileSync(params.trialRegisterPath, `${JSON.stringify(raw, null, 2)}\n`);
+  return next;
 }
 
 /**
@@ -67,9 +194,7 @@ export function assertHoldoutLock(params: {
     );
   }
 
-  const raw = JSON.parse(fs.readFileSync(params.trialRegisterPath, 'utf8')) as {
-    trials?: Array<{ trial_id?: string; holdout_unlocked?: unknown }>;
-  };
+  const raw = JSON.parse(fs.readFileSync(params.trialRegisterPath, 'utf8')) as TrialRegisterDoc;
   const trials = raw.trials ?? [];
 
   for (const tid of params.trialIds) {
@@ -139,6 +264,16 @@ export function verifyPitDatabaseSchema(db: DatabaseSync): string[] {
   return verified;
 }
 
+function requirePositiveSpecNumber(symbol: string, fieldName: string, raw: unknown): number {
+  const val = Number(raw);
+  if (!Number.isFinite(val) || val <= 0) {
+    throw new Error(
+      `INVALID_INSTRUMENT_SPEC: ${symbol}.${fieldName} must be finite and > 0 (got ${String(raw)}).`
+    );
+  }
+  return val;
+}
+
 export function loadInstruments(db: DatabaseSync): Map<string, InstrumentSpec> {
   const rows = db
     .prepare(
@@ -152,17 +287,26 @@ export function loadInstruments(db: DatabaseSync): Map<string, InstrumentSpec> {
   const out = new Map<string, InstrumentSpec>();
   for (const r of rows) {
     const symbol = String(r.symbol).trim().toUpperCase();
+    const rawDelivery =
+      r.delivery_time_ms === null || r.delivery_time_ms === undefined
+        ? null
+        : Number(r.delivery_time_ms);
+    const deliveryTimeMs =
+      rawDelivery !== null && Number.isFinite(rawDelivery) && rawDelivery > 0
+        ? rawDelivery
+        : null;
+
     out.set(symbol, {
       symbol,
       contractType: String(r.contract_type),
       quoteCoin: String(r.quote_coin),
       status: String(r.status),
-      deliveryTimeMs: r.delivery_time_ms === null ? null : Number(r.delivery_time_ms),
+      deliveryTimeMs,
       fundingIntervalMin: Number(r.funding_interval_min),
-      minQty: Number(r.min_qty),
-      qtyStep: Number(r.qty_step),
-      tickSize: Number(r.tick_size),
-      minNotionalUsd: Number(r.min_notional_usd),
+      minQty: requirePositiveSpecNumber(symbol, 'min_qty', r.min_qty),
+      qtyStep: requirePositiveSpecNumber(symbol, 'qty_step', r.qty_step),
+      tickSize: requirePositiveSpecNumber(symbol, 'tick_size', r.tick_size),
+      minNotionalUsd: requirePositiveSpecNumber(symbol, 'min_notional_usd', r.min_notional_usd),
       maxLeverage: Number(r.max_leverage),
     });
   }
@@ -400,6 +544,12 @@ export function runDryRunSchema(
 
   const tablesVerified = verifyPitDatabaseSchema(db);
   const instruments = loadInstruments(db);
+  let closedInstrumentsCount = 0;
+  for (const inst of instruments.values()) {
+    if (inst.status.trim().toUpperCase() === 'CLOSED') {
+      closedInstrumentsCount += 1;
+    }
+  }
   const schedule = buildCausalMonthlyPitSchedule(db, {
     startMs,
     endMs,
@@ -421,6 +571,8 @@ export function runDryRunSchema(
   let d1Valid = 0;
   let negFundHoursTop30 = 0;
   let totalValidFundHoursTop30 = 0;
+  const distinctNegFundDays = new Set<string>();
+  let distinctSymbolEpisodes24h = 0;
 
   const firstDayMs = Math.floor(startMs / DAY_MS) * DAY_MS;
   const lastDayMs = Math.floor(endMs / DAY_MS) * DAY_MS;
@@ -454,18 +606,24 @@ export function runDryRunSchema(
       if (bar1d.valid) d1Valid += 1;
     }
 
+    let lastEpisodeStartMs: number | null = null;
     for (const b of bars1h) {
       const asOfMs = b.open_time + ONE_HOUR_MS;
-      if (asOfMs > DISCOVERY_END_MS + 1) continue;
-      const monthKey = formatUtcMonthKey(b.open_time);
+      if (asOfMs < S2B_MIN_ENTRY_MS || asOfMs > DISCOVERY_END_MS + 1) continue;
+      const monthKey = formatUtcMonthKey(asOfMs);
       const rank = schedule.rankByMonth.get(monthKey)?.get(sym);
       if (rank === undefined || rank > 30) continue;
 
       const fRes = computeCausal24hFunding(funding, asOfMs);
       if (fRes.valid) {
         totalValidFundHoursTop30 += 1;
-        if (fRes.cumFund24h <= -0.001) {
+        if (fRes.cumFund24h <= -0.001 && fRes.lastFundingRate < 0) {
           negFundHoursTop30 += 1;
+          distinctNegFundDays.add(formatUtcDayKey(asOfMs));
+          if (lastEpisodeStartMs === null || asOfMs - lastEpisodeStartMs >= DAY_MS) {
+            distinctSymbolEpisodes24h += 1;
+            lastEpisodeStartMs = asOfMs;
+          }
         }
       }
     }
@@ -478,6 +636,7 @@ export function runDryRunSchema(
     schema_ok: true,
     tables_verified: tablesVerified,
     instrument_count: instruments.size,
+    closed_instruments_count: closedInstrumentsCount,
     pit_months_count: schedule.months.length,
     pit_months_with_top15: monthsWithTop15,
     pit_months_with_top30: monthsWithTop30,
@@ -491,6 +650,8 @@ export function runDryRunSchema(
     d1_validity_pct: d1Total > 0 ? Number(((d1Valid / d1Total) * 100).toFixed(2)) : 0,
     s2b_neg_fund_hours_top30: negFundHoursTop30,
     s2b_total_valid_fund_hours_top30: totalValidFundHoursTop30,
+    s2b_distinct_neg_fund_days_top30: distinctNegFundDays.size,
+    s2b_distinct_symbol_episodes_24h_top30: distinctSymbolEpisodes24h,
     trades_simulated: 0,
     pnl_computed: false,
     k_eff_consumed: 0,

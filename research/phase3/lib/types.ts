@@ -169,6 +169,16 @@ export interface P0AComparisonMetrics {
   combo_max_dd_pct: number;
 }
 
+export interface DiscoveryGateEvaluation {
+  n_trades_ge_40: boolean;
+  t1_net_r_gt_0_and_pf_ge_120: boolean;
+  t2_net_r_gt_0_and_pf_ge_105: boolean;
+  extop3_t1_net_r_gt_0_and_pf_ge_105: boolean;
+  p0a_corr_le_025: boolean | null;
+  p0a_combo_sharpe_lift_and_dd: boolean | null;
+  all_evaluated_passed: boolean;
+}
+
 export interface RunMetrics {
   strategy_id: StrategyId;
   cost_preset: CostPresetId;
@@ -189,6 +199,8 @@ export interface RunMetrics {
   max_dd_intrabar_pct: number;
   g5_mc_b5_pct: number;
   g5_mc_b30_pct: number;
+  g5_mc_b5_scaled_pct: number;
+  g5_mc_b30_scaled_pct: number;
   safe04_triggered: boolean;
   safe04_trigger_ts_ms: number | null;
   lot_reject_count: number;
@@ -212,6 +224,7 @@ export interface DryRunSchemaReport {
   schema_ok: boolean;
   tables_verified: string[];
   instrument_count: number;
+  closed_instruments_count: number;
   pit_months_count: number;
   pit_months_with_top15: number;
   pit_months_with_top30: number;
@@ -222,6 +235,8 @@ export interface DryRunSchemaReport {
   d1_validity_pct: number;
   s2b_neg_fund_hours_top30: number;
   s2b_total_valid_fund_hours_top30: number;
+  s2b_distinct_neg_fund_days_top30: number;
+  s2b_distinct_symbol_episodes_24h_top30: number;
   trades_simulated: 0;
   pnl_computed: false;
   k_eff_consumed: 0;

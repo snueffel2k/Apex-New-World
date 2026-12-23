@@ -18,21 +18,32 @@ import {
   sizeLongPosition,
 } from '../lib/execution.ts';
 import {
+  computeP0AComparison,
+  evaluateDiscoveryGates1500,
+  loadP0ADailyDump,
+  parseP0ADailyDump,
+} from '../lib/metrics.ts';
+import {
+  assertDiscoveryPreconditions,
   assertHoldoutLock,
   loadFundingBounded,
+  loadInstruments,
   loadKlinesBounded,
   runDryRunSchema,
   verifyPitDatabaseSchema,
 } from '../lib/pitLoader.ts';
 import { runStrategySimulation } from '../lib/strategies.ts';
+import { resolveTargetStrategies } from '../run_s2_discovery.ts';
 import {
   DAY_MS,
   DISCOVERY_END_MS,
   HOLDOUT_START_MS,
   ONE_HOUR_MS,
   type Bar1h,
+  type DailyEquityPoint,
   type FundingEvent,
   type InstrumentSpec,
+  type RunMetrics,
 } from '../lib/types.ts';
 
 function makeSpec(overrides?: Partial<InstrumentSpec>): InstrumentSpec {
@@ -87,7 +98,7 @@ function make1hDayBars(
   });
 }
 
-describe('Phase 3 S2 Invariants (11 Deterministic Tests)', () => {
+describe('Phase 3 S2 Invariants (14 Deterministic Tests)', () => {
   it('1. 1D-Aggregation (Valid): 24 closed 1h bars -> exact O/H/L/C/V; 22 bars incl. 23:00 -> VALID', () => {
     const day0 = Date.UTC(2023, 0, 1, 0, 0, 0);
     const bars24: Bar1h[] = Array.from({ length: 24 }, (_, h) => ({
@@ -808,14 +819,34 @@ describe('Phase 3 S2 Invariants (11 Deterministic Tests)', () => {
         endMs: DISCOVERY_END_MS,
       });
       assert.equal(dryRun.schema_ok, true);
+      assert.equal(dryRun.closed_instruments_count, 0);
       assert.equal(dryRun.d1_total_symbol_days, 1);
       assert.equal(dryRun.d1_valid_symbol_days, 1);
       assert.equal(dryRun.d1_validity_pct, 100);
       assert.equal(dryRun.trades_simulated, 0);
       assert.equal(dryRun.pnl_computed, false);
       assert.equal(dryRun.k_eff_consumed, 0);
-      // Hours 7..23 (17 hours) have >= 2 settlements and cumFund24h <= -0.0010 (08:00 -> -0.0010, 16:00 -> -0.0015)
-      assert.equal(dryRun.s2b_neg_fund_hours_top30, 17);
+      // Hours 7..22 (16 hours) have asOfMs in 2024-11 (08:00..23:00Z), >= 2 settlements, cumFund24h <= -0.0010 & lastFundingRate < 0.
+      // Hour 23 closes at 2024-12-01T00:00Z (Holdout boundary, monthKey='2024-12') and is excluded.
+      assert.equal(dryRun.s2b_neg_fund_hours_top30, 16);
+      assert.equal(dryRun.s2b_distinct_neg_fund_days_top30, 1);
+      assert.equal(dryRun.s2b_distinct_symbol_episodes_24h_top30, 1);
+
+      // P1-04: loadInstruments rejects invalid <= 0 / NaN specs fail-closed
+      db.prepare(`UPDATE pit_instruments SET min_qty = 0 WHERE symbol = 'BTCUSDT'`).run();
+      assert.throws(() => loadInstruments(db), /INVALID_INSTRUMENT_SPEC/);
+      db.prepare(`UPDATE pit_instruments SET min_qty = 0.001 WHERE symbol = 'BTCUSDT'`).run();
+
+      // P0-04: Pre-registration SHA-256 & k_eff preconditions pass on real frozen docs/research files
+      const precond = assertDiscoveryPreconditions({
+        trialRegisterPath: path.resolve('docs/research/trial_register.json'),
+        preregistrationPath: path.resolve('docs/research/phase3_preregistration.md'),
+        trialIds: resolveTargetStrategies('ALL'),
+      });
+      assert.equal(precond.kEffConsumed, 0);
+      assert.equal(precond.kEffBudgetMax, 3);
+      assert.deepEqual(resolveTargetStrategies('S2A'), ['S2A_DONCHIAN20_LONG_V1']);
+      assert.deepEqual(resolveTargetStrategies('S2B'), ['S2B_NEGFUND_SQUEEZE_V1']);
 
       // Verify --dry-run-schema throws fatally if endMs > DISCOVERY_END_MS
       assert.throws(
@@ -825,5 +856,366 @@ describe('Phase 3 S2 Invariants (11 Deterministic Tests)', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('12. Ex-Ante Sizing under T2 Entry Slippage (P1-01): qty uses preFillStopDist, actualRiskUsd matches fill-anchored SL, 0.59 ratio rejected', () => {
+    const startMs = Date.UTC(2023, 0, 1, 0, 0, 0);
+    const buildS2BDataset = (atrTarget: number) => {
+      const bars1h: Bar1h[] = [];
+      const funding: FundingEvent[] = [];
+      const halfRange = atrTarget / 2;
+      for (let d = 0; d < 18; d++) {
+        const dayMs = startMs + d * DAY_MS;
+        for (let h = 0; h < 24; h++) {
+          const ts = dayMs + h * ONE_HOUR_MS;
+          let open = 96;
+          let high = 96 + halfRange;
+          let low = 96 - halfRange;
+          let close = 96;
+
+          if (d === 16 && h === 0) {
+            // Signal bar: close = 100 > HIGH_12H (~97.25..97.48) & EMA_24H (~96), slDistPct = atrTarget / 100
+            open = 98;
+            high = 100.5;
+            low = 97.5;
+            close = 100;
+          } else if (d > 16 || (d === 16 && h >= 1)) {
+            // Entry bar at day 16 hour 1 opens at exact 100.0 and stays above SL
+            open = 100;
+            high = 101;
+            low = 99;
+            close = 100;
+          }
+
+          bars1h.push({
+            open_time: ts,
+            open,
+            high,
+            low,
+            close,
+            volume: 100,
+            turnover: 100 * close,
+          });
+
+          if (h % 8 === 0) {
+            const isNeg = (d === 15 && h >= 8) || (d === 16 && h === 0);
+            funding.push({ tsMs: ts, fundingRate: isNeg ? -0.0006 : 0.0001 });
+          }
+        }
+      }
+      return { bars1h, funding };
+    };
+
+    // Case A: T2_STRESS_CASCADE Rank 20 (entrySlip = 15 bps), ATR_14D = 2.50 -> slDistPct = 2.5%
+    // Equity = 1000 -> targetRiskUsd = $5.00; preFillStopDist = $2.50 -> exact ex-ante qty = 2.00 (NOT 2.12 from post-slippage stopDist!)
+    const dsA = buildS2BDataset(2.5);
+    const simA = runStrategySimulation({
+      strategyId: 'S2B_NEGFUND_SQUEEZE_V1',
+      costPreset: 'T2_STRESS_CASCADE',
+      entryFillMode: 'OPEN',
+      initialEquityUsd: 1000,
+      startMs,
+      endMs: startMs + 18 * DAY_MS - 1,
+      bars1hBySymbol: new Map([['ALTUSDT', dsA.bars1h]]),
+      fundingBySymbol: new Map([['ALTUSDT', dsA.funding]]),
+      specsBySymbol: new Map([
+        ['ALTUSDT', makeSpec({ symbol: 'ALTUSDT', minQty: 0.01, qtyStep: 0.01, minNotionalUsd: 5 })],
+      ]),
+      pitRankByMonth: new Map([['2023-01', new Map([['ALTUSDT', 20]])]]),
+      bootstrapIterations: 50,
+    });
+
+    assert.equal(simA.trades.length, 1);
+    const tr = simA.trades[0];
+    assert.equal(tr.entryRefPrice, 100);
+    assert.ok(Math.abs(tr.entryFillPrice - 100.15) < 1e-12);
+    assert.equal(tr.qty, 2);
+    const expectedSl = 100.15 * (1 - 0.025);
+    assert.ok(Math.abs(tr.initialStopPrice - expectedSl) < 1e-12);
+    assert.ok(Math.abs(tr.actualRiskUsd - tr.qty * (tr.entryFillPrice - tr.initialStopPrice)) < 1e-12);
+
+    // Case B: Ex-ante fill ratio = 0.59 < 0.60 MUST be rejected as REJECT_LOT_RISK_UNDERFILL even under T2 15 bps entry slippage
+    // Equity = 990 -> targetRiskUsd = $4.95; preFillStopDist = $2.50 -> rawQty = 1.98 -> step=1 -> qty = 1 -> exAnteRisk = $2.50 -> ratio = 0.505 < 0.60
+    // (Buggy post-slippage stopDist = 2.35375 would have yielded rawQty = 2.103 -> qty = 2 and falsely accepted!)
+    const simB = runStrategySimulation({
+      strategyId: 'S2B_NEGFUND_SQUEEZE_V1',
+      costPreset: 'T2_STRESS_CASCADE',
+      entryFillMode: 'OPEN',
+      initialEquityUsd: 990,
+      startMs,
+      endMs: startMs + 18 * DAY_MS - 1,
+      bars1hBySymbol: new Map([['ALTUSDT', dsA.bars1h]]),
+      fundingBySymbol: new Map([['ALTUSDT', dsA.funding]]),
+      specsBySymbol: new Map([
+        ['ALTUSDT', makeSpec({ symbol: 'ALTUSDT', minQty: 1, qtyStep: 1, minNotionalUsd: 5 })],
+      ]),
+      pitRankByMonth: new Map([['2023-01', new Map([['ALTUSDT', 20]])]]),
+      bootstrapIterations: 50,
+    });
+    assert.equal(simB.trades.length, 0);
+    assert.ok(
+      (simB.metrics.reject_counts['REJECT_LOT_RISK_UNDERFILL'] ?? 0) >= 1,
+      'Expected REJECT_LOT_RISK_UNDERFILL when ex-ante risk fill ratio < 0.60'
+    );
+  });
+
+  it('13. Real K=2 Dump Schema Compatibility, Fail-Closed Gates 5/6 & WINDOW_END Daily-Equity Parity (P0-01, P1-03)', () => {
+    // 1. Load real repo K=2 native daily dump (`{ date, dailyRetPct }`)
+    const k2Dump = loadP0ADailyDump(path.resolve('artifacts/fallc_k2_daily_c1_vip0.json'));
+    assert.ok(k2Dump !== null && k2Dump.days.length >= 700);
+    assert.match(k2Dump.days[0].dayKey, /^\d{4}-\d{2}-\d{2}$/);
+    assert.ok(Number.isFinite(k2Dump.days[0].dailyReturn));
+
+    // Invalid dump schemas throw fail-closed
+    assert.throws(() => parseP0ADailyDump({ days: [] }), /INVALID_P0A_DAILY_DUMP/);
+    assert.throws(
+      () => parseP0ADailyDump({ days: [{ date: 'bad-date', dailyRetPct: 0.01 }] }),
+      /INVALID_P0A_DAILY_DUMP/
+    );
+    assert.throws(
+      () => parseP0ADailyDump({ days: [{ date: '2023-01-01', dailyRetPct: Number.NaN }] }),
+      /INVALID_P0A_DAILY_DUMP/
+    );
+
+    // 2. computeP0AComparison throws when overlap < 700 days in 2023-01-01..2024-11-30
+    const shortSeries: DailyEquityPoint[] = [
+      {
+        dayKey: '2023-01-01',
+        dayStartMs: Date.UTC(2023, 0, 1),
+        equityUsd: 1500,
+        dailyReturn: 0.001,
+        dailyPortfolioR: 0.2,
+        activeSymbols: [],
+      },
+    ];
+    assert.throws(() => computeP0AComparison(shortSeries, k2Dump), /P0A_OVERLAP_INSUFFICIENT/);
+
+    // 3. Full 700-day overlap against real K=2 dump succeeds
+    const fullComboSeries: DailyEquityPoint[] = [];
+    const comboStartMs = Date.UTC(2023, 0, 1);
+    const comboEndMs = Date.UTC(2024, 10, 30);
+    for (let d = comboStartMs; d <= comboEndMs; d += DAY_MS) {
+      const iso = new Date(d).toISOString().slice(0, 10);
+      fullComboSeries.push({
+        dayKey: iso,
+        dayStartMs: d,
+        equityUsd: 1500,
+        dailyReturn: (d / DAY_MS) % 2 === 0 ? 0.002 : -0.0005,
+        dailyPortfolioR: 0,
+        activeSymbols: [],
+      });
+    }
+    const cmp = computeP0AComparison(fullComboSeries, k2Dump);
+    assert.ok(cmp !== null);
+    assert.equal(cmp.overlap_days, 700);
+    assert.ok(Number.isFinite(cmp.daily_correlation));
+
+    // 4. evaluateDiscoveryGates1500 is strictly fail-closed when p0a_comparison === null
+    const basePassMetrics: RunMetrics = {
+      strategy_id: 'S2A_DONCHIAN20_LONG_V1',
+      cost_preset: 'T1_VIP0_BASE',
+      entry_fill_mode: 'OPEN',
+      initial_equity_usd: 1500,
+      n_trades: 60,
+      final_eq_usd: 2000,
+      gross_r: 40,
+      fee_slip_r: -5,
+      funding_r: 0,
+      net_portfolio_r: 35,
+      net_trade_r: 35,
+      avg_net_portfolio_r: 0.58,
+      pf: 1.5,
+      sharpe_daily: 1.2,
+      hac_t: 2.1,
+      max_dd_close_pct: 10,
+      max_dd_intrabar_pct: 11,
+      g5_mc_b5_pct: 2,
+      g5_mc_b30_pct: 3,
+      g5_mc_b5_scaled_pct: 2.5,
+      g5_mc_b30_scaled_pct: 3.5,
+      safe04_triggered: false,
+      safe04_trigger_ts_ms: null,
+      lot_reject_count: 0,
+      reject_counts: {},
+      max_conservation_err_usd: 0,
+      exTop3: { n_trades: 57, net_portfolio_r: 25, pf: 1.35 },
+      p0a_comparison: null,
+      sparsity_rejected: false,
+    };
+    const gateNoP0A = evaluateDiscoveryGates1500(basePassMetrics, {
+      ...basePassMetrics,
+      cost_preset: 'T2_STRESS_CASCADE',
+      pf: 1.2,
+    });
+    assert.equal(gateNoP0A.p0a_corr_le_025, null);
+    assert.equal(gateNoP0A.p0a_combo_sharpe_lift_and_dd, null);
+    assert.equal(gateNoP0A.all_evaluated_passed, false);
+
+    // 5. P1-03: WINDOW_END close-out happens BEFORE final dailySeries row -> dailySeries.at(-1).equityUsd === final_eq_usd
+    const startMs = Date.UTC(2023, 0, 1, 0, 0, 0);
+    const bars1h: Bar1h[] = [];
+    const funding: FundingEvent[] = [];
+    for (let d = 0; d < 23; d++) {
+      const dayMs = startMs + d * DAY_MS;
+      const base = d < 20 ? 100 : d === 20 ? 110 : 115;
+      bars1h.push(...make1hDayBars(dayMs, { basePrice: base, highOffset: 2, lowOffset: 2 }));
+      for (let h = 0; h < 24; h += 8) {
+        funding.push({ tsMs: dayMs + h * ONE_HOUR_MS, fundingRate: -0.001 });
+      }
+    }
+    const sim = runStrategySimulation({
+      strategyId: 'S2A_DONCHIAN20_LONG_V1',
+      costPreset: 'T1_VIP0_BASE',
+      entryFillMode: 'OPEN',
+      initialEquityUsd: 1500,
+      startMs,
+      endMs: startMs + 23 * DAY_MS - 1,
+      bars1hBySymbol: new Map([['BTCUSDT', bars1h]]),
+      fundingBySymbol: new Map([['BTCUSDT', funding]]),
+      specsBySymbol: new Map([['BTCUSDT', makeSpec()]]),
+      pitRankByMonth: new Map([['2023-01', new Map([['BTCUSDT', 1]])]]),
+      bootstrapIterations: 50,
+    });
+
+    assert.equal(sim.trades.length, 1);
+    assert.equal(sim.trades[0].exitReason, 'WINDOW_END');
+    assert.ok(sim.dailySeries.length === 23);
+    const lastDailyEq = Number(sim.dailySeries[sim.dailySeries.length - 1].equityUsd.toFixed(4));
+    assert.equal(lastDailyEq, sim.metrics.final_eq_usd);
+    assert.ok(sim.metrics.g5_mc_b5_scaled_pct >= sim.metrics.g5_mc_b5_pct);
+    assert.ok(sim.metrics.g5_mc_b30_scaled_pct >= sim.metrics.g5_mc_b30_pct);
+  });
+
+  it('14. S2-B REJECT_INVALID_1D_BAR after 21-bar day (P0-02) & Intrabar-Peak SAFE-04 blocks same-hour pending entries (P1-02)', () => {
+    const startMs = Date.UTC(2023, 0, 1, 0, 0, 0);
+
+    // Part A (P0-02): Day 16 has only 21 1h bars (INVALID) -> S2-B must emit 0 entries on Day 17 with REJECT_INVALID_1D_BAR
+    const s2bBars: Bar1h[] = [];
+    const s2bFunding: FundingEvent[] = [];
+    for (let d = 0; d < 18; d++) {
+      const dayMs = startMs + d * DAY_MS;
+      const hours = d === 16 ? Array.from({ length: 21 }, (_, i) => i + 3) : Array.from({ length: 24 }, (_, i) => i);
+      for (const h of hours) {
+        const ts = dayMs + h * ONE_HOUR_MS;
+        const isBreakout = d === 17 && h === 10;
+        const open = isBreakout ? 103 : 100;
+        const close = isBreakout ? 105 : 100;
+        const high = isBreakout ? 106 : 102;
+        const low = isBreakout ? 102 : 98;
+        s2bBars.push({
+          open_time: ts,
+          open,
+          high,
+          low,
+          close,
+          volume: 100,
+          turnover: 100 * close,
+        });
+      }
+      for (let h = 0; h < 24; h += 8) {
+        s2bFunding.push({
+          tsMs: dayMs + h * ONE_HOUR_MS,
+          fundingRate: d >= 16 ? -0.0008 : 0.0001,
+        });
+      }
+    }
+
+    const simInvalid1d = runStrategySimulation({
+      strategyId: 'S2B_NEGFUND_SQUEEZE_V1',
+      costPreset: 'T1_VIP0_BASE',
+      entryFillMode: 'OPEN',
+      initialEquityUsd: 1500,
+      startMs,
+      endMs: startMs + 18 * DAY_MS - 1,
+      bars1hBySymbol: new Map([['SOLUSDT', s2bBars]]),
+      fundingBySymbol: new Map([['SOLUSDT', s2bFunding]]),
+      specsBySymbol: new Map([['SOLUSDT', makeSpec({ symbol: 'SOLUSDT' })]]),
+      pitRankByMonth: new Map([['2023-01', new Map([['SOLUSDT', 3]])]]),
+      bootstrapIterations: 50,
+    });
+    assert.equal(simInvalid1d.trades.length, 0);
+    assert.ok(
+      (simInvalid1d.metrics.reject_counts['REJECT_INVALID_1D_BAR'] ?? 0) >= 1,
+      'Expected S2-B REJECT_INVALID_1D_BAR on day D+1 after invalid 21-bar day D'
+    );
+
+    // Part B (P1-02): Open winning position rallies to huge MtM peak on Day 21, then gaps through SL on Day 22 00:00Z
+    // -> max_dd_intrabar_pct >= max_dd_close_pct, SAFE-04 triggers inside closePosition, and BBBUSDT pending entry
+    // scheduled for the exact same hour (Day 22 00:00Z) is immediately blocked with REJECT_SAFE04_ACTIVE!
+    const aaaBars: Bar1h[] = [];
+    const bbbBars: Bar1h[] = [];
+    for (let d = 0; d < 23; d++) {
+      const dayMs = startMs + d * DAY_MS;
+      if (d < 20) {
+        aaaBars.push(...make1hDayBars(dayMs, { basePrice: 100, highOffset: 2, lowOffset: 2 }));
+        bbbBars.push(...make1hDayBars(dayMs, { basePrice: 100, highOffset: 2, lowOffset: 2 }));
+      } else if (d === 20) {
+        // AAA breaks out on Day 20 close (enters Day 21 00:00Z at ~110, qty ~ 0.75)
+        aaaBars.push(...make1hDayBars(dayMs, { basePrice: 110, highOffset: 2, lowOffset: 2 }));
+        bbbBars.push(...make1hDayBars(dayMs, { basePrice: 100, highOffset: 2, lowOffset: 2 }));
+      } else if (d === 21) {
+        // Day 21: AAA climbs monotonically from 110 -> 1150 (with intrabar high spike 1250 > close 1150 on h=23)
+        // so MtM peak builds cleanly without triggering DD on Day 21, allowing BBB to schedule pendingEntry for Day 22 00:00Z.
+        for (let h = 0; h < 24; h++) {
+          const open = 110 + h * 45;
+          const close = h === 23 ? 1150 : 110 + (h + 1) * 45;
+          const high = h === 23 ? 1250 : close;
+          const low = open;
+          aaaBars.push({
+            open_time: dayMs + h * ONE_HOUR_MS,
+            open,
+            high,
+            low,
+            close,
+            volume: 100,
+            turnover: 100 * close,
+          });
+        }
+        // BBB breaks out on Day 21 close -> schedules pendingEntry for Day 22 00:00Z!
+        bbbBars.push(...make1hDayBars(dayMs, { basePrice: 110, highOffset: 2, lowOffset: 2 }));
+      } else {
+        // Day 22 00:00Z: AAA gaps down to open=95 (below SL ~100) -> closePosition realizes equity ~$1488 vs peak ~$2317 (DD ~35.7% >= 25%)!
+        // SAFE-04 must immediately block BBB's pendingEntry in the exact same hour (Day 22 00:00Z)!
+        const d22A = make1hDayBars(dayMs, { basePrice: 95, highOffset: 1, lowOffset: 1 });
+        aaaBars.push(...d22A);
+        bbbBars.push(...make1hDayBars(dayMs, { basePrice: 112, highOffset: 2, lowOffset: 2 }));
+      }
+    }
+
+    const simSafe04 = runStrategySimulation({
+      strategyId: 'S2A_DONCHIAN20_LONG_V1',
+      costPreset: 'T1_VIP0_BASE',
+      entryFillMode: 'OPEN',
+      initialEquityUsd: 1500,
+      startMs,
+      endMs: startMs + 23 * DAY_MS - 1,
+      bars1hBySymbol: new Map([
+        ['AAAUSDT', aaaBars],
+        ['BBBUSDT', bbbBars],
+      ]),
+      fundingBySymbol: new Map([
+        ['AAAUSDT', []],
+        ['BBBUSDT', []],
+      ]),
+      specsBySymbol: new Map([
+        ['AAAUSDT', makeSpec({ symbol: 'AAAUSDT' })],
+        ['BBBUSDT', makeSpec({ symbol: 'BBBUSDT' })],
+      ]),
+      pitRankByMonth: new Map([
+        ['2023-01', new Map([['AAAUSDT', 1], ['BBBUSDT', 2]])],
+      ]),
+      bootstrapIterations: 50,
+    });
+
+    assert.equal(simSafe04.metrics.safe04_triggered, true);
+    assert.ok(simSafe04.metrics.max_dd_intrabar_pct >= 25.0);
+    assert.ok(simSafe04.metrics.max_dd_intrabar_pct >= simSafe04.metrics.max_dd_close_pct);
+    assert.equal(simSafe04.trades.length, 1);
+    assert.equal(simSafe04.trades[0].symbol, 'AAAUSDT');
+    assert.equal(simSafe04.trades[0].exitReason, 'HARDWARE_SL');
+    assert.ok(
+      (simSafe04.metrics.reject_counts['REJECT_SAFE04_ACTIVE'] ?? 0) >= 1,
+      'Expected SAFE-04 triggered in closePosition to block BBBUSDT pendingEntry in the exact same hour'
+    );
   });
 });
