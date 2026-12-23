@@ -243,6 +243,7 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
     opts?: {
       cooldownExitTsMs?: number;
       currentBarPrices?: Map<string, Bar1h>;
+      markAt?: 'open' | 'close';
     }
   ): void => {
     const st = states.get(pos.symbol)!;
@@ -283,11 +284,24 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
     trades.push(trade);
     openPositions.delete(pos.symbol);
 
-    // P1-02: Immediately evaluate SAFE-04 on close so subsequent same-hour pendingEntries are blocked!
-    const postCloseEq = opts?.currentBarPrices
-      ? computeMtMEquityAtOpen(opts.currentBarPrices)
-      : equityUsd;
+    // P1-02: Immediately evaluate SAFE-04 on close using MtM equity for any remaining open positions
+    const postCloseEq =
+      opts?.markAt === 'close' || !opts?.currentBarPrices
+        ? computeMtMEquityAtClose(opts?.currentBarPrices)
+        : computeMtMEquityAtOpen(opts.currentBarPrices);
     checkDrawdownAndSafe04(postCloseEq, exitFillTsMs);
+  };
+
+  const computeMtMEquityAtClose = (currentBarPrices?: Map<string, Bar1h>): number => {
+    let unrealizedCloseUsd = 0;
+    for (const pos of openPositions.values()) {
+      const b = currentBarPrices?.get(pos.symbol);
+      const st = states.get(pos.symbol)!;
+      const validBar = b && isValidBar1h(b) ? b : null;
+      const markClose = validBar ? validBar.close : st.lastKnownClose;
+      unrealizedCloseUsd += pos.qty * (markClose - pos.entryFillPrice);
+    }
+    return equityUsd + unrealizedCloseUsd;
   };
 
   const updateIntrabarDrawdown = (tsMs: number, currentBarPrices: Map<string, Bar1h>): void => {
@@ -395,6 +409,7 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
         const exitFillPrice = bar.close * (1 - costs.slSlipBps / 10_000);
         closePosition(pos, asOfMs, exitRefPrice, exitFillPrice, 'CONTRACT_DELISTED', {
           currentBarPrices: currentBars,
+          markAt: 'close',
         });
       }
     }
@@ -720,7 +735,10 @@ export function runStrategySimulation(input: StrategySimulationInput): StrategyS
         const costs = getTakerCostSchedule(input.costPreset, pos.pitRank);
         const exitRefPrice = st.lastKnownClose;
         const exitFillPrice = exitRefPrice * (1 - costs.exitSlipBps / 10_000);
-        closePosition(pos, asOfMs, exitRefPrice, exitFillPrice, 'WINDOW_END');
+        closePosition(pos, asOfMs, exitRefPrice, exitFillPrice, 'WINDOW_END', {
+          currentBarPrices: currentBars,
+          markAt: 'close',
+        });
       }
     }
 

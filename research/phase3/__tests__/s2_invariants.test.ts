@@ -1084,6 +1084,91 @@ describe('Phase 3 S2 Invariants (14 Deterministic Tests)', () => {
     assert.equal(lastDailyEq, sim.metrics.final_eq_usd);
     assert.ok(sim.metrics.g5_mc_b5_scaled_pct >= sim.metrics.g5_mc_b5_pct);
     assert.ok(sim.metrics.g5_mc_b30_scaled_pct >= sim.metrics.g5_mc_b30_pct);
+
+    // 6. P1-02: Two parallel open WINDOW_END winners -> no phantom DD spike or false SAFE-04 trigger
+    const multiBtcBars: Bar1h[] = [];
+    const multiEthBars: Bar1h[] = [];
+    const multiFunding: FundingEvent[] = [];
+    for (let d = 0; d < 23; d++) {
+      const dayMs = startMs + d * DAY_MS;
+      const base = d < 20 ? 100 : d <= 21 ? 110 : 1500;
+      const dayBars = make1hDayBars(dayMs, { basePrice: base, highOffset: 2, lowOffset: 2 });
+      multiBtcBars.push(...dayBars);
+      multiEthBars.push(...dayBars);
+      for (let h = 0; h < 24; h += 8) {
+        multiFunding.push({ tsMs: dayMs + h * ONE_HOUR_MS, fundingRate: 0 });
+      }
+    }
+    const simMulti = runStrategySimulation({
+      strategyId: 'S2A_DONCHIAN20_LONG_V1',
+      costPreset: 'T1_VIP0_BASE',
+      entryFillMode: 'OPEN',
+      initialEquityUsd: 1500,
+      startMs,
+      endMs: startMs + 23 * DAY_MS - 1,
+      bars1hBySymbol: new Map([
+        ['BTCUSDT', multiBtcBars],
+        ['ETHUSDT', multiEthBars],
+      ]),
+      fundingBySymbol: new Map([
+        ['BTCUSDT', multiFunding],
+        ['ETHUSDT', multiFunding],
+      ]),
+      specsBySymbol: new Map([
+        ['BTCUSDT', { ...makeSpec(), symbol: 'BTCUSDT' }],
+        ['ETHUSDT', { ...makeSpec(), symbol: 'ETHUSDT' }],
+      ]),
+      pitRankByMonth: new Map([['2023-01', new Map([['BTCUSDT', 1], ['ETHUSDT', 2]])]]),
+      bootstrapIterations: 50,
+    });
+    assert.equal(simMulti.trades.length, 2);
+    assert.ok(simMulti.trades.every((t) => t.exitReason === 'WINDOW_END'));
+    assert.equal(simMulti.metrics.safe04_triggered, false);
+    assert.ok(
+      simMulti.metrics.max_dd_intrabar_pct < 5,
+      `Expected no phantom intrabar DD on 2 parallel WINDOW_END winners, got ${simMulti.metrics.max_dd_intrabar_pct}%`
+    );
+    assert.equal(
+      Number(simMulti.dailySeries[simMulti.dailySeries.length - 1].equityUsd.toFixed(4)),
+      simMulti.metrics.final_eq_usd
+    );
+
+    // 7. P1-02: asOfMs CONTRACT_DELISTED while second position remains open marks remaining position at bar.close
+    const delistDeliveryMs = startMs + 22 * DAY_MS + 12 * ONE_HOUR_MS;
+    const delistBtcBars = multiBtcBars.filter((b) => b.open_time < delistDeliveryMs);
+    const simDelist = runStrategySimulation({
+      strategyId: 'S2A_DONCHIAN20_LONG_V1',
+      costPreset: 'T1_VIP0_BASE',
+      entryFillMode: 'OPEN',
+      initialEquityUsd: 1500,
+      startMs,
+      endMs: startMs + 23 * DAY_MS - 1,
+      bars1hBySymbol: new Map([
+        ['BTCUSDT', delistBtcBars],
+        ['ETHUSDT', multiEthBars],
+      ]),
+      fundingBySymbol: new Map([
+        ['BTCUSDT', multiFunding],
+        ['ETHUSDT', multiFunding],
+      ]),
+      specsBySymbol: new Map([
+        ['BTCUSDT', { ...makeSpec(), symbol: 'BTCUSDT', deliveryTimeMs: delistDeliveryMs }],
+        ['ETHUSDT', { ...makeSpec(), symbol: 'ETHUSDT', deliveryTimeMs: null }],
+      ]),
+      pitRankByMonth: new Map([['2023-01', new Map([['BTCUSDT', 1], ['ETHUSDT', 2]])]]),
+      bootstrapIterations: 50,
+    });
+    assert.equal(simDelist.trades.length, 2);
+    const btcDelistTrade = simDelist.trades.find((t) => t.symbol === 'BTCUSDT');
+    const ethRemainTrade = simDelist.trades.find((t) => t.symbol === 'ETHUSDT');
+    assert.equal(btcDelistTrade?.exitReason, 'CONTRACT_DELISTED');
+    assert.equal(ethRemainTrade?.exitReason, 'WINDOW_END');
+    assert.equal(simDelist.metrics.safe04_triggered, false);
+    assert.ok(simDelist.metrics.max_dd_intrabar_pct < 5);
+    assert.equal(
+      Number(simDelist.dailySeries[simDelist.dailySeries.length - 1].equityUsd.toFixed(4)),
+      simDelist.metrics.final_eq_usd
+    );
   });
 
   it('14. S2-B REJECT_INVALID_1D_BAR after 21-bar day (P0-02) & Intrabar-Peak SAFE-04 blocks same-hour pending entries (P1-02)', () => {

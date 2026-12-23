@@ -101,3 +101,10 @@
 1. **Ex-Ante-Sizing unter Entry-Slippage (`P1-01`):** Integrations-Test über `runStrategySimulation` mit `T2_STRESS_CASCADE` (`entrySlip = 15 bps`, `slDistPct = 2.5 %`), der beweist, dass `qty` exakt aus der Pre-Slippage-Distanz berechnet wird, `actualRiskUsd === qty * (entryFillPrice - initialStopPrice)` gilt und ein Trade mit `0.59` ex-ante Fill-Ratio nicht durch Slippage-Schrumpfung am `0.60`-Guard vorbeirutscht.
 2. **Native `K=2`-Dump-Kompatibilität, Fail-Closed Gates 5/6 & `WINDOW_END`-Equity-Parität (`P0-01`, `P1-03`):** Test von `loadP0ADailyDump` + `evaluateDiscoveryGates1500` mit dem realen `{ date, dailyRetPct }`-Schema aus `artifacts/fallc_k2_daily_c1_vip0.json` (inkl. Throw bei leerem Overlap und `all_evaluated_passed === false` bei `p0a === null`) sowie Assertion `dailySeries.at(-1)!.equityUsd === metrics.final_eq_usd` bei offenen `WINDOW_END`-Positionen.
 3. **`S2-B` Fail-Closed nach invalidem 1D-Tag & Intrabar-Peak-`SAFE-04` (`P0-02`, `P1-02`):** Simulationstest, in dem (a) Tag `D` nur `21` 1h-Bars hat und `S2-B` am gesamten Folgetag `D+1` `0` Entries mit `REJECT_INVALID_1D_BAR` liefert (kein `ATR_14D`-Forward-Fill), und (b) eine offene Gewinnposition nach Mark-to-Market-Peak `>= 25 %` intrabar zurückfällt, `max_dd_intrabar_pct >= max_dd_close_pct` erfüllt und `SAFE-04` sofort im selben Bar alle weiteren `pendingEntries` blockiert.
+
+---
+
+## Delta-Audit (Commit b5ce51b)
+- **Status:** 13/14 PASS (`P0-01..P0-04`, `P1-01`, `P1-03..P1-04`, `P2-01..P2-03`, `Tests 12–14`).
+- **Einziger offener Blocker (`P1-02`):** Multi-Position-MtM-Regression in `closePosition` bei `WINDOW_END` (Realized-Only-Fallback) und `asOfMs`-`CONTRACT_DELISTED` (`bar.open` statt `bar.close`).
+- **Behebung:** `computeMtMEquityAtClose` + `markAt: 'close'` in `research/phase3/lib/strategies.ts` sowie Multi-Position-`WINDOW_END`- & `asOfMs`-Delist-Assertions in Test 13.
