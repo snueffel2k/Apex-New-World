@@ -1810,13 +1810,20 @@ export class SqliteStoreV7 {
     limit = 500,
     mode?: ExecutionMode,
     bybitEnv?: BybitEnvironment
-  ): Array<{ side: 'LONG' | 'SHORT'; sleeve: SleeveId; limitPrice: number; fillPrice: number }> {
+  ): Array<{
+    orderLinkId?: string;
+    symbol?: string;
+    side: 'LONG' | 'SHORT';
+    sleeve: SleeveId;
+    limitPrice: number;
+    fillPrice: number;
+  }> {
     const envScope = this.normalizeEnvScope(mode, bybitEnv);
     const rows =
       mode && envScope
         ? (this.db
             .prepare(
-              `SELECT side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
+              `SELECT order_link_id, symbol, side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
                FROM orders
                WHERE status = 'FILLED' AND fill_price IS NOT NULL AND fill_price > 0
                  AND mode = ? AND bybit_env = ?
@@ -1827,7 +1834,7 @@ export class SqliteStoreV7 {
         : mode
           ? (this.db
               .prepare(
-                `SELECT side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
+                `SELECT order_link_id, symbol, side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
                  FROM orders
                  WHERE status = 'FILLED' AND fill_price IS NOT NULL AND fill_price > 0
                    AND mode = ? ${this.modeOnlyEnvFilterSql(mode)}
@@ -1837,7 +1844,7 @@ export class SqliteStoreV7 {
               .all(mode, limit) as Array<Record<string, unknown>>)
           : (this.db
               .prepare(
-                `SELECT side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
+                `SELECT order_link_id, symbol, side, COALESCE(sleeve, 'E1_PURE') AS sleeve, limit_price, fill_price
                  FROM orders
                  WHERE status = 'FILLED' AND fill_price IS NOT NULL AND fill_price > 0
                  ORDER BY filled_at_ms DESC
@@ -1846,6 +1853,8 @@ export class SqliteStoreV7 {
               .all(limit) as Array<Record<string, unknown>>);
 
     return rows.map((r) => ({
+      orderLinkId: r.order_link_id ? String(r.order_link_id) : undefined,
+      symbol: r.symbol ? String(r.symbol) : undefined,
       side: r.side === 'SHORT' ? 'SHORT' : 'LONG',
       sleeve: this.normalizeSleeve(r.sleeve),
       limitPrice: Number(r.limit_price),

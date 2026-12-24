@@ -158,6 +158,7 @@ export interface PitMonthlyScheduleEntry {
 export interface PitMonthlySchedule {
   months: PitMonthlyScheduleEntry[];
   byMonthKey: Map<string, string[]>;
+  rankByMonthKey?: Map<string, Map<string, number>>;
   allSymbols: string[];
   scheduleHash: string;
 }
@@ -194,6 +195,7 @@ export function buildMonthlyPitUniverseSchedule(
 
   const months: PitMonthlyScheduleEntry[] = [];
   const byMonthKey = new Map<string, string[]>();
+  const rankByMonthKey = new Map<string, Map<string, number>>();
   const allSymbolsSet = new Set<string>();
   let prevUniverse: string[] = [];
 
@@ -212,6 +214,11 @@ export function buildMonthlyPitUniverseSchedule(
     const monthKey = formatUtcMonthKey(asOfMs);
     months.push({ monthKey, asOfMs, symbols: snap.symbols });
     byMonthKey.set(monthKey, snap.symbols);
+    const rankMap = new Map<string, number>();
+    for (const r of snap.ranked) {
+      rankMap.set(r.symbol, r.rank);
+    }
+    rankByMonthKey.set(monthKey, rankMap);
     for (const s of snap.symbols) allSymbolsSet.add(s);
     prevUniverse = snap.symbols;
 
@@ -226,6 +233,7 @@ export function buildMonthlyPitUniverseSchedule(
   return {
     months,
     byMonthKey,
+    rankByMonthKey,
     allSymbols: Array.from(allSymbolsSet).sort((a, b) => a.localeCompare(b)),
     scheduleHash,
   };
@@ -248,6 +256,47 @@ export function resolvePitUniverseForTs(
     else break;
   }
   return chosen;
+}
+
+/**
+ * Resolves the causal 1-based PIT turnover rank map (`symbol -> rank`) for `tsMs`
+ * with P5.4 month-recency guard (fail-closed: returns `null` when missing, stale, or future-dated).
+ */
+export function resolvePitRankMapForTs(
+  schedule: Pick<PitMonthlySchedule, 'months' | 'rankByMonthKey'>,
+  tsMs: number,
+  options?: { requireExactUtcMonth?: boolean; maxPitAgeDays?: number }
+): ReadonlyMap<string, number> | null {
+  const byMonth = schedule.rankByMonthKey;
+  if (!byMonth || !Number.isFinite(tsMs)) return null;
+
+  const requireExactUtcMonth = options?.requireExactUtcMonth ?? true;
+  const maxPitAgeDays = options?.maxPitAgeDays ?? 31;
+  const key = formatUtcMonthKey(tsMs);
+  const exact = byMonth.get(key);
+  const exactMeta = schedule.months.find((m) => m.monthKey === key);
+
+  if (exact && exact.size > 0) {
+    if (exactMeta) {
+      if (exactMeta.asOfMs > tsMs) return null; // Lookahead violation
+      if (tsMs - exactMeta.asOfMs > maxPitAgeDays * DAY_MS) return null; // Stale snapshot
+    }
+    return exact;
+  }
+
+  if (requireExactUtcMonth) {
+    return null;
+  }
+
+  let chosenEntry: PitMonthlyScheduleEntry | null = null;
+  for (const m of schedule.months) {
+    if (m.asOfMs <= tsMs) chosenEntry = m;
+    else break;
+  }
+  if (!chosenEntry) return null;
+  if (tsMs - chosenEntry.asOfMs > maxPitAgeDays * DAY_MS) return null;
+  const fallback = byMonth.get(chosenEntry.monthKey);
+  return fallback && fallback.size > 0 ? fallback : null;
 }
 
 export interface BenchmarkManifestSpecEntry {

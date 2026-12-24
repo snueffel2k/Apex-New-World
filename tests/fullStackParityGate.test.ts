@@ -82,6 +82,7 @@ test('Gate 2 Full-Stack Parity Gate: AUTO_LIVE (IOC_LIMIT + BAR_1H_MARK) matches
       entryOrderType: 'IOC_LIMIT',
       chandelierMode: 'BAR_1H_MARK',
       riskPct: 1.0,
+      e1MaxPitRank: 0,
     },
     twinOptions: {
       closedPnlSettlementDelayMs: 1_000,
@@ -104,6 +105,7 @@ test('Gate 2 Full-Stack Parity Gate: AUTO_LIVE (IOC_LIMIT + BAR_1H_MARK) matches
       entryOrderType: 'IOC_LIMIT',
       chandelierMode: 'BAR_1H_MARK',
       riskPct: 1.0,
+      e1MaxPitRank: 0,
     },
   });
 
@@ -149,6 +151,7 @@ test('Gate 2 Full-Stack Production Default Gate: AUTO_LIVE (POST_ONLY + BYBIT_LA
       entryOrderType: 'POST_ONLY',
       chandelierMode: 'BYBIT_LASTPRICE_TICK',
       riskPct: 1.0,
+      e1MaxPitRank: 0,
     },
     twinOptions: {
       closedPnlSettlementDelayMs: 1_000,

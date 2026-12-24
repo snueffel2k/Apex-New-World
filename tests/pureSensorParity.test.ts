@@ -88,9 +88,9 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
     assert.ok(APEX_V7_UNIVERSE.includes(sym), `MAJ10 symbol ${sym} missing from APEX_V7_UNIVERSE`);
   }
 
-  // Verify DEFAULT_RUNTIME_CONFIG directly matches v7.1 Dual-Sleeve + GUARD-2 specification
-  assert.equal(DEFAULT_RUNTIME_CONFIG.riskPct, 0.75);
-  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bRiskPct, 0.75);
+  // Verify DEFAULT_RUNTIME_CONFIG directly matches v7.2 H3_EQUAL_RISK Dual-Sleeve + GUARD-2 specification
+  assert.equal(DEFAULT_RUNTIME_CONFIG.riskPct, 0.5);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bRiskPct, 0.5);
   assert.equal(DEFAULT_RUNTIME_CONFIG.maxRiskPct, 2.5);
   assert.equal(DEFAULT_RUNTIME_CONFIG.maxOpenSlots, 5);
   assert.equal(DEFAULT_RUNTIME_CONFIG.maxSameDir, 3);
@@ -99,6 +99,9 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bMaxSlots, 2);
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bMaxSameDir, 2);
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bEnabled, true);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bAllowLong, false);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.e1MaxPitRank, 15);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.chandelierMode, 'BAR_1H_MARK');
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour, 0);
   assert.equal(DEFAULT_RUNTIME_CONFIG.limitTtlMs, 45 * 60_000);
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bLimitTtlMs, 120 * 60_000);
@@ -108,7 +111,7 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(DEFAULT_RUNTIME_CONFIG.activationR, 0.4);
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bTrailR, 1.6);
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bActivationR, 0.6);
-  assert.equal(DEFAULT_RUNTIME_CONFIG.inverseVolEnabled, true);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.inverseVolEnabled, false);
   assert.equal(DEFAULT_RUNTIME_CONFIG.cppiMode, 'OFF');
   assert.equal(DEFAULT_RUNTIME_CONFIG.e1AdverseFundingVetoBps, 2.0);
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bMaxSlPct, 4.5);
@@ -117,11 +120,14 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(cfg.executionMode, 'SHADOW');
   assert.equal(cfg.liveExecutionPermitted, false);
   assert.equal(cfg.bybitEnvironment, 'TESTNET');
-  assert.equal(cfg.riskPct, 0.75);
-  assert.equal(cfg.s4bRiskPct, 0.75);
+  assert.equal(cfg.riskPct, 0.5);
+  assert.equal(cfg.s4bRiskPct, 0.5);
   assert.equal(cfg.maxRiskPct, 2.5);
   assert.equal(cfg.breadthMode, 'ALL40_40PCT');
   assert.equal(cfg.s4bEnabled, true);
+  assert.equal(cfg.s4bAllowLong, false);
+  assert.equal(cfg.e1MaxPitRank, 15);
+  assert.equal(cfg.chandelierMode, 'BAR_1H_MARK');
   assert.equal(cfg.maxOpenSlots, 5);
   assert.equal(cfg.maxSameDir, 3);
   assert.equal(cfg.e1MaxSlots, 3);
@@ -136,7 +142,7 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(cfg.activationR, 0.4);
   assert.equal(cfg.s4bTrailR, 1.6);
   assert.equal(cfg.s4bActivationR, 0.6);
-  assert.equal(cfg.inverseVolEnabled, true);
+  assert.equal(cfg.inverseVolEnabled, false);
   assert.equal(cfg.cppiMode, 'OFF');
   assert.equal(cfg.e1AdverseFundingVetoBps, 2.0);
   assert.equal(cfg.s4bMaxSlPct, 4.5);

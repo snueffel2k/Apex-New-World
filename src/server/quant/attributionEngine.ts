@@ -1,4 +1,5 @@
 import type {
+  AltcoinGate1Metrics,
   AttributionGateKey,
   BybitEnvironment,
   DriftAttributionReport,
@@ -269,8 +270,11 @@ export function computeStopSlippageBps(
   exitPrice: number | null | undefined,
   closeReason?: string | null
 ): number | null {
-  if (closeReason && closeReason.toUpperCase().startsWith('TIME_STOP')) {
-    return null;
+  if (closeReason) {
+    const upper = closeReason.toUpperCase();
+    if (upper.startsWith('TIME_STOP') || upper === 'CONTRACT_DELISTED') {
+      return null;
+    }
   }
   if (
     triggerStopPrice === null ||
@@ -866,31 +870,146 @@ function computeMissStats(
   };
 }
 
+export const GATE1_MAJOR_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'] as const;
+const GATE1_MAJOR_SET = new Set<string>(GATE1_MAJOR_SYMBOLS);
+
+function computeMedianBps(sorted: readonly number[]): number | null {
+  const n = sorted.length;
+  if (n === 0) return null;
+  const mid = n >>> 1;
+  const raw = n % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return Number(raw.toFixed(2));
+}
+
+function computeMeanBps(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sum = values.reduce((a, b) => a + b, 0);
+  return Number((sum / values.length).toFixed(2));
+}
+
 function computeStopSlippageQuantiles(positions: readonly PositionRecord[]): {
   sampleSize: number;
+  meanBps: number | null;
   medianBps: number | null;
   p95Bps: number | null;
 } {
   const samples = positions
+    .filter((p) => (p.closeReason ?? '').toUpperCase() !== 'CONTRACT_DELISTED')
+    .filter((p) => !(p.closeReason ?? '').toUpperCase().startsWith('TIME_STOP'))
     .map((p) => p.stopSlippageBps)
     .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v))
     .sort((a, b) => a - b);
   const n = samples.length;
   if (n === 0) {
-    return { sampleSize: 0, medianBps: null, p95Bps: null };
+    return { sampleSize: 0, meanBps: null, medianBps: null, p95Bps: null };
   }
-  const mid = n >>> 1;
-  const rawMed = n % 2 === 1 ? samples[mid] : (samples[mid - 1] + samples[mid]) / 2;
-  const medianBps = Number(rawMed.toFixed(2));
-  const p95Bps = Number(samples[Math.min(n - 1, Math.ceil(0.95 * n) - 1)].toFixed(2));
-  return { sampleSize: n, medianBps, p95Bps };
+  return {
+    sampleSize: n,
+    meanBps: computeMeanBps(samples),
+    medianBps: computeMedianBps(samples),
+    p95Bps: Number(samples[Math.min(n - 1, Math.ceil(0.95 * n) - 1)].toFixed(2)),
+  };
+}
+
+export interface AttributionFilledOrder {
+  orderLinkId?: string;
+  symbol?: string;
+  side: 'LONG' | 'SHORT';
+  sleeve: SleeveId;
+  limitPrice: number;
+  fillPrice: number;
+}
+
+export function computeAltcoinGate1Metrics(
+  positions: readonly PositionRecord[],
+  filledOrders: readonly AttributionFilledOrder[] = []
+): AltcoinGate1Metrics {
+  const orderByLinkId = new Map<string, AttributionFilledOrder>();
+  for (const o of filledOrders) {
+    if (o.orderLinkId) {
+      orderByLinkId.set(o.orderLinkId, o);
+    }
+  }
+
+  const altStopSamples: number[] = [];
+  const altRtCostSamples: number[] = [];
+  let timeStopExcludedCount = 0;
+  let delistedExcludedCount = 0;
+
+  for (const p of positions) {
+    const sym = String(p.symbol ?? '').trim().toUpperCase();
+    if (!sym || GATE1_MAJOR_SET.has(sym)) continue;
+
+    const reasonUpper = (p.closeReason ?? '').toUpperCase();
+    if (reasonUpper === 'CONTRACT_DELISTED') {
+      delistedExcludedCount++;
+      continue;
+    }
+
+    const isTimeStop = reasonUpper.startsWith('TIME_STOP');
+    if (isTimeStop) {
+      timeStopExcludedCount++;
+    } else if (
+      p.stopSlippageBps !== null &&
+      p.stopSlippageBps !== undefined &&
+      Number.isFinite(p.stopSlippageBps)
+    ) {
+      altStopSamples.push(p.stopSlippageBps);
+    }
+
+    // Realized all-in round-trip bps without double-counting:
+    // feeBps = (feesUsd / (qty * entryPrice)) * 10_000
+    // + adverse entrySlippageBps (positive = worse than limit)
+    // + stopSlippageBps (strictly for stop/chandelier exits; never for TIME_STOP or CONTRACT_DELISTED)
+    if (p.qty > 0 && p.entryPrice > 0 && Number.isFinite(p.feesUsd)) {
+      const notional = p.qty * p.entryPrice;
+      const feeBps = (p.feesUsd / notional) * 10_000;
+      const matchedOrder = p.orderLinkId ? orderByLinkId.get(p.orderLinkId) : undefined;
+      let entrySlipBps = 0;
+      if (matchedOrder && matchedOrder.limitPrice > 0 && matchedOrder.fillPrice > 0) {
+        entrySlipBps =
+          matchedOrder.side === 'LONG'
+            ? ((matchedOrder.fillPrice - matchedOrder.limitPrice) / matchedOrder.limitPrice) * 10_000
+            : ((matchedOrder.limitPrice - matchedOrder.fillPrice) / matchedOrder.limitPrice) * 10_000;
+      }
+      const exitSlipBps =
+        !isTimeStop &&
+        p.stopSlippageBps !== null &&
+        p.stopSlippageBps !== undefined &&
+        Number.isFinite(p.stopSlippageBps)
+          ? p.stopSlippageBps
+          : 0;
+      const rtBps = feeBps + entrySlipBps + exitSlipBps;
+      if (Number.isFinite(rtBps)) {
+        altRtCostSamples.push(rtBps);
+      }
+    }
+  }
+
+  altStopSamples.sort((a, b) => a - b);
+  altRtCostSamples.sort((a, b) => a - b);
+  const stopN = altStopSamples.length;
+
+  return {
+    majorSymbolsExcluded: [...GATE1_MAJOR_SYMBOLS],
+    stopSlippageSampleSize: stopN,
+    stopSlippageMeanBps: computeMeanBps(altStopSamples),
+    stopSlippageMedianBps: computeMedianBps(altStopSamples),
+    stopSlippageP95Bps:
+      stopN > 0 ? Number(altStopSamples[Math.min(stopN - 1, Math.ceil(0.95 * stopN) - 1)].toFixed(2)) : null,
+    roundTripCostSampleSize: altRtCostSamples.length,
+    roundTripCostMeanBps: computeMeanBps(altRtCostSamples),
+    roundTripCostMedianBps: computeMedianBps(altRtCostSamples),
+    timeStopExcludedCount,
+    delistedExcludedCount,
+  };
 }
 
 export function evaluateLiveDrift(params: {
   mode: ExecutionMode;
   bybitEnv?: BybitEnvironment;
   closedPositions: readonly PositionRecord[];
-  filledOrders: ReadonlyArray<{ side: 'LONG' | 'SHORT'; sleeve: SleeveId; limitPrice: number; fillPrice: number }>;
+  filledOrders: readonly AttributionFilledOrder[];
   sleeveStats: Record<SleeveId, SleevePerfStats>;
   accountingMatchedCount: number;
   accountingFallbackCount: number;
@@ -1048,10 +1167,14 @@ export function evaluateLiveDrift(params: {
   }
 
   // Market-Stop Slippage (exec exitPrice vs. last active triggerStopPrice; post-RPI Dec 2026 health)
+  const altcoinGate1: AltcoinGate1Metrics | undefined =
+    params.mode === 'AUTO_LIVE'
+      ? computeAltcoinGate1Metrics(validClosed, params.filledOrders)
+      : undefined;
   const globalStopSlip =
     params.mode === 'AUTO_LIVE'
       ? computeStopSlippageQuantiles(validClosed)
-      : { sampleSize: 0, medianBps: null, p95Bps: null };
+      : { sampleSize: 0, meanBps: null, medianBps: null, p95Bps: null };
   const stopSlipMedian: number | null = globalStopSlip.medianBps;
   const stopSlipP95: number | null = globalStopSlip.p95Bps;
   let stopSlipSeverity: HealthSeverity = params.mode === 'SHADOW' ? 'OK' : 'CALIBRATING';
@@ -1180,7 +1303,7 @@ export function evaluateLiveDrift(params: {
     const stopSlip =
       params.mode === 'AUTO_LIVE'
         ? computeStopSlippageQuantiles(subset)
-        : { sampleSize: 0, medianBps: null, p95Bps: null };
+        : { sampleSize: 0, meanBps: null, medianBps: null, p95Bps: null };
 
     const band = interpolateDriftBand(ref.bands, n);
     let status: SleeveDriftReport['status'] = 'CALIBRATING';
@@ -1258,6 +1381,7 @@ export function evaluateLiveDrift(params: {
     overallStatus,
     executionPhysics,
     sleeves,
+    ...(altcoinGate1 ? { altcoinGate1 } : {}),
   };
 }
 
@@ -1268,7 +1392,7 @@ export function formatWeeklyQuantReportText(params: {
   const { driftReport, gateScorecard } = params;
   const lines: string[] = [];
   lines.push(
-    `Apex v7.1 Quant-Report (${driftReport.mode}${driftReport.bybitEnv !== 'ALL' ? ` · ${driftReport.bybitEnv}` : ''}) — Status: ${driftReport.overallStatus}`
+    `Apex v7.2 Quant-Report (${driftReport.mode}${driftReport.bybitEnv !== 'ALL' ? ` · ${driftReport.bybitEnv}` : ''}) — Status: ${driftReport.overallStatus}`
   );
   lines.push('');
   lines.push('1) Sleeve Edge-Korridor (Live vs. 22,3M Full-Stack-Ref):');
@@ -1292,6 +1416,12 @@ export function formatWeeklyQuantReportText(params: {
   lines.push('2) Execution-Physik (Tier 1):');
   for (const c of driftReport.executionPhysics) {
     lines.push(`  • ${c.label}: ${c.actualFormatted} (Ref ${c.referenceFormatted}, N=${c.sampleSize}) → ${c.severity}`);
+  }
+  if (driftReport.altcoinGate1) {
+    const g1 = driftReport.altcoinGate1;
+    lines.push(
+      `  • Gate #1 Altcoin (ex-BTC/ETH/SOL): Stop-Slip Mean ${g1.stopSlippageMeanBps ?? '—'} / Med ${g1.stopSlippageMedianBps ?? '—'} / P95 ${g1.stopSlippageP95Bps ?? '—'} bp (N=${g1.stopSlippageSampleSize}) | All-In RT Mean ${g1.roundTripCostMeanBps ?? '—'} / Med ${g1.roundTripCostMedianBps ?? '—'} bp (N=${g1.roundTripCostSampleSize}, TIME_STOP=${g1.timeStopExcludedCount}, DELISTED=${g1.delistedExcludedCount})`
+    );
   }
   if (gateScorecard.length > 0) {
     lines.push('');

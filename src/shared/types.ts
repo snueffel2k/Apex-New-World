@@ -5,6 +5,8 @@ export interface OhlcvBar {
   low: number;
   close: number;
   volume: number;
+  /** Optional quote turnover in USDT (Bybit V5 kline row[6]). Required for cross-symbol liquidity ranking. */
+  turnover?: number;
 }
 
 export type SignalDirection = 'LONG' | 'SHORT';
@@ -252,6 +254,8 @@ export interface RuntimeConfig {
   maxRiskPct: number;
   breadthMode: BreadthMode;
   s4bEnabled: boolean;
+  s4bAllowLong: boolean;
+  e1MaxPitRank: number;
   s4bRebalanceUtcHour: number;
   maxOpenSlots: number;
   maxSameDir: number;
@@ -333,6 +337,8 @@ export interface ApiConfigUpdateRequest {
   riskPct?: number;
   s4bRiskPct?: number;
   s4bEnabled?: boolean;
+  s4bAllowLong?: boolean;
+  e1MaxPitRank?: number;
   inverseVolEnabled?: boolean;
   cppiMode?: CppiMode;
   e1AdverseFundingVetoBps?: number;
@@ -474,6 +480,19 @@ export interface SleeveDriftReport {
   summary: string;
 }
 
+export interface AltcoinGate1Metrics {
+  majorSymbolsExcluded: readonly string[];
+  stopSlippageSampleSize: number;
+  stopSlippageMeanBps: number | null;
+  stopSlippageMedianBps: number | null;
+  stopSlippageP95Bps: number | null;
+  roundTripCostSampleSize: number;
+  roundTripCostMeanBps: number | null;
+  roundTripCostMedianBps: number | null;
+  timeStopExcludedCount: number;
+  delistedExcludedCount: number;
+}
+
 export interface DriftAttributionReport {
   generatedAtMs: number;
   mode: ExecutionMode;
@@ -482,6 +501,7 @@ export interface DriftAttributionReport {
   overallStatus: HealthSeverity;
   executionPhysics: ExecutionPhysicsCheck[];
   sleeves: SleeveDriftReport[];
+  altcoinGate1?: AltcoinGate1Metrics;
 }
 
 export interface ApiAttributionResponse {

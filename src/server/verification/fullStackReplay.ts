@@ -71,6 +71,8 @@ export interface FullStackReplayOptions {
   symbols: readonly string[];
   /** Optional causal PIT universe resolver returning eligible symbols for new scans at `tsMs`. */
   pitUniverseResolver?: (tsMs: number) => readonly string[];
+  /** Optional causal monthly PIT turnover rank resolver (`symbol -> 1-based rank`, or `null` for fail-closed) for `tsMs`. */
+  pitRankResolver?: (tsMs: number) => ReadonlyMap<string, number> | null;
   /** Optional monthly PIT universe map keyed by UTC `'YYYY-MM'` (fallback when no resolver passed). */
   activeSymbolsByMonth?: ReadonlyMap<string, readonly string[]>;
   bars1hBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>;
@@ -95,6 +97,17 @@ export interface FullStackReplayOptions {
   closeRemainingAtEnd?: boolean;
   passBarsDirectlyToScan?: boolean;
   activeSignalHours?: ReadonlySet<number>;
+}
+
+export interface ReplayKillSwitchEvent {
+  triggered: boolean;
+  tsMs: number;
+  iso: string;
+  closedTradesAtTrigger: number;
+  equityUsd: number;
+  peakEquityUsd: number;
+  drawdownPct: number;
+  reason: string | null;
 }
 
 export interface FullStackReplayResult {
@@ -123,6 +136,7 @@ export interface FullStackReplayResult {
   fourWayTrades?: TradeFourWayR[];
   fourWayR?: FourWayRSummary;
   sleeveStats?: Record<SleeveId, SleevePerfStats>;
+  killSwitchEvent?: ReplayKillSwitchEvent | null;
 }
 
 function binarySearchBarAtOrBefore(bars: readonly OhlcvBar[], openTimeMs: number): number {
@@ -302,6 +316,12 @@ export async function runFullStackReplay(
     ...opts.configOverrides,
   };
 
+  if ((config.e1MaxPitRank ?? 0) > 0 && !opts.pitRankResolver) {
+    throw new Error(
+      `e1MaxPitRank=${config.e1MaxPitRank} requires a causal pitRankResolver in runFullStackReplay (fail-closed).`
+    );
+  }
+
   const client = new BybitV5Client({
     apiKey: twin.apiKey,
     apiSecret: twin.apiSecret,
@@ -334,6 +354,31 @@ export async function runFullStackReplay(
       const dd = ((peakEq - eq) / peakEq) * 100;
       if (dd > maxDrawdownPct) maxDrawdownPct = dd;
     }
+  };
+  let killSwitchEvent: ReplayKillSwitchEvent | null = null;
+  const captureKillSwitchIfTriggered = (tsMs: number, equityUsd: number): void => {
+    if (killSwitchEvent !== null) return;
+    const envScope = config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+    const ks = store.getKillSwitchState(config.executionMode, envScope);
+    if (!ks.halted) return;
+    const closedCount = store.getClosedPositions(50_000, config.executionMode, envScope).length;
+    const recordedPeak =
+      store.getPeakEquityUsd(config.executionMode, envScope) ?? Math.max(peakEq, equityUsd);
+    const ddPct =
+      recordedPeak > 0 && equityUsd < recordedPeak
+        ? ((recordedPeak - equityUsd) / recordedPeak) * 100
+        : 0;
+    const triggerTs = ks.updatedAtMs && ks.updatedAtMs > 0 ? ks.updatedAtMs : tsMs;
+    killSwitchEvent = {
+      triggered: true,
+      tsMs: triggerTs,
+      iso: new Date(triggerTs).toISOString(),
+      closedTradesAtTrigger: closedCount,
+      equityUsd: Number(equityUsd.toFixed(4)),
+      peakEquityUsd: Number(recordedPeak.toFixed(4)),
+      drawdownPct: Number(ddPct.toFixed(4)),
+      reason: ks.reason ?? null,
+    };
   };
 
   // Helper to build causal visible 1h bars slice (including forming bar at currentOpenMs if available)
@@ -561,6 +606,10 @@ export async function runFullStackReplay(
           }
         }
 
+        const pitRankBySymbol =
+          (config.e1MaxPitRank ?? 0) > 0 && opts.pitRankResolver
+            ? (opts.pitRankResolver(hourOpenMs) ?? null)
+            : undefined;
         const runScan = () =>
           engine.runHourlyScanCycle({
             nowMs: twin.nowMs,
@@ -569,6 +618,7 @@ export async function runFullStackReplay(
             bars4hBySymbol: direct4h,
             macroEvents: opts.macroEvents,
             instrumentOverrides: opts.instruments,
+            pitRankBySymbol,
             klineRollRetryDelayMs: 0,
             postOnlyVerifyDelayMs: 0,
           });
@@ -705,6 +755,7 @@ export async function runFullStackReplay(
           ? twin.computeAccountMetrics().totalEquityUsd
           : (store.getKv<number>('shadow_equity_usd') ?? initialEquityUsd);
       trackDrawdown(curEq);
+      captureKillSwitchIfTriggered(twin.nowMs, curEq);
     }
 
     // Optional clean close at end of replay so exact PnL conservation (`INV_08`) and SHADOW parity compare flat accounts
@@ -807,6 +858,7 @@ export async function runFullStackReplay(
         ? twin.computeAccountMetrics().totalEquityUsd
         : (store.getKv<number>('shadow_equity_usd') ?? initialEquityUsd);
     trackDrawdown(finalEquityUsd);
+    captureKillSwitchIfTriggered(twin.nowMs, finalEquityUsd);
 
     const walletDbDriftUsd =
       config.executionMode === 'AUTO_LIVE' && twin.positions.size === 0
@@ -886,6 +938,7 @@ export async function runFullStackReplay(
       fourWayTrades: decomp.trades,
       fourWayR: decomp.summary,
       sleeveStats,
+      killSwitchEvent,
     };
   } finally {
     store.close();

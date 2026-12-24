@@ -14,12 +14,14 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   liveExecutionPermitted: false,
   entryOrderType: 'POST_ONLY',
   maxEntrySlippageBps: 15,
-  chandelierMode: 'BYBIT_LASTPRICE_TICK',
-  riskPct: 0.75,
-  s4bRiskPct: 0.75,
+  chandelierMode: 'BAR_1H_MARK',
+  riskPct: 0.5,
+  s4bRiskPct: 0.5,
   maxRiskPct: 2.5,
   breadthMode: 'ALL40_40PCT',
   s4bEnabled: true,
+  s4bAllowLong: false,
+  e1MaxPitRank: 15,
   s4bRebalanceUtcHour: 0,
   maxOpenSlots: 5,
   maxSameDir: 3,
@@ -35,7 +37,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   activationR: 0.4,
   s4bTrailR: 1.6,
   s4bActivationR: 0.6,
-  inverseVolEnabled: true,
+  inverseVolEnabled: false,
   cppiMode: 'OFF',
   e1AdverseFundingVetoBps: 2.0,
   s4bMaxSlPct: 4.5,
@@ -83,6 +85,11 @@ export function clampS4bRebalanceUtcHour(val: number): number {
   return Math.max(0, Math.min(23, Math.floor(val)));
 }
 
+export function clampE1MaxPitRank(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  return Math.max(1, Math.min(40, Math.floor(val)));
+}
+
 export function clampHourlyScanDelaySec(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_RUNTIME_CONFIG.hourlyScanDelaySec;
   return Math.max(5, Math.min(300, Math.floor(val)));
@@ -95,18 +102,86 @@ export function normalizeCppiMode(val: unknown): CppiMode {
   return 'OFF';
 }
 
-function parseBooleanEnv(val: string | undefined, fallback: boolean): boolean {
-  if (val === undefined) return fallback;
+export function parseBooleanEnv(val: string | undefined, fallback: boolean): boolean {
+  if (val === undefined || val.trim() === '') return fallback;
   const norm = val.trim().toLowerCase();
-  if (norm === 'true' || norm === '1' || norm === 'yes') return true;
-  if (norm === 'false' || norm === '0' || norm === 'no') return false;
-  return fallback;
+  if (norm === 'true' || norm === '1' || norm === 'yes' || norm === 'on') return true;
+  if (norm === 'false' || norm === '0' || norm === 'no' || norm === 'off') return false;
+  throw new Error(
+    `Invalid boolean env value="${val}". Expected one of: true|false|1|0|yes|no|on|off (fail-closed).`
+  );
 }
 
 function parseNumberEnv(val: string | undefined, fallback: number): number {
   if (val === undefined || val.trim() === '') return fallback;
   const parsed = Number(val);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * Single source of truth for merging persisted SQLite overrides or API config patches
+ * onto a base `RuntimeConfig` with identical clamping and fail-closed validation across
+ * server boot (`server.ts`), `POST /api/config` (`apiRoutes.ts`), and `verify-preflight.ts`.
+ */
+export function mergeRuntimeConfigOverrides(
+  base: RuntimeConfig,
+  saved: Partial<RuntimeConfig> | null | undefined
+): RuntimeConfig {
+  if (!saved) return base;
+  return {
+    ...base,
+    executionMode:
+      saved.executionMode === 'SHADOW' || saved.executionMode === 'AUTO_LIVE'
+        ? saved.executionMode
+        : base.executionMode,
+    entryOrderType:
+      saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY'
+        ? saved.entryOrderType
+        : base.entryOrderType,
+    chandelierMode:
+      saved.chandelierMode === 'BAR_1H_MARK' || saved.chandelierMode === 'BYBIT_LASTPRICE_TICK'
+        ? saved.chandelierMode
+        : base.chandelierMode,
+    breadthMode:
+      saved.breadthMode === 'ALL40_40PCT' || saved.breadthMode === 'MAJ10_50PCT'
+        ? saved.breadthMode
+        : base.breadthMode,
+    riskPct:
+      typeof saved.riskPct === 'number'
+        ? clampRiskPct(saved.riskPct, base.maxRiskPct)
+        : base.riskPct,
+    s4bEnabled: typeof saved.s4bEnabled === 'boolean' ? saved.s4bEnabled : base.s4bEnabled,
+    s4bAllowLong: typeof saved.s4bAllowLong === 'boolean' ? saved.s4bAllowLong : base.s4bAllowLong,
+    e1MaxPitRank:
+      typeof saved.e1MaxPitRank === 'number'
+        ? clampE1MaxPitRank(saved.e1MaxPitRank)
+        : base.e1MaxPitRank,
+    s4bRiskPct:
+      typeof saved.s4bRiskPct === 'number'
+        ? clampRiskPct(saved.s4bRiskPct, base.maxRiskPct)
+        : base.s4bRiskPct,
+    inverseVolEnabled:
+      typeof saved.inverseVolEnabled === 'boolean'
+        ? saved.inverseVolEnabled
+        : base.inverseVolEnabled,
+    cppiMode: saved.cppiMode !== undefined ? normalizeCppiMode(saved.cppiMode) : base.cppiMode,
+    e1AdverseFundingVetoBps:
+      typeof saved.e1AdverseFundingVetoBps === 'number'
+        ? clampAdverseFundingVetoBps(saved.e1AdverseFundingVetoBps)
+        : base.e1AdverseFundingVetoBps,
+    s4bMaxSlPct:
+      typeof saved.s4bMaxSlPct === 'number'
+        ? clampS4bMaxSlPct(saved.s4bMaxSlPct)
+        : base.s4bMaxSlPct,
+    htfSuperTrendFactor:
+      typeof saved.htfSuperTrendFactor === 'number'
+        ? clampHtfSuperTrendFactor(saved.htfSuperTrendFactor)
+        : base.htfSuperTrendFactor,
+    htfAdxThreshold:
+      typeof saved.htfAdxThreshold === 'number'
+        ? clampHtfAdxThreshold(saved.htfAdxThreshold)
+        : base.htfAdxThreshold,
+  };
 }
 
 /**
@@ -169,7 +244,9 @@ export function loadRuntimeConfigFromEnv(
 
   const rawChandelierMode = env.CHANDELIER_MODE?.trim().toUpperCase();
   const chandelierMode: ChandelierMode =
-    rawChandelierMode === 'BAR_1H_MARK' ? 'BAR_1H_MARK' : 'BYBIT_LASTPRICE_TICK';
+    rawChandelierMode === 'BAR_1H_MARK' || rawChandelierMode === 'BYBIT_LASTPRICE_TICK'
+      ? rawChandelierMode
+      : DEFAULT_RUNTIME_CONFIG.chandelierMode;
 
   const maxRiskPct = DEFAULT_RUNTIME_CONFIG.maxRiskPct;
   const riskPct = clampRiskPct(parseNumberEnv(env.RISK_PCT, DEFAULT_RUNTIME_CONFIG.riskPct), maxRiskPct);
@@ -178,6 +255,10 @@ export function loadRuntimeConfigFromEnv(
     maxRiskPct
   );
   const s4bEnabled = parseBooleanEnv(env.S4B_ENABLED, DEFAULT_RUNTIME_CONFIG.s4bEnabled);
+  const s4bAllowLong = parseBooleanEnv(env.S4B_ALLOW_LONG, DEFAULT_RUNTIME_CONFIG.s4bAllowLong);
+  const e1MaxPitRank = clampE1MaxPitRank(
+    parseNumberEnv(env.E1_MAX_PIT_RANK, DEFAULT_RUNTIME_CONFIG.e1MaxPitRank)
+  );
   const s4bRebalanceUtcHour = clampS4bRebalanceUtcHour(
     parseNumberEnv(env.S4B_REBALANCE_UTC_HOUR, DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour)
   );
@@ -224,6 +305,8 @@ export function loadRuntimeConfigFromEnv(
     riskPct,
     s4bRiskPct,
     s4bEnabled,
+    s4bAllowLong,
+    e1MaxPitRank,
     s4bRebalanceUtcHour,
     inverseVolEnabled,
     cppiMode,

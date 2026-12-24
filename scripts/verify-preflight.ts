@@ -4,16 +4,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import 'dotenv/config';
 import {
-  clampAdverseFundingVetoBps,
-  clampHtfAdxThreshold,
-  clampHtfSuperTrendFactor,
-  clampRiskPct,
-  clampS4bMaxSlPct,
   isLiveExecutionPermitted,
   loadRuntimeConfigFromEnv,
-  normalizeCppiMode,
+  mergeRuntimeConfigOverrides,
   resolveBybitEnvironment,
 } from '../src/server/config/runtimeConfig.ts';
+export { mergeRuntimeConfigOverrides };
 import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../src/shared/universe.ts';
 import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
 import { BybitV5Client, type BybitTickerBbo } from '../src/server/execution/bybitV5Client.ts';
@@ -96,62 +92,6 @@ export function openPreflightDbReadOnly(dbPath: string): ReadOnlyDbHandle {
   }
 }
 
-export function mergeRuntimeConfigOverrides(
-  base: RuntimeConfig,
-  saved: Partial<RuntimeConfig> | null
-): RuntimeConfig {
-  if (!saved) return base;
-  return {
-    ...base,
-    executionMode:
-      saved.executionMode === 'SHADOW' || saved.executionMode === 'AUTO_LIVE'
-        ? saved.executionMode
-        : base.executionMode,
-    entryOrderType:
-      saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY'
-        ? saved.entryOrderType
-        : base.entryOrderType,
-    chandelierMode:
-      saved.chandelierMode === 'BAR_1H_MARK' || saved.chandelierMode === 'BYBIT_LASTPRICE_TICK'
-        ? saved.chandelierMode
-        : base.chandelierMode,
-    breadthMode:
-      saved.breadthMode === 'ALL40_40PCT' || saved.breadthMode === 'MAJ10_50PCT'
-        ? saved.breadthMode
-        : base.breadthMode,
-    riskPct:
-      typeof saved.riskPct === 'number'
-        ? clampRiskPct(saved.riskPct, base.maxRiskPct)
-        : base.riskPct,
-    s4bEnabled: typeof saved.s4bEnabled === 'boolean' ? saved.s4bEnabled : base.s4bEnabled,
-    s4bRiskPct:
-      typeof saved.s4bRiskPct === 'number'
-        ? clampRiskPct(saved.s4bRiskPct, base.maxRiskPct)
-        : base.s4bRiskPct,
-    inverseVolEnabled:
-      typeof saved.inverseVolEnabled === 'boolean'
-        ? saved.inverseVolEnabled
-        : base.inverseVolEnabled,
-    cppiMode: saved.cppiMode !== undefined ? normalizeCppiMode(saved.cppiMode) : base.cppiMode,
-    e1AdverseFundingVetoBps:
-      typeof saved.e1AdverseFundingVetoBps === 'number'
-        ? clampAdverseFundingVetoBps(saved.e1AdverseFundingVetoBps)
-        : base.e1AdverseFundingVetoBps,
-    s4bMaxSlPct:
-      typeof saved.s4bMaxSlPct === 'number'
-        ? clampS4bMaxSlPct(saved.s4bMaxSlPct)
-        : base.s4bMaxSlPct,
-    htfSuperTrendFactor:
-      typeof saved.htfSuperTrendFactor === 'number'
-        ? clampHtfSuperTrendFactor(saved.htfSuperTrendFactor)
-        : base.htfSuperTrendFactor,
-    htfAdxThreshold:
-      typeof saved.htfAdxThreshold === 'number'
-        ? clampHtfAdxThreshold(saved.htfAdxThreshold)
-        : base.htfAdxThreshold,
-  };
-}
-
 export function evaluateSizingFeasibility(params: {
   equityUsd: number;
   riskPct: number;
@@ -164,10 +104,17 @@ export function evaluateSizingFeasibility(params: {
   checkedCount: number;
   passCount: number;
   blocked: Array<{ symbol: string; reason: string }>;
+  avgUnderfillRatio: number | null;
+  minUnderfillRatio: number | null;
+  minUnderfillSymbol: string | null;
 } {
   const symbols = params.symbols ?? APEX_V7_UNIVERSE;
+  const targetRiskUsd = params.equityUsd * (params.riskPct / 100);
   let checkedCount = 0;
   let passCount = 0;
+  let ratioSum = 0;
+  let minRatio: number | null = null;
+  let minSym: string | null = null;
   const blocked: Array<{ symbol: string; reason: string }> = [];
 
   for (const sym of symbols) {
@@ -188,12 +135,27 @@ export function evaluateSizingFeasibility(params: {
     });
     if (sized.ok) {
       passCount++;
+      if (targetRiskUsd > 0) {
+        const ratio = sized.riskUsd / targetRiskUsd;
+        ratioSum += ratio;
+        if (minRatio === null || ratio < minRatio) {
+          minRatio = ratio;
+          minSym = sym;
+        }
+      }
     } else {
       blocked.push({ symbol: sym, reason: sized.reason });
     }
   }
 
-  return { checkedCount, passCount, blocked };
+  return {
+    checkedCount,
+    passCount,
+    blocked,
+    avgUnderfillRatio: passCount > 0 && targetRiskUsd > 0 ? Number((ratioSum / passCount).toFixed(4)) : null,
+    minUnderfillRatio: minRatio !== null ? Number(minRatio.toFixed(4)) : null,
+    minUnderfillSymbol: minSym,
+  };
 }
 
 async function runPreflight(): Promise<void> {
@@ -291,7 +253,7 @@ async function runPreflight(): Promise<void> {
     !config.s4bEnabled && config.maxEquityDdPct <= 25.0 && config.riskPct >= 1.8;
   const riskBoundsOk = !dualSleeveRiskElevated && !soloRiskElevated;
 
-  const configSummary = `BYBIT_ENV=${bybitEnv}, mode=${config.executionMode}, entry=${config.entryOrderType}, chandelier=${config.chandelierMode}, riskPct=${config.riskPct}%, s4b=${config.s4bEnabled}, s4bRisk=${config.s4bRiskPct}%, invVol=${config.inverseVolEnabled}, cppi=${config.cppiMode}, guard2=(fund>=${config.e1AdverseFundingVetoBps}bp, s4bSL<=${config.s4bMaxSlPct}%)`;
+  const configSummary = `BYBIT_ENV=${bybitEnv}, mode=${config.executionMode}, entry=${config.entryOrderType}, chandelier=${config.chandelierMode}, riskPct=${config.riskPct}%, s4b=${config.s4bEnabled}, s4bRisk=${config.s4bRiskPct}%, s4bAllowLong=${config.s4bAllowLong}, e1MaxPitRank=${config.e1MaxPitRank}, invVol=${config.inverseVolEnabled}, cppi=${config.cppiMode}, guard2=(fund>=${config.e1AdverseFundingVetoBps}bp, s4bSL<=${config.s4bMaxSlPct}%)`;
 
   checks.push({
     gate: 'ENV & Risk Bounds',
@@ -496,7 +458,7 @@ async function runPreflight(): Promise<void> {
     }
   }
 
-  // 5. [P1-GAP-06] $700 Go-Live minQty / minNotional Feasibility across all 40 coins
+  // 5. [P1-GAP-06 / P1-03] Dual-SL Sizing Feasibility (3.0% S4B on 40 coins + 6.0%/8.0% wide E1 stops on Top-15 incl. underfill ratio)
   if (specsBySym.size > 0 && tickersBySym.size > 0) {
     const minSleeveRiskPct = config.s4bEnabled
       ? Math.min(config.riskPct, config.s4bRiskPct)
@@ -514,15 +476,47 @@ async function runPreflight(): Promise<void> {
       .map((b) => `${b.symbol}`)
       .join(', ');
     const passRatio = feas.checkedCount > 0 ? feas.passCount / feas.checkedCount : 0;
+    const underfillTxt =
+      feas.avgUnderfillRatio !== null && feas.minUnderfillRatio !== null
+        ? `; fillRatio avg=${(feas.avgUnderfillRatio * 100).toFixed(1)}% min=${(feas.minUnderfillRatio * 100).toFixed(1)}% (${feas.minUnderfillSymbol ?? '—'})`
+        : '';
     checks.push({
-      gate: `$${probeEquityUsd.toFixed(0)} Go-Live Sizing (40 Coins)`,
+      gate: `$${probeEquityUsd.toFixed(0)} Go-Live Sizing (40 Coins · 3% SL)`,
       ok: feas.checkedCount >= 32 && passRatio >= 0.85,
       detail:
         feas.blocked.length === 0
-          ? `${feas.passCount}/${feas.checkedCount} coins pass minQty & minNotional at $${probeEquityUsd.toFixed(0)} (${minSleeveRiskPct}% risk, 3.0% SL)`
-          : `${feas.passCount}/${feas.checkedCount} coins pass at $${probeEquityUsd.toFixed(0)} (${minSleeveRiskPct}% risk, 3.0% SL); blocked (${feas.blocked.length}): ${blockedSample}${feas.blocked.length > 5 ? '…' : ''}`,
+          ? `${feas.passCount}/${feas.checkedCount} coins pass minQty & minNotional at $${probeEquityUsd.toFixed(0)} (${minSleeveRiskPct}% risk, 3.0% SL)${underfillTxt}`
+          : `${feas.passCount}/${feas.checkedCount} coins pass at $${probeEquityUsd.toFixed(0)} (${minSleeveRiskPct}% risk, 3.0% SL)${underfillTxt}; blocked (${feas.blocked.length}): ${blockedSample}${feas.blocked.length > 5 ? '…' : ''}`,
       fatal: feas.checkedCount > 0 && passRatio < 0.5,
     });
+
+    const topNCount = config.e1MaxPitRank > 0 ? Math.min(APEX_V7_UNIVERSE.length, config.e1MaxPitRank) : 15;
+    const top15Symbols = APEX_V7_UNIVERSE.slice(0, topNCount);
+    for (const wideSlPct of [6.0, 8.0]) {
+      const wide = evaluateSizingFeasibility({
+        equityUsd: probeEquityUsd,
+        riskPct: config.riskPct,
+        maxRiskPct: config.maxRiskPct,
+        slDistPct: wideSlPct,
+        specsBySymbol: specsBySym,
+        tickersBySymbol: tickersBySym,
+        symbols: top15Symbols,
+      });
+      const wideBlocked = wide.blocked.map((b) => b.symbol).join(', ');
+      const wideUnderfill =
+        wide.avgUnderfillRatio !== null && wide.minUnderfillRatio !== null
+          ? `; fillRatio avg=${(wide.avgUnderfillRatio * 100).toFixed(1)}% min=${(wide.minUnderfillRatio * 100).toFixed(1)}% (${wide.minUnderfillSymbol ?? '—'})`
+          : '';
+      checks.push({
+        gate: `$${probeEquityUsd.toFixed(0)} E1 Top-${topNCount} Wide SL (${wideSlPct.toFixed(1)}%)`,
+        ok: wide.blocked.length === 0,
+        detail:
+          wide.blocked.length === 0
+            ? `${wide.passCount}/${wide.checkedCount} pass at ${config.riskPct}% risk${wideUnderfill}`
+            : `${wide.passCount}/${wide.checkedCount} pass at ${config.riskPct}% risk${wideUnderfill}; minQty drops (${wide.blocked.length}): ${wideBlocked}`,
+        fatal: false,
+      });
+    }
   }
 
   let fatalCount = 0;

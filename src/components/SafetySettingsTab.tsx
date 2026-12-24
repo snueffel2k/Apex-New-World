@@ -32,12 +32,14 @@ export function SafetySettingsTab({
 }: SafetySettingsTabProps) {
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('SHADOW');
   const [entryOrderType, setEntryOrderType] = useState<EntryOrderType>('POST_ONLY');
-  const [chandelierMode, setChandelierMode] = useState<ChandelierMode>('BYBIT_LASTPRICE_TICK');
+  const [chandelierMode, setChandelierMode] = useState<ChandelierMode>('BAR_1H_MARK');
   const [breadthMode, setBreadthMode] = useState<BreadthMode>('ALL40_40PCT');
-  const [riskPct, setRiskPct] = useState<string>('0.75');
+  const [riskPct, setRiskPct] = useState<string>('0.5');
   const [s4bEnabled, setS4bEnabled] = useState<boolean>(true);
-  const [s4bRiskPct, setS4bRiskPct] = useState<string>('0.75');
-  const [inverseVolEnabled, setInverseVolEnabled] = useState<boolean>(true);
+  const [s4bAllowLong, setS4bAllowLong] = useState<boolean>(false);
+  const [e1MaxPitRank, setE1MaxPitRank] = useState<string>('15');
+  const [s4bRiskPct, setS4bRiskPct] = useState<string>('0.5');
+  const [inverseVolEnabled, setInverseVolEnabled] = useState<boolean>(false);
   const [cppiMode, setCppiMode] = useState<CppiMode>('OFF');
   const [e1AdverseFundingVetoBps, setE1AdverseFundingVetoBps] = useState<string>('2.0');
   const [s4bMaxSlPct, setS4bMaxSlPct] = useState<string>('4.5');
@@ -56,6 +58,8 @@ export function SafetySettingsTab({
       setBreadthMode(state.config.breadthMode);
       setRiskPct(String(state.config.riskPct));
       setS4bEnabled(state.config.s4bEnabled);
+      setS4bAllowLong(state.config.s4bAllowLong);
+      setE1MaxPitRank(String(state.config.e1MaxPitRank));
       setS4bRiskPct(String(state.config.s4bRiskPct));
       setInverseVolEnabled(state.config.inverseVolEnabled);
       setCppiMode(state.config.cppiMode);
@@ -72,6 +76,8 @@ export function SafetySettingsTab({
     state?.config.breadthMode,
     state?.config.riskPct,
     state?.config.s4bEnabled,
+    state?.config.s4bAllowLong,
+    state?.config.e1MaxPitRank,
     state?.config.s4bRiskPct,
     state?.config.inverseVolEnabled,
     state?.config.cppiMode,
@@ -107,6 +113,13 @@ export function SafetySettingsTab({
       ? Math.max(0.1, Math.min(config.maxRiskPct, parsedS4bRisk))
       : config.s4bRiskPct;
 
+    const parsedPitRank = Number(e1MaxPitRank);
+    const clampedPitRank = Number.isFinite(parsedPitRank)
+      ? parsedPitRank <= 0
+        ? 0
+        : Math.max(1, Math.min(40, Math.floor(parsedPitRank)))
+      : config.e1MaxPitRank;
+
     const parsedFundingVeto = Number(e1AdverseFundingVetoBps);
     const clampedFundingVeto = Number.isFinite(parsedFundingVeto)
       ? parsedFundingVeto <= 0
@@ -128,6 +141,8 @@ export function SafetySettingsTab({
       breadthMode,
       riskPct: clampedRisk,
       s4bEnabled,
+      s4bAllowLong,
+      e1MaxPitRank: clampedPitRank,
       s4bRiskPct: clampedS4bRisk,
       inverseVolEnabled,
       cppiMode,
@@ -465,7 +480,7 @@ export function SafetySettingsTab({
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
               <span>E1 Risiko %</span>
-              <InfoTip text={`Default 0.75% pro Trade (erlaubtes Maximum: ${config.maxRiskPct.toFixed(1)}%).`} />
+              <InfoTip text={`Default 0.5% pro Trade (H3_EQUAL_RISK, erlaubtes Maximum: ${config.maxRiskPct.toFixed(1)}%).`} />
             </label>
             <input
               type="number"
@@ -484,7 +499,7 @@ export function SafetySettingsTab({
           <div className={!s4bEnabled ? 'opacity-60' : ''}>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
               <span>S4B Risiko %</span>
-              <InfoTip text={`Default 0.75% pro Trade für 00:00 UTC Rebalance (Maximum: ${config.maxRiskPct.toFixed(1)}%).`} />
+              <InfoTip text={`Default 0.5% pro Trade für 00:00 UTC Rebalance (H3_EQUAL_RISK, Maximum: ${config.maxRiskPct.toFixed(1)}%).`} />
             </label>
             <input
               type="number"
@@ -497,6 +512,56 @@ export function SafetySettingsTab({
                 setIsDirty(true);
               }}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-violet-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {/* H3_EQUAL_RISK Universe & Direction Controls */}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className={!s4bEnabled ? 'opacity-60' : ''}>
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <span>S4B Long-Richtung</span>
+              <InfoTip text="Default: Aus (SHORT-only gemäß K=1/H3). Long-Leg war in beiden 48M-Eras negativ." />
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {([false, true] as const).map((allowed) => (
+                <button
+                  key={String(allowed)}
+                  type="button"
+                  onClick={() => {
+                    setS4bAllowLong(allowed);
+                    setIsDirty(true);
+                  }}
+                  className={`rounded-lg border px-2.5 py-2 font-mono text-[11px] font-semibold transition ${
+                    s4bAllowLong === allowed
+                      ? !allowed
+                        ? 'border-sky-500 bg-sky-500/20 text-sky-200'
+                        : 'border-amber-500 bg-amber-500/20 text-amber-200'
+                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
+                  }`}
+                >
+                  {allowed ? 'LONG + SHORT' : 'SHORT-only (H3)'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <span>E1 PIT-Liquidity Top-N</span>
+              <InfoTip text="Default: 15 (nur Top-15 nach kausalem 30d-Median-USDT-Turnover; 0 = alle 40 Coins). Fail-Closed bei <36/40 validen 1D-Serien." />
+            </label>
+            <input
+              type="number"
+              min="0"
+              max="40"
+              step="1"
+              value={e1MaxPitRank}
+              onChange={(e) => {
+                setE1MaxPitRank(e.target.value);
+                setIsDirty(true);
+              }}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
             />
           </div>
         </div>

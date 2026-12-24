@@ -7,11 +7,7 @@ import type {
   ApiRadarResponse,
   ApiScanResponse,
   ApiStateResponse,
-  BreadthMode,
   BybitEnvironment,
-  ChandelierMode,
-  CppiMode,
-  EntryOrderType,
   ExecutionMode,
   RadarUserDecision,
   RuntimeConfig,
@@ -19,13 +15,8 @@ import type {
   SleeveId,
 } from '../../shared/types.ts';
 import {
-  clampAdverseFundingVetoBps,
-  clampHtfAdxThreshold,
-  clampHtfSuperTrendFactor,
-  clampRiskPct,
-  clampS4bMaxSlPct,
   isLiveExecutionPermitted,
-  normalizeCppiMode,
+  mergeRuntimeConfigOverrides,
 } from '../config/runtimeConfig.ts';
 import { APEX_V7_UNIVERSE, BYBIT_BTC_ANCHOR_SYMBOL, normalizeBybitSymbol } from '../../shared/universe.ts';
 import type { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
@@ -788,10 +779,8 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const current = deps.getConfig();
     const body = (req.body ?? {}) as ApiConfigUpdateRequest;
 
-    const nextMode: ExecutionMode =
-      body.executionMode === 'AUTO_LIVE' || body.executionMode === 'SHADOW'
-        ? body.executionMode
-        : current.executionMode;
+    const merged = mergeRuntimeConfigOverrides(current, body);
+    const nextMode: ExecutionMode = merged.executionMode;
 
     if (nextMode === 'AUTO_LIVE' && !current.liveExecutionPermitted && !isLiveExecutionPermitted()) {
       const resp: ApiConfigResponse = {
@@ -803,52 +792,6 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       res.status(403).json(resp);
       return;
     }
-
-    const nextEntryOrderType: EntryOrderType =
-      body.entryOrderType === 'IOC_LIMIT' || body.entryOrderType === 'POST_ONLY'
-        ? body.entryOrderType
-        : current.entryOrderType;
-
-    const nextChandelierMode: ChandelierMode =
-      body.chandelierMode === 'BAR_1H_MARK' || body.chandelierMode === 'BYBIT_LASTPRICE_TICK'
-        ? body.chandelierMode
-        : current.chandelierMode;
-
-    const nextBreadth: BreadthMode =
-      body.breadthMode === 'ALL40_40PCT' || body.breadthMode === 'MAJ10_50PCT'
-        ? body.breadthMode
-        : current.breadthMode;
-
-    const nextRiskPct =
-      typeof body.riskPct === 'number'
-        ? clampRiskPct(body.riskPct, current.maxRiskPct)
-        : current.riskPct;
-
-    const nextS4bEnabled =
-      typeof body.s4bEnabled === 'boolean' ? body.s4bEnabled : current.s4bEnabled;
-
-    const nextS4bRiskPct =
-      typeof body.s4bRiskPct === 'number'
-        ? clampRiskPct(body.s4bRiskPct, current.maxRiskPct)
-        : current.s4bRiskPct;
-
-    const nextInverseVolEnabled =
-      typeof body.inverseVolEnabled === 'boolean'
-        ? body.inverseVolEnabled
-        : current.inverseVolEnabled;
-
-    const nextCppiMode: CppiMode =
-      body.cppiMode !== undefined ? normalizeCppiMode(body.cppiMode) : current.cppiMode;
-
-    const nextE1AdverseFundingVetoBps =
-      typeof body.e1AdverseFundingVetoBps === 'number'
-        ? clampAdverseFundingVetoBps(body.e1AdverseFundingVetoBps)
-        : current.e1AdverseFundingVetoBps;
-
-    const nextS4bMaxSlPct =
-      typeof body.s4bMaxSlPct === 'number'
-        ? clampS4bMaxSlPct(body.s4bMaxSlPct)
-        : current.s4bMaxSlPct;
 
     if (nextMode === 'AUTO_LIVE' && current.executionMode !== 'AUTO_LIVE') {
       try {
@@ -913,28 +856,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       }
     }
 
-    const nextConfig: RuntimeConfig = {
-      ...current,
-      executionMode: nextMode,
-      entryOrderType: nextEntryOrderType,
-      chandelierMode: nextChandelierMode,
-      breadthMode: nextBreadth,
-      riskPct: nextRiskPct,
-      s4bEnabled: nextS4bEnabled,
-      s4bRiskPct: nextS4bRiskPct,
-      inverseVolEnabled: nextInverseVolEnabled,
-      cppiMode: nextCppiMode,
-      e1AdverseFundingVetoBps: nextE1AdverseFundingVetoBps,
-      s4bMaxSlPct: nextS4bMaxSlPct,
-      htfSuperTrendFactor:
-        typeof body.htfSuperTrendFactor === 'number'
-          ? clampHtfSuperTrendFactor(body.htfSuperTrendFactor)
-          : current.htfSuperTrendFactor,
-      htfAdxThreshold:
-        typeof body.htfAdxThreshold === 'number'
-          ? clampHtfAdxThreshold(body.htfAdxThreshold)
-          : current.htfAdxThreshold,
-    };
+    const nextConfig: RuntimeConfig = merged;
 
     deps.setConfig(nextConfig);
     deps.store.saveRuntimeConfigOverrides({
@@ -944,6 +866,8 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       breadthMode: nextConfig.breadthMode,
       riskPct: nextConfig.riskPct,
       s4bEnabled: nextConfig.s4bEnabled,
+      s4bAllowLong: nextConfig.s4bAllowLong,
+      e1MaxPitRank: nextConfig.e1MaxPitRank,
       s4bRiskPct: nextConfig.s4bRiskPct,
       inverseVolEnabled: nextConfig.inverseVolEnabled,
       cppiMode: nextConfig.cppiMode,

@@ -253,6 +253,7 @@ test('T1 (S4B_XSEC Sensor + GUARD-2 Rule #2): fires only at 00:00 UTC, ranks 40 
     bars4hBySymbol,
     breadth: makeSyntheticBreadth({ timestampMs: targetEntryTsMs, all40BullShare: 0.7 }),
     targetBarOpenTimeMs: alignedBarOpenMs,
+    options: { allowLong: true },
   });
   assert.equal(bullOnlySignals.length, 2);
   assert.deepEqual(
@@ -291,12 +292,13 @@ test('T1 (S4B_XSEC Sensor + GUARD-2 Rule #2): fires only at 00:00 UTC, ranks 40 
     assert.equal(sig.htfTrend, 'BEAR');
   }
 
-  // 4. Neutral overlap [0.45, 0.55] emits BOTH Top-2 LONG and Bottom-2 SHORT
+  // 4. Neutral overlap [0.45, 0.55] emits BOTH Top-2 LONG and Bottom-2 SHORT (with explicit allowLong: true)
   const dualSignals = scanXsecLeaderV7({
     bars1hBySymbol,
     bars4hBySymbol,
     breadth: makeSyntheticBreadth({ timestampMs: targetEntryTsMs, all40BullShare: 0.5 }),
     targetBarOpenTimeMs: alignedBarOpenMs,
+    options: { allowLong: true },
   });
   assert.equal(dualSignals.length, 4);
   assert.deepEqual(
@@ -319,6 +321,7 @@ test('T1 (S4B_XSEC Sensor + GUARD-2 Rule #2): fires only at 00:00 UTC, ranks 40 
       all40TotalCount: 31,
     }),
     targetBarOpenTimeMs: alignedBarOpenMs,
+    options: { allowLong: true },
   });
   assert.deepEqual(lowBreadthQuorum, [], 'Must reject when breadth quorum < 32');
 
@@ -333,6 +336,7 @@ test('T1 (S4B_XSEC Sensor + GUARD-2 Rule #2): fires only at 00:00 UTC, ranks 40 
       all40TotalCount: 40,
     }),
     targetBarOpenTimeMs: alignedBarOpenMs,
+    options: { allowLong: true },
   });
   assert.deepEqual(lowScoredQuorum, [], 'Must reject when scored symbols < 32');
 
@@ -354,7 +358,7 @@ test('T1 (S4B_XSEC Sensor + GUARD-2 Rule #2): fires only at 00:00 UTC, ranks 40 
     bars4hBySymbol: wideSlBars4h,
     breadth: makeSyntheticBreadth({ timestampMs: targetEntryTsMs, all40BullShare: 0.7 }),
     targetBarOpenTimeMs: alignedBarOpenMs,
-    options: { s4bMaxSlPct: 4.5, includeRejected: true },
+    options: { s4bMaxSlPct: 4.5, includeRejected: true, allowLong: true },
   });
   const btcGuarded = guardedSignals.find((s) => s.symbol === APEX_V7_UNIVERSE[0]);
   assert.ok(btcGuarded, 'High-vol leader must rank in Top-2 to test GUARD-2 Rule #2');
@@ -370,7 +374,7 @@ test('T1 (S4B_XSEC Sensor + GUARD-2 Rule #2): fires only at 00:00 UTC, ranks 40 
     bars4hBySymbol: wideSlBars4h,
     breadth: makeSyntheticBreadth({ timestampMs: targetEntryTsMs, all40BullShare: 0.7 }),
     targetBarOpenTimeMs: alignedBarOpenMs,
-    options: { s4bMaxSlPct: 0, includeRejected: true },
+    options: { s4bMaxSlPct: 0, includeRejected: true, allowLong: true },
   });
   const btcUnguarded = unguardedSignals.find((s) => s.symbol === APEX_V7_UNIVERSE[0]);
   assert.ok(btcUnguarded);
@@ -420,6 +424,7 @@ test('T1 (S4B_XSEC Sensor + GUARD-2 Rule #2): fires only at 00:00 UTC, ranks 40 
     bars4hBySymbol: mutated4h,
     breadth: makeSyntheticBreadth({ timestampMs: targetEntryTsMs, all40BullShare: 0.5 }),
     targetBarOpenTimeMs: alignedBarOpenMs,
+    options: { allowLong: true },
   });
   assert.deepEqual(afterMutation, dualSignals, 'Future 1h/4h bars must NEVER alter S4B output!');
 });
@@ -736,6 +741,8 @@ test('T3 (GUARD-2 Rule #1 Adverse Funding Veto): unit thresholds, DigitalTwin fu
     liveExecutionPermitted: true,
     bybitEnvironment: 'DEMO',
     s4bEnabled: true,
+    s4bAllowLong: true,
+    e1MaxPitRank: 0,
     e1AdverseFundingVetoBps: 2.0,
     s4bMaxSlPct: 4.5,
   };
@@ -1714,6 +1721,8 @@ test('T6 (Full-Stack Dual-Sleeve Replay): 40-symbol multi-day replay with E1 + S
       riskPct: 0.75,
       s4bRiskPct: 0.75,
       s4bEnabled: true,
+      s4bAllowLong: true,
+      e1MaxPitRank: 0,
       maxOpenSlots: 5,
       maxSameDir: 3,
       e1MaxSlots: 3,
