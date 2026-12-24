@@ -1,0 +1,2040 @@
+{
+  "schema_version": "2.0.0",
+  "schemaVersion": 2,
+  "K": 2,
+  "updated_at": "2026-12-23T19:14:49.370Z",
+  "baseline_ref": "artifacts/trial_register.json",
+  "k_eff_accounting": {
+    "k_eff_legacy_v71_estimate": [
+      20,
+      40
+    ],
+    "k_eff_phase3_budget_max": 3,
+    "k_eff_phase3_consumed": 2,
+    "screening_log_policy": "append_only_never_delete_failed_trials"
+  },
+  "entry_schema": [
+    "trial_id",
+    "k_index",
+    "sleeve",
+    "created_at",
+    "is_neighbor_check",
+    "preset",
+    "parameter_delta",
+    "hypothesis",
+    "status",
+    "metrics",
+    "dsr",
+    "holdout_unlocked",
+    "spec_sha256",
+    "results",
+    "diagnostics"
+  ],
+  "trials": [
+    {
+      "trial_id": "K0_BASELINE_P1_H1_H2_H3_700",
+      "k_index": 0,
+      "sleeve": "PORTFOLIO_DUAL_SLEEVE",
+      "created_at": "2026-12-18T00:00:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {},
+      "hypothesis": "Frozen Fall-C Ticket 2 48M PIT truth-engine baseline (E1_PURE + S4B_XSEC LONG & SHORT, P1_H1_H2_H3_700).",
+      "status": "BASELINE",
+      "metrics": {
+        "source": "docs/research/fallc_ticket2_briefing.md",
+        "s4b_long_note": "n=292, Era1=-22.6R, Era2=-20.1R, Gross=-19.01R, Net=-42.73R, PF=0.76 (no-killswitch diagnostic)",
+        "s4b_short_note": "n=641, Era1=+23.0R, Era2=+39.9R, Gross=+118.91R, Net=+62.84R, PF=1.19 (no-killswitch diagnostic)"
+      },
+      "dsr": null
+    },
+    {
+      "trial_id": "K1_S4B_SHORT_ONLY",
+      "alias": "FALLC_K1_BASELINE",
+      "k_index": 1,
+      "sleeve": "S4B_XSEC",
+      "created_at": "2026-12-21T09:52:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "s4bAllowLong": false
+      },
+      "hypothesis": "Disabling S4B_XSEC LONG entries (0 new numeric parameters, no curve-fitting) removes the structurally losing leg observed identically in both Eras of K=0 (Era 1: -22.6R, Era 2: -20.1R, Net -42.73R, PF 0.76), improving Era-1/Era-2 stability and reducing drawdowns under the active 25% SAFE-04 kill-switch.",
+      "status": "COMPLETED",
+      "metrics": {
+        "source": "docs/research/fallc_trial_k1_report.json",
+        "run_id": "fallc_trial_k1",
+        "generated_at_iso": "2026-12-21T12:23:28.769Z",
+        "vip0_final_eq_usd": 1184.3593,
+        "vip0_max_dd_pct": 20.1015,
+        "vip0_wallet_db_drift_usd": 0.0004,
+        "oracle_violations": 0,
+        "max_4way_err": 2.8421709430404007e-13,
+        "era1_pf": 1.0659,
+        "era2_pf": 1.1993,
+        "hac_t": 1.4053,
+        "sharpe_ann": 0.7522,
+        "psr_pct": 94.452,
+        "dsr": 0.9445,
+        "boot_ci95": [
+          -0.0201,
+          0.1577
+        ],
+        "cluster_t_48h": 1.384,
+        "kill_switch_vip0": {
+          "triggered": false
+        },
+        "kill_switch_c1_stress": {
+          "triggered": false
+        },
+        "kill_switch_c2_stress": {
+          "triggered": true,
+          "tsMs": 1749008100000,
+          "iso": "2025-06-04T03:35:00.000Z",
+          "closedTradesAtTrigger": 832,
+          "equityUsd": 621.2804,
+          "peakEquityUsd": 828.9585,
+          "drawdownPct": 25.0529
+        },
+        "four_way_r": {
+          "C1_VIP0_BASE": {
+            "n": 1375,
+            "gross": 198.6454,
+            "fee_slip": -105.9593,
+            "funding": -0.8373,
+            "net": 91.8488,
+            "avg_net": 0.0668,
+            "pf": 1.1325,
+            "max_dd_pct": 20.1015,
+            "max_err": 2.8421709430404007e-13
+          },
+          "C1_VIP0_STRESS": {
+            "n": 1374,
+            "gross": 198.3109,
+            "fee_slip": -132.5208,
+            "funding": -0.8598,
+            "net": 64.9303,
+            "avg_net": 0.0473,
+            "pf": 1.0917,
+            "max_dd_pct": 23.2515,
+            "max_err": 2.1316282072803006e-13
+          },
+          "C2_POST_CASCADE": {
+            "n": 834,
+            "gross": 91.1062,
+            "fee_slip": -106.0951,
+            "funding": 0.8754,
+            "net": -14.1136,
+            "avg_net": -0.0169,
+            "pf": 0.9686,
+            "max_dd_pct": 25.5628,
+            "max_err": 6.039613253960852e-14
+          }
+        },
+        "g1_to_g5": {
+          "G1_SIGNIFICANCE": "FAIL",
+          "G2_REGIME_24M": "FAIL",
+          "G3_DUAL_SLEEVE": "FAIL",
+          "G4_MARGIN": "FAIL",
+          "G5_TAIL_RISK_1Y": "PENDING_LOCAL_MC",
+          "passedCount": 0,
+          "evaluatedCount": 4
+        }
+      },
+      "dsr": 0.9445
+    },
+    {
+      "trial_id": "K2_E1_TOP15_LIQUIDITY",
+      "alias": "FALLC_K2_E1_TOP15",
+      "k_index": 2,
+      "sleeve": "E1_PURE",
+      "created_at": "2026-12-21T13:00:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "s4bAllowLong": false,
+        "e1MaxPitRank": 15
+      },
+      "hypothesis": "Restricting E1_PURE entries to the monthly causal PIT Top-15 most liquid symbols (e1MaxPitRank: 15, cumulative on K=1 s4bAllowLong: false; S4B_SHORT unchanged on full universe) eliminates 440 fee-intensive zero-edge altcoin trades (PIT Rank 16+: Era 1 +2.53R Gross/-13.83R Net, Era 2 +0.21R Gross/-13.84R Net, total -27.67R Net and -30.82R C1 fees), lifting portfolio Sharpe/DSR, stabilizing Era 1, and preventing SAFE-04 25% kill-switch under C2_POST_CASCADE (40 bps Alts).",
+      "status": "COMPLETED",
+      "metrics": {
+        "source": "docs/research/fallc_k2_native_audit.json",
+        "supplementary_source": "docs/research/fallc_trial_k2_report.json",
+        "run_id": "fallc_k2_native_audit",
+        "generated_at_iso": "2026-12-22T08:30:58.592Z",
+        "C1_VIP0_BASE": {
+          "initialEquityUsd": 700,
+          "finalEquityUsd": 1387.4825,
+          "replayIntrabarMaxDdPct": 18.3615,
+          "dailyCloseMaxDdPct": 18.0191,
+          "walletDbDriftUsd": 0.0005,
+          "oracleViolations": 0,
+          "killSwitchEvent": null,
+          "fourWayR": {
+            "tradeCount": 1152,
+            "gross_price_R": 218.31683360050428,
+            "fee_slippage_R": -91.11163071421701,
+            "funding_R": -1.3826682578495135,
+            "net_true_R": 125.82253462843785,
+            "avgNetTrueR": 0.10922095019829675,
+            "profitFactorNetR": 1.2149290950671319,
+            "winRatePct": 38.02083333333333,
+            "maxConservationErr": 9.947598300641403e-14
+          },
+          "g5_primary_b5": {
+            "blockSize": 5,
+            "iterations": 10000,
+            "horizonDays": 365,
+            "seed": 42,
+            "probDd25Pct": 6.72,
+            "probScaledDd25Pct": 7.56,
+            "g5Status": "PASS",
+            "ddP50Pct": 14.2521,
+            "ddP95Pct": 26.3249,
+            "ddP99Pct": 32.208,
+            "retP05Pct": -14.5922,
+            "retP50Pct": 17.4447,
+            "retP95Pct": 66.219
+          }
+        },
+        "C2_POST_CASCADE": {
+          "initialEquityUsd": 700,
+          "finalEquityUsd": 936.4147,
+          "replayIntrabarMaxDdPct": 21.1996,
+          "dailyCloseMaxDdPct": 20.7679,
+          "walletDbDriftUsd": 0.0004,
+          "oracleViolations": 0,
+          "killSwitchEvent": null,
+          "fourWayR": {
+            "tradeCount": 1151,
+            "gross_price_R": 216.9917280615692,
+            "fee_slippage_R": -149.11576178084857,
+            "funding_R": -1.3889304690174866,
+            "net_true_R": 66.4870358117033,
+            "avgNetTrueR": 0.057764583676545,
+            "profitFactorNetR": 1.1067688873554715,
+            "winRatePct": 37.27193744569939,
+            "maxConservationErr": 1.4210854715202004e-13
+          },
+          "g5_primary_b5": {
+            "blockSize": 5,
+            "iterations": 10000,
+            "horizonDays": 365,
+            "seed": 42,
+            "probDd25Pct": 16,
+            "probScaledDd25Pct": 17.34,
+            "g5Status": "FAIL",
+            "ddP50Pct": 17.0248,
+            "ddP95Pct": 30.9574,
+            "ddP99Pct": 37.2188,
+            "retP05Pct": -22.5061,
+            "retP50Pct": 6.5,
+            "retP95Pct": 50.8797
+          }
+        },
+        "era1_pf": 1.1461,
+        "era2_pf": 1.285,
+        "hac_t": 1.7812,
+        "sharpe_ann": 0.9552,
+        "psr_pct": 98.0391,
+        "dsr": 0.9333,
+        "boot_ci95": [
+          0.0082,
+          0.2121
+        ],
+        "cluster_t_48h": 1.9608
+      },
+      "dsr": 0.9333
+    },
+    {
+      "trial_id": "P0A_K2_H3_RISK_PARITY_BASELINE",
+      "k_index": null,
+      "phase": "PHASE3_BASELINE",
+      "sleeve": "PORTFOLIO_DUAL_SLEEVE",
+      "created_at": "2026-12-23T08:48:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "s4bAllowLong": false,
+        "e1MaxPitRank": 15,
+        "riskParity": "H3"
+      },
+      "hypothesis": "Phase 3 reference baseline (K=2 H3 Risk-Parity) for daily return correlation (<= 0.25) and portfolio combination Sharpe-Lift (>= +0.20) evaluation against S2-A and S2-B.",
+      "status": "COMPLETED",
+      "metrics": {
+        "source": "artifacts/phase0a/p0a_h3_summary.json",
+        "generated_at_iso": "2026-12-23T15:56:03.773Z",
+        "primary_700": {
+          "C1_VIP0_BASE": {
+            "variant": "H3_EQUAL_RISK_700",
+            "preset": "C1_VIP0_BASE",
+            "initial_equity_usd": 700,
+            "e1_risk_pct": 0.005,
+            "s4b_risk_pct": 0.005,
+            "n_trades": 1152,
+            "final_eq_usd": 1209.1416,
+            "gross_r": 218.3979,
+            "fee_slip_r": -91.1135,
+            "funding_r": -1.3823,
+            "net_portfolio_r": 115.5734,
+            "net_trade_r": 125.9022,
+            "avg_net_portfolio_r": 0.1003,
+            "pf": 1.2,
+            "sharpe_daily": 0.9975,
+            "hac_t": 1.851,
+            "max_dd_close_pct": 14.0531,
+            "max_dd_intrabar_pct": 14.4115,
+            "g5_mc_b5_pct": 0.91,
+            "g5_mc_b30_pct": 1.12,
+            "g5_mc_intrabar_pct": 1.12,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 3.552713678800501e-15,
+            "p5_1_max_watchdog_drift_usd": 0.0196,
+            "p5_1_watchdog_drift_gt_1e3_count": 9,
+            "p5_4_stale_symbol_exclusions": 1707,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 448,
+                "gross_r": 88.0908,
+                "fee_slip_r": -29.3689,
+                "funding_r": -1.1516,
+                "net_portfolio_r": 50.7156,
+                "net_trade_r": 57.5703,
+                "pf": 1.2456
+              },
+              "S4B_SHORT": {
+                "n_trades": 704,
+                "gross_r": 130.3071,
+                "fee_slip_r": -61.7446,
+                "funding_r": -0.2307,
+                "net_portfolio_r": 64.8579,
+                "net_trade_r": 68.3319,
+                "pf": 1.1747
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9596,
+                "fee_slip_r": -47.1802,
+                "funding_r": 0.3454,
+                "net_portfolio_r": 39.0119,
+                "net_trade_r": 43.1248,
+                "pf": 1.1334
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 582,
+                "gross_r": 128.4384,
+                "fee_slip_r": -43.9332,
+                "funding_r": -1.7277,
+                "net_portfolio_r": 76.5616,
+                "net_trade_r": 82.7774,
+                "pf": 1.2683
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1727,
+                "fee_slip_r": -43.5818,
+                "funding_r": 0.5763,
+                "net_portfolio_r": 17.4116,
+                "net_trade_r": 21.1673,
+                "pf": 1.0622
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 689,
+                "gross_r": 83.9612,
+                "fee_slip_r": -52.8786,
+                "funding_r": 0.6924,
+                "net_portfolio_r": 25.7592,
+                "net_trade_r": 31.775,
+                "pf": 1.0731
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "PASS",
+              "G4_MARGIN": "PASS",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 3
+            }
+          },
+          "C2_POST_CASCADE": {
+            "variant": "H3_EQUAL_RISK_700",
+            "preset": "C2_POST_CASCADE",
+            "initial_equity_usd": 700,
+            "e1_risk_pct": 0.005,
+            "s4b_risk_pct": 0.005,
+            "n_trades": 1151,
+            "final_eq_usd": 906.4023,
+            "gross_r": 216.992,
+            "fee_slip_r": -149.1162,
+            "funding_r": -1.3891,
+            "net_portfolio_r": 57.9177,
+            "net_trade_r": 66.4867,
+            "avg_net_portfolio_r": 0.0503,
+            "pf": 1.0945,
+            "sharpe_daily": 0.5101,
+            "hac_t": 0.9434,
+            "max_dd_close_pct": 15.2017,
+            "max_dd_intrabar_pct": 15.5641,
+            "g5_mc_b5_pct": 3.38,
+            "g5_mc_b30_pct": 3.77,
+            "g5_mc_intrabar_pct": 4.03,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 1.7763568394002505e-15,
+            "p5_1_max_watchdog_drift_usd": 0.015,
+            "p5_1_watchdog_drift_gt_1e3_count": 9,
+            "p5_4_stale_symbol_exclusions": 1707,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 448,
+                "gross_r": 87.3859,
+                "fee_slip_r": -47.0705,
+                "funding_r": -1.1523,
+                "net_portfolio_r": 32.8022,
+                "net_trade_r": 39.1631,
+                "pf": 1.1516
+              },
+              "S4B_SHORT": {
+                "n_trades": 703,
+                "gross_r": 129.6061,
+                "fee_slip_r": -102.0457,
+                "funding_r": -0.2368,
+                "net_portfolio_r": 25.1155,
+                "net_trade_r": 27.3236,
+                "pf": 1.0634
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9597,
+                "fee_slip_r": -77.2486,
+                "funding_r": 0.3442,
+                "net_portfolio_r": 8.582,
+                "net_trade_r": 13.0553,
+                "pf": 1.0276
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 581,
+                "gross_r": 127.0323,
+                "fee_slip_r": -71.8676,
+                "funding_r": -1.7333,
+                "net_portfolio_r": 49.3357,
+                "net_trade_r": 53.4313,
+                "pf": 1.1638
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1729,
+                "fee_slip_r": -71.3048,
+                "funding_r": 0.5751,
+                "net_portfolio_r": -10.7033,
+                "net_trade_r": -6.5568,
+                "pf": 0.9641
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 689,
+                "gross_r": 83.9613,
+                "fee_slip_r": -86.5959,
+                "funding_r": 0.6914,
+                "net_portfolio_r": -8.3085,
+                "net_trade_r": -1.9432,
+                "pf": 0.9778
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "FAIL",
+              "G4_MARGIN": "FAIL",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 1
+            }
+          }
+        },
+        "reference_1500": {
+          "C1_VIP0_BASE": {
+            "variant": "H3_EQUAL_RISK_1500",
+            "preset": "C1_VIP0_BASE",
+            "initial_equity_usd": 1500,
+            "e1_risk_pct": 0.005,
+            "s4b_risk_pct": 0.005,
+            "n_trades": 1153,
+            "final_eq_usd": 2627.8567,
+            "gross_r": 217.3169,
+            "fee_slip_r": -91.1298,
+            "funding_r": -1.3828,
+            "net_portfolio_r": 118.5018,
+            "net_trade_r": 124.8043,
+            "avg_net_portfolio_r": 0.1028,
+            "pf": 1.2034,
+            "sharpe_daily": 1.0123,
+            "hac_t": 1.881,
+            "max_dd_close_pct": 14.1981,
+            "max_dd_intrabar_pct": 14.557,
+            "g5_mc_b5_pct": 0.95,
+            "g5_mc_b30_pct": 1.13,
+            "g5_mc_intrabar_pct": 1.15,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 7.105427357601002e-15,
+            "p5_1_max_watchdog_drift_usd": 0.0425,
+            "p5_1_watchdog_drift_gt_1e3_count": 10,
+            "p5_4_stale_symbol_exclusions": 1707,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 449,
+                "gross_r": 87.0098,
+                "fee_slip_r": -29.385,
+                "funding_r": -1.1521,
+                "net_portfolio_r": 52.6249,
+                "net_trade_r": 56.4728,
+                "pf": 1.2502
+              },
+              "S4B_SHORT": {
+                "n_trades": 704,
+                "gross_r": 130.307,
+                "fee_slip_r": -61.7448,
+                "funding_r": -0.2308,
+                "net_portfolio_r": 65.8769,
+                "net_trade_r": 68.3315,
+                "pf": 1.1769
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9596,
+                "fee_slip_r": -47.1803,
+                "funding_r": 0.3455,
+                "net_portfolio_r": 39.6858,
+                "net_trade_r": 43.1247,
+                "pf": 1.135
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 583,
+                "gross_r": 127.3573,
+                "fee_slip_r": -43.9495,
+                "funding_r": -1.7283,
+                "net_portfolio_r": 78.8161,
+                "net_trade_r": 81.6796,
+                "pf": 1.2729
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1728,
+                "fee_slip_r": -43.5818,
+                "funding_r": 0.5764,
+                "net_portfolio_r": 18.0463,
+                "net_trade_r": 21.1673,
+                "pf": 1.0641
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 690,
+                "gross_r": 82.9612,
+                "fee_slip_r": -52.8971,
+                "funding_r": 0.692,
+                "net_portfolio_r": 27.0305,
+                "net_trade_r": 30.7561,
+                "pf": 1.0762
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "PASS",
+              "G4_MARGIN": "PASS",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 3
+            }
+          },
+          "C2_POST_CASCADE": {
+            "variant": "H3_EQUAL_RISK_1500",
+            "preset": "C2_POST_CASCADE",
+            "initial_equity_usd": 1500,
+            "e1_risk_pct": 0.005,
+            "s4b_risk_pct": 0.005,
+            "n_trades": 1153,
+            "final_eq_usd": 1980.3514,
+            "gross_r": 217.3172,
+            "fee_slip_r": -149.2087,
+            "funding_r": -1.3831,
+            "net_portfolio_r": 61.9251,
+            "net_trade_r": 66.7254,
+            "avg_net_portfolio_r": 0.0537,
+            "pf": 1.1001,
+            "sharpe_daily": 0.5392,
+            "hac_t": 0.9958,
+            "max_dd_close_pct": 15.3279,
+            "max_dd_intrabar_pct": 15.6894,
+            "g5_mc_b5_pct": 3.43,
+            "g5_mc_b30_pct": 3.86,
+            "g5_mc_intrabar_pct": 4.08,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 7.105427357601002e-15,
+            "p5_1_max_watchdog_drift_usd": 0.03286,
+            "p5_1_watchdog_drift_gt_1e3_count": 10,
+            "p5_4_stale_symbol_exclusions": 1707,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 449,
+                "gross_r": 87.01,
+                "fee_slip_r": -47.0463,
+                "funding_r": -1.1521,
+                "net_portfolio_r": 35.985,
+                "net_trade_r": 38.8115,
+                "pf": 1.1633
+              },
+              "S4B_SHORT": {
+                "n_trades": 704,
+                "gross_r": 130.3073,
+                "fee_slip_r": -102.1624,
+                "funding_r": -0.2309,
+                "net_portfolio_r": 25.9401,
+                "net_trade_r": 27.9139,
+                "pf": 1.0651
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9596,
+                "fee_slip_r": -77.2405,
+                "funding_r": 0.3453,
+                "net_portfolio_r": 10.2804,
+                "net_trade_r": 13.0644,
+                "pf": 1.0329
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 583,
+                "gross_r": 127.3576,
+                "fee_slip_r": -71.9682,
+                "funding_r": -1.7283,
+                "net_portfolio_r": 51.6447,
+                "net_trade_r": 53.661,
+                "pf": 1.1689
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1728,
+                "fee_slip_r": -71.2967,
+                "funding_r": 0.5762,
+                "net_portfolio_r": -9.0161,
+                "net_trade_r": -6.5478,
+                "pf": 0.9699
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 690,
+                "gross_r": 82.9613,
+                "fee_slip_r": -86.6113,
+                "funding_r": 0.6917,
+                "net_portfolio_r": -5.9435,
+                "net_trade_r": -2.9583,
+                "pf": 0.9842
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "FAIL",
+              "G4_MARGIN": "FAIL",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 1
+            }
+          }
+        },
+        "vol_parity_700": {
+          "C1_VIP0_BASE": {
+            "variant": "H3_VOL_PARITY_700",
+            "preset": "C1_VIP0_BASE",
+            "initial_equity_usd": 700,
+            "e1_risk_pct": 0.00593,
+            "s4b_risk_pct": 0.005,
+            "n_trades": 1152,
+            "final_eq_usd": 1262.089,
+            "gross_r": 218.3172,
+            "fee_slip_r": -91.1114,
+            "funding_r": -1.3823,
+            "net_portfolio_r": 115.561,
+            "net_trade_r": 125.8234,
+            "avg_net_portfolio_r": 0.1003,
+            "pf": 1.2001,
+            "sharpe_daily": 1.0137,
+            "hac_t": 1.8797,
+            "max_dd_close_pct": 14.9702,
+            "max_dd_intrabar_pct": 15.3893,
+            "g5_mc_b5_pct": 1.42,
+            "g5_mc_b30_pct": 1.72,
+            "g5_mc_intrabar_pct": 1.74,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 3.552713678800501e-15,
+            "p5_1_max_watchdog_drift_usd": 0.02026,
+            "p5_1_watchdog_drift_gt_1e3_count": 10,
+            "p5_4_stale_symbol_exclusions": 1707,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 448,
+                "gross_r": 88.0101,
+                "fee_slip_r": -29.3668,
+                "funding_r": -1.1515,
+                "net_portfolio_r": 50.5992,
+                "net_trade_r": 57.4918,
+                "pf": 1.2452
+              },
+              "S4B_SHORT": {
+                "n_trades": 704,
+                "gross_r": 130.3071,
+                "fee_slip_r": -61.7446,
+                "funding_r": -0.2309,
+                "net_portfolio_r": 64.9618,
+                "net_trade_r": 68.3316,
+                "pf": 1.175
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9595,
+                "fee_slip_r": -47.1802,
+                "funding_r": 0.3453,
+                "net_portfolio_r": 38.1883,
+                "net_trade_r": 43.1246,
+                "pf": 1.1308
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 582,
+                "gross_r": 128.3577,
+                "fee_slip_r": -43.9312,
+                "funding_r": -1.7276,
+                "net_portfolio_r": 77.3727,
+                "net_trade_r": 82.6989,
+                "pf": 1.271
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1728,
+                "fee_slip_r": -43.5817,
+                "funding_r": 0.5762,
+                "net_portfolio_r": 16.5599,
+                "net_trade_r": 21.1673,
+                "pf": 1.0592
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 689,
+                "gross_r": 83.9612,
+                "fee_slip_r": -52.8787,
+                "funding_r": 0.6924,
+                "net_portfolio_r": 25.333,
+                "net_trade_r": 31.7749,
+                "pf": 1.0721
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "PASS",
+              "G4_MARGIN": "PASS",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 3
+            }
+          },
+          "C2_POST_CASCADE": {
+            "variant": "H3_VOL_PARITY_700",
+            "preset": "C2_POST_CASCADE",
+            "initial_equity_usd": 700,
+            "e1_risk_pct": 0.00593,
+            "s4b_risk_pct": 0.005,
+            "n_trades": 1152,
+            "final_eq_usd": 932.8089,
+            "gross_r": 218.3979,
+            "fee_slip_r": -149.1913,
+            "funding_r": -1.3824,
+            "net_portfolio_r": 58.5255,
+            "net_trade_r": 67.8242,
+            "avg_net_portfolio_r": 0.0508,
+            "pf": 1.0955,
+            "sharpe_daily": 0.5342,
+            "hac_t": 0.9853,
+            "max_dd_close_pct": 16.2131,
+            "max_dd_intrabar_pct": 16.6359,
+            "g5_mc_b5_pct": 4.71,
+            "g5_mc_b30_pct": 5.24,
+            "g5_mc_intrabar_pct": 5.63,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 3.552713678800501e-15,
+            "p5_1_max_watchdog_drift_usd": 0.0155,
+            "p5_1_watchdog_drift_gt_1e3_count": 9,
+            "p5_4_stale_symbol_exclusions": 1707,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 448,
+                "gross_r": 88.091,
+                "fee_slip_r": -47.029,
+                "funding_r": -1.1515,
+                "net_portfolio_r": 32.1229,
+                "net_trade_r": 39.9106,
+                "pf": 1.148
+              },
+              "S4B_SHORT": {
+                "n_trades": 704,
+                "gross_r": 130.3069,
+                "fee_slip_r": -102.1623,
+                "funding_r": -0.2309,
+                "net_portfolio_r": 26.4026,
+                "net_trade_r": 27.9137,
+                "pf": 1.0667
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9595,
+                "fee_slip_r": -77.2405,
+                "funding_r": 0.3453,
+                "net_portfolio_r": 8.89,
+                "net_trade_r": 13.0642,
+                "pf": 1.0285
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 582,
+                "gross_r": 128.4384,
+                "fee_slip_r": -71.9508,
+                "funding_r": -1.7276,
+                "net_portfolio_r": 49.6356,
+                "net_trade_r": 54.76,
+                "pf": 1.1646
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1728,
+                "fee_slip_r": -71.2968,
+                "funding_r": 0.5762,
+                "net_portfolio_r": -10.3542,
+                "net_trade_r": -6.5477,
+                "pf": 0.9652
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 689,
+                "gross_r": 83.9613,
+                "fee_slip_r": -86.5879,
+                "funding_r": 0.6925,
+                "net_portfolio_r": -7.9285,
+                "net_trade_r": -1.9341,
+                "pf": 0.9788
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "FAIL",
+              "G4_MARGIN": "FAIL",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 1
+            }
+          }
+        },
+        "vol_parity_1500": {
+          "C1_VIP0_BASE": {
+            "variant": "H3_VOL_PARITY_1500",
+            "preset": "C1_VIP0_BASE",
+            "initial_equity_usd": 1500,
+            "e1_risk_pct": 0.00593,
+            "s4b_risk_pct": 0.005,
+            "n_trades": 1153,
+            "final_eq_usd": 2745.6573,
+            "gross_r": 217.3172,
+            "fee_slip_r": -91.1298,
+            "funding_r": -1.383,
+            "net_portfolio_r": 118.4371,
+            "net_trade_r": 124.8044,
+            "avg_net_portfolio_r": 0.1027,
+            "pf": 1.203,
+            "sharpe_daily": 1.025,
+            "hac_t": 1.9016,
+            "max_dd_close_pct": 15.2241,
+            "max_dd_intrabar_pct": 15.6428,
+            "g5_mc_b5_pct": 1.56,
+            "g5_mc_b30_pct": 1.8,
+            "g5_mc_intrabar_pct": 1.87,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 7.105427357601002e-15,
+            "p5_1_max_watchdog_drift_usd": 0.04402,
+            "p5_1_watchdog_drift_gt_1e3_count": 10,
+            "p5_4_stale_symbol_exclusions": 1707,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 449,
+                "gross_r": 87.01,
+                "fee_slip_r": -29.385,
+                "funding_r": -1.152,
+                "net_portfolio_r": 52.2145,
+                "net_trade_r": 56.4729,
+                "pf": 1.2476
+              },
+              "S4B_SHORT": {
+                "n_trades": 704,
+                "gross_r": 130.3072,
+                "fee_slip_r": -61.7448,
+                "funding_r": -0.2309,
+                "net_portfolio_r": 66.2225,
+                "net_trade_r": 68.3315,
+                "pf": 1.1778
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9598,
+                "fee_slip_r": -47.1803,
+                "funding_r": 0.3454,
+                "net_portfolio_r": 39.5067,
+                "net_trade_r": 43.1249,
+                "pf": 1.1344
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 583,
+                "gross_r": 127.3574,
+                "fee_slip_r": -43.9495,
+                "funding_r": -1.7284,
+                "net_portfolio_r": 78.9304,
+                "net_trade_r": 81.6795,
+                "pf": 1.2727
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1729,
+                "fee_slip_r": -43.5818,
+                "funding_r": 0.5763,
+                "net_portfolio_r": 17.9103,
+                "net_trade_r": 21.1675,
+                "pf": 1.0636
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 690,
+                "gross_r": 82.9614,
+                "fee_slip_r": -52.8971,
+                "funding_r": 0.6919,
+                "net_portfolio_r": 27.1492,
+                "net_trade_r": 30.7562,
+                "pf": 1.0765
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "PASS",
+              "G4_MARGIN": "PASS",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 3
+            }
+          },
+          "C2_POST_CASCADE": {
+            "variant": "H3_VOL_PARITY_1500",
+            "preset": "C2_POST_CASCADE",
+            "initial_equity_usd": 1500,
+            "e1_risk_pct": 0.00593,
+            "s4b_risk_pct": 0.005,
+            "n_trades": 1153,
+            "final_eq_usd": 2026.8777,
+            "gross_r": 217.3172,
+            "fee_slip_r": -149.2087,
+            "funding_r": -1.3829,
+            "net_portfolio_r": 60.8456,
+            "net_trade_r": 66.7256,
+            "avg_net_portfolio_r": 0.0528,
+            "pf": 1.0982,
+            "sharpe_daily": 0.5511,
+            "hac_t": 1.0167,
+            "max_dd_close_pct": 16.3949,
+            "max_dd_intrabar_pct": 16.8166,
+            "g5_mc_b5_pct": 4.93,
+            "g5_mc_b30_pct": 5.26,
+            "g5_mc_intrabar_pct": 5.78,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 7.105427357601002e-15,
+            "p5_1_max_watchdog_drift_usd": 0.03344,
+            "p5_1_watchdog_drift_gt_1e3_count": 10,
+            "p5_4_stale_symbol_exclusions": 1707,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 449,
+                "gross_r": 87.0098,
+                "fee_slip_r": -47.0463,
+                "funding_r": -1.1521,
+                "net_portfolio_r": 35.455,
+                "net_trade_r": 38.8114,
+                "pf": 1.1604
+              },
+              "S4B_SHORT": {
+                "n_trades": 704,
+                "gross_r": 130.3073,
+                "fee_slip_r": -102.1624,
+                "funding_r": -0.2308,
+                "net_portfolio_r": 25.3906,
+                "net_trade_r": 27.9141,
+                "pf": 1.0637
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9598,
+                "fee_slip_r": -77.2405,
+                "funding_r": 0.3454,
+                "net_portfolio_r": 10.0806,
+                "net_trade_r": 13.0647,
+                "pf": 1.0321
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 583,
+                "gross_r": 127.3574,
+                "fee_slip_r": -71.9682,
+                "funding_r": -1.7283,
+                "net_portfolio_r": 50.765,
+                "net_trade_r": 53.6609,
+                "pf": 1.1657
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1729,
+                "fee_slip_r": -71.2967,
+                "funding_r": 0.5764,
+                "net_portfolio_r": -9.1886,
+                "net_trade_r": -6.5475,
+                "pf": 0.9694
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 690,
+                "gross_r": 82.9614,
+                "fee_slip_r": -86.6114,
+                "funding_r": 0.692,
+                "net_portfolio_r": -6.2021,
+                "net_trade_r": -2.9579,
+                "pf": 0.9836
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "FAIL",
+              "G4_MARGIN": "FAIL",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 1
+            }
+          }
+        }
+      },
+      "dsr": null,
+      "holdout_unlocked": false,
+      "spec_sha256": "b632110d7e9046c9d80e12aef936d4f5955cda2237c9f43e6a9e90e263f69095",
+      "results": {
+        "control_parity": {
+          "C1_VIP0_BASE": {
+            "preset": "C1_VIP0_BASE",
+            "passed": true,
+            "refTrades": 1152,
+            "actualTrades": 1152,
+            "deltaTrades": 0,
+            "refNetR": 125.8225,
+            "actualNetR": 125.8225,
+            "deltaNetR": 0,
+            "refFinalEqUsd": 1387.4825,
+            "actualFinalEqUsd": 1387.4825,
+            "deltaFinalEqUsd": 0
+          },
+          "C2_POST_CASCADE": {
+            "preset": "C2_POST_CASCADE",
+            "passed": true,
+            "refTrades": 1151,
+            "actualTrades": 1151,
+            "deltaTrades": 0,
+            "refNetR": 66.487,
+            "actualNetR": 66.487,
+            "deltaNetR": 0,
+            "refFinalEqUsd": 936.4147,
+            "actualFinalEqUsd": 936.4147,
+            "deltaFinalEqUsd": 0
+          }
+        },
+        "primary_c1_700": {
+          "variant": "H3_EQUAL_RISK_700",
+          "preset": "C1_VIP0_BASE",
+          "initial_equity_usd": 700,
+          "e1_risk_pct": 0.005,
+          "s4b_risk_pct": 0.005,
+          "n_trades": 1152,
+          "final_eq_usd": 1209.1416,
+          "gross_r": 218.3979,
+          "fee_slip_r": -91.1135,
+          "funding_r": -1.3823,
+          "net_portfolio_r": 115.5734,
+          "net_trade_r": 125.9022,
+          "avg_net_portfolio_r": 0.1003,
+          "pf": 1.2,
+          "sharpe_daily": 0.9975,
+          "hac_t": 1.851,
+          "max_dd_close_pct": 14.0531,
+          "max_dd_intrabar_pct": 14.4115,
+          "g5_mc_b5_pct": 0.91,
+          "g5_mc_b30_pct": 1.12,
+          "g5_mc_intrabar_pct": 1.12,
+          "safe04_triggered": false,
+          "lot_reject_count": 0,
+          "delisted_exit_count": 65,
+          "p5_1_max_cashflow_drift_usd": 3.552713678800501e-15,
+          "p5_1_max_watchdog_drift_usd": 0.0196,
+          "p5_1_watchdog_drift_gt_1e3_count": 9,
+          "p5_4_stale_symbol_exclusions": 1707,
+          "oracle_violations": 0,
+          "sleeve_split": {
+            "E1_PURE": {
+              "n_trades": 448,
+              "gross_r": 88.0908,
+              "fee_slip_r": -29.3689,
+              "funding_r": -1.1516,
+              "net_portfolio_r": 50.7156,
+              "net_trade_r": 57.5703,
+              "pf": 1.2456
+            },
+            "S4B_SHORT": {
+              "n_trades": 704,
+              "gross_r": 130.3071,
+              "fee_slip_r": -61.7446,
+              "funding_r": -0.2307,
+              "net_portfolio_r": 64.8579,
+              "net_trade_r": 68.3319,
+              "pf": 1.1747
+            }
+          },
+          "era_split": {
+            "era1_le_2024_11_30": {
+              "n_trades": 570,
+              "gross_r": 89.9596,
+              "fee_slip_r": -47.1802,
+              "funding_r": 0.3454,
+              "net_portfolio_r": 39.0119,
+              "net_trade_r": 43.1248,
+              "pf": 1.1334
+            },
+            "era2_ge_2024_12_01": {
+              "n_trades": 582,
+              "gross_r": 128.4384,
+              "fee_slip_r": -43.9332,
+              "funding_r": -1.7277,
+              "net_portfolio_r": 76.5616,
+              "net_trade_r": 82.7774,
+              "pf": 1.2683
+            }
+          },
+          "drought_windows": {
+            "window_2023_01_01_to_2024_11_30": {
+              "n_trades": 537,
+              "gross_r": 64.1727,
+              "fee_slip_r": -43.5818,
+              "funding_r": 0.5763,
+              "net_portfolio_r": 17.4116,
+              "net_trade_r": 21.1673,
+              "pf": 1.0622
+            },
+            "window_2023_01_01_to_2025_06_30": {
+              "n_trades": 689,
+              "gross_r": 83.9612,
+              "fee_slip_r": -52.8786,
+              "funding_r": 0.6924,
+              "net_portfolio_r": 25.7592,
+              "net_trade_r": 31.775,
+              "pf": 1.0731
+            }
+          },
+          "gates": {
+            "G1_SIGNIFICANCE": "FAIL",
+            "G2_REGIME_24M": "FAIL",
+            "G3_DUAL_SLEEVE": "PASS",
+            "G4_MARGIN": "PASS",
+            "G5_TAIL_RISK_1Y": "PASS",
+            "passed_count": 3
+          }
+        },
+        "primary_c2_700": {
+          "variant": "H3_EQUAL_RISK_700",
+          "preset": "C2_POST_CASCADE",
+          "initial_equity_usd": 700,
+          "e1_risk_pct": 0.005,
+          "s4b_risk_pct": 0.005,
+          "n_trades": 1151,
+          "final_eq_usd": 906.4023,
+          "gross_r": 216.992,
+          "fee_slip_r": -149.1162,
+          "funding_r": -1.3891,
+          "net_portfolio_r": 57.9177,
+          "net_trade_r": 66.4867,
+          "avg_net_portfolio_r": 0.0503,
+          "pf": 1.0945,
+          "sharpe_daily": 0.5101,
+          "hac_t": 0.9434,
+          "max_dd_close_pct": 15.2017,
+          "max_dd_intrabar_pct": 15.5641,
+          "g5_mc_b5_pct": 3.38,
+          "g5_mc_b30_pct": 3.77,
+          "g5_mc_intrabar_pct": 4.03,
+          "safe04_triggered": false,
+          "lot_reject_count": 0,
+          "delisted_exit_count": 65,
+          "p5_1_max_cashflow_drift_usd": 1.7763568394002505e-15,
+          "p5_1_max_watchdog_drift_usd": 0.015,
+          "p5_1_watchdog_drift_gt_1e3_count": 9,
+          "p5_4_stale_symbol_exclusions": 1707,
+          "oracle_violations": 0,
+          "sleeve_split": {
+            "E1_PURE": {
+              "n_trades": 448,
+              "gross_r": 87.3859,
+              "fee_slip_r": -47.0705,
+              "funding_r": -1.1523,
+              "net_portfolio_r": 32.8022,
+              "net_trade_r": 39.1631,
+              "pf": 1.1516
+            },
+            "S4B_SHORT": {
+              "n_trades": 703,
+              "gross_r": 129.6061,
+              "fee_slip_r": -102.0457,
+              "funding_r": -0.2368,
+              "net_portfolio_r": 25.1155,
+              "net_trade_r": 27.3236,
+              "pf": 1.0634
+            }
+          },
+          "era_split": {
+            "era1_le_2024_11_30": {
+              "n_trades": 570,
+              "gross_r": 89.9597,
+              "fee_slip_r": -77.2486,
+              "funding_r": 0.3442,
+              "net_portfolio_r": 8.582,
+              "net_trade_r": 13.0553,
+              "pf": 1.0276
+            },
+            "era2_ge_2024_12_01": {
+              "n_trades": 581,
+              "gross_r": 127.0323,
+              "fee_slip_r": -71.8676,
+              "funding_r": -1.7333,
+              "net_portfolio_r": 49.3357,
+              "net_trade_r": 53.4313,
+              "pf": 1.1638
+            }
+          },
+          "drought_windows": {
+            "window_2023_01_01_to_2024_11_30": {
+              "n_trades": 537,
+              "gross_r": 64.1729,
+              "fee_slip_r": -71.3048,
+              "funding_r": 0.5751,
+              "net_portfolio_r": -10.7033,
+              "net_trade_r": -6.5568,
+              "pf": 0.9641
+            },
+            "window_2023_01_01_to_2025_06_30": {
+              "n_trades": 689,
+              "gross_r": 83.9613,
+              "fee_slip_r": -86.5959,
+              "funding_r": 0.6914,
+              "net_portfolio_r": -8.3085,
+              "net_trade_r": -1.9432,
+              "pf": 0.9778
+            }
+          },
+          "gates": {
+            "G1_SIGNIFICANCE": "FAIL",
+            "G2_REGIME_24M": "FAIL",
+            "G3_DUAL_SLEEVE": "FAIL",
+            "G4_MARGIN": "FAIL",
+            "G5_TAIL_RISK_1Y": "PASS",
+            "passed_count": 1
+          }
+        },
+        "primary_c1_1500": {
+          "variant": "H3_EQUAL_RISK_1500",
+          "preset": "C1_VIP0_BASE",
+          "initial_equity_usd": 1500,
+          "e1_risk_pct": 0.005,
+          "s4b_risk_pct": 0.005,
+          "n_trades": 1153,
+          "final_eq_usd": 2627.8567,
+          "gross_r": 217.3169,
+          "fee_slip_r": -91.1298,
+          "funding_r": -1.3828,
+          "net_portfolio_r": 118.5018,
+          "net_trade_r": 124.8043,
+          "avg_net_portfolio_r": 0.1028,
+          "pf": 1.2034,
+          "sharpe_daily": 1.0123,
+          "hac_t": 1.881,
+          "max_dd_close_pct": 14.1981,
+          "max_dd_intrabar_pct": 14.557,
+          "g5_mc_b5_pct": 0.95,
+          "g5_mc_b30_pct": 1.13,
+          "g5_mc_intrabar_pct": 1.15,
+          "safe04_triggered": false,
+          "lot_reject_count": 0,
+          "delisted_exit_count": 65,
+          "p5_1_max_cashflow_drift_usd": 7.105427357601002e-15,
+          "p5_1_max_watchdog_drift_usd": 0.0425,
+          "p5_1_watchdog_drift_gt_1e3_count": 10,
+          "p5_4_stale_symbol_exclusions": 1707,
+          "oracle_violations": 0,
+          "sleeve_split": {
+            "E1_PURE": {
+              "n_trades": 449,
+              "gross_r": 87.0098,
+              "fee_slip_r": -29.385,
+              "funding_r": -1.1521,
+              "net_portfolio_r": 52.6249,
+              "net_trade_r": 56.4728,
+              "pf": 1.2502
+            },
+            "S4B_SHORT": {
+              "n_trades": 704,
+              "gross_r": 130.307,
+              "fee_slip_r": -61.7448,
+              "funding_r": -0.2308,
+              "net_portfolio_r": 65.8769,
+              "net_trade_r": 68.3315,
+              "pf": 1.1769
+            }
+          },
+          "era_split": {
+            "era1_le_2024_11_30": {
+              "n_trades": 570,
+              "gross_r": 89.9596,
+              "fee_slip_r": -47.1803,
+              "funding_r": 0.3455,
+              "net_portfolio_r": 39.6858,
+              "net_trade_r": 43.1247,
+              "pf": 1.135
+            },
+            "era2_ge_2024_12_01": {
+              "n_trades": 583,
+              "gross_r": 127.3573,
+              "fee_slip_r": -43.9495,
+              "funding_r": -1.7283,
+              "net_portfolio_r": 78.8161,
+              "net_trade_r": 81.6796,
+              "pf": 1.2729
+            }
+          },
+          "drought_windows": {
+            "window_2023_01_01_to_2024_11_30": {
+              "n_trades": 537,
+              "gross_r": 64.1728,
+              "fee_slip_r": -43.5818,
+              "funding_r": 0.5764,
+              "net_portfolio_r": 18.0463,
+              "net_trade_r": 21.1673,
+              "pf": 1.0641
+            },
+            "window_2023_01_01_to_2025_06_30": {
+              "n_trades": 690,
+              "gross_r": 82.9612,
+              "fee_slip_r": -52.8971,
+              "funding_r": 0.692,
+              "net_portfolio_r": 27.0305,
+              "net_trade_r": 30.7561,
+              "pf": 1.0762
+            }
+          },
+          "gates": {
+            "G1_SIGNIFICANCE": "FAIL",
+            "G2_REGIME_24M": "FAIL",
+            "G3_DUAL_SLEEVE": "PASS",
+            "G4_MARGIN": "PASS",
+            "G5_TAIL_RISK_1Y": "PASS",
+            "passed_count": 3
+          }
+        },
+        "primary_c2_1500": {
+          "variant": "H3_EQUAL_RISK_1500",
+          "preset": "C2_POST_CASCADE",
+          "initial_equity_usd": 1500,
+          "e1_risk_pct": 0.005,
+          "s4b_risk_pct": 0.005,
+          "n_trades": 1153,
+          "final_eq_usd": 1980.3514,
+          "gross_r": 217.3172,
+          "fee_slip_r": -149.2087,
+          "funding_r": -1.3831,
+          "net_portfolio_r": 61.9251,
+          "net_trade_r": 66.7254,
+          "avg_net_portfolio_r": 0.0537,
+          "pf": 1.1001,
+          "sharpe_daily": 0.5392,
+          "hac_t": 0.9958,
+          "max_dd_close_pct": 15.3279,
+          "max_dd_intrabar_pct": 15.6894,
+          "g5_mc_b5_pct": 3.43,
+          "g5_mc_b30_pct": 3.86,
+          "g5_mc_intrabar_pct": 4.08,
+          "safe04_triggered": false,
+          "lot_reject_count": 0,
+          "delisted_exit_count": 65,
+          "p5_1_max_cashflow_drift_usd": 7.105427357601002e-15,
+          "p5_1_max_watchdog_drift_usd": 0.03286,
+          "p5_1_watchdog_drift_gt_1e3_count": 10,
+          "p5_4_stale_symbol_exclusions": 1707,
+          "oracle_violations": 0,
+          "sleeve_split": {
+            "E1_PURE": {
+              "n_trades": 449,
+              "gross_r": 87.01,
+              "fee_slip_r": -47.0463,
+              "funding_r": -1.1521,
+              "net_portfolio_r": 35.985,
+              "net_trade_r": 38.8115,
+              "pf": 1.1633
+            },
+            "S4B_SHORT": {
+              "n_trades": 704,
+              "gross_r": 130.3073,
+              "fee_slip_r": -102.1624,
+              "funding_r": -0.2309,
+              "net_portfolio_r": 25.9401,
+              "net_trade_r": 27.9139,
+              "pf": 1.0651
+            }
+          },
+          "era_split": {
+            "era1_le_2024_11_30": {
+              "n_trades": 570,
+              "gross_r": 89.9596,
+              "fee_slip_r": -77.2405,
+              "funding_r": 0.3453,
+              "net_portfolio_r": 10.2804,
+              "net_trade_r": 13.0644,
+              "pf": 1.0329
+            },
+            "era2_ge_2024_12_01": {
+              "n_trades": 583,
+              "gross_r": 127.3576,
+              "fee_slip_r": -71.9682,
+              "funding_r": -1.7283,
+              "net_portfolio_r": 51.6447,
+              "net_trade_r": 53.661,
+              "pf": 1.1689
+            }
+          },
+          "drought_windows": {
+            "window_2023_01_01_to_2024_11_30": {
+              "n_trades": 537,
+              "gross_r": 64.1728,
+              "fee_slip_r": -71.2967,
+              "funding_r": 0.5762,
+              "net_portfolio_r": -9.0161,
+              "net_trade_r": -6.5478,
+              "pf": 0.9699
+            },
+            "window_2023_01_01_to_2025_06_30": {
+              "n_trades": 690,
+              "gross_r": 82.9613,
+              "fee_slip_r": -86.6113,
+              "funding_r": 0.6917,
+              "net_portfolio_r": -5.9435,
+              "net_trade_r": -2.9583,
+              "pf": 0.9842
+            }
+          },
+          "gates": {
+            "G1_SIGNIFICANCE": "FAIL",
+            "G2_REGIME_24M": "FAIL",
+            "G3_DUAL_SLEEVE": "FAIL",
+            "G4_MARGIN": "FAIL",
+            "G5_TAIL_RISK_1Y": "PASS",
+            "passed_count": 1
+          }
+        }
+      },
+      "diagnostics": {
+        "legacy_control_700": {
+          "C1_VIP0_BASE": {
+            "variant": "LEGACY_CONTROL_700",
+            "preset": "C1_VIP0_BASE",
+            "initial_equity_usd": 700,
+            "e1_risk_pct": 0.005,
+            "s4b_risk_pct": 0.0075,
+            "n_trades": 1152,
+            "final_eq_usd": 1387.4825,
+            "gross_r": 218.3168,
+            "fee_slip_r": -91.1116,
+            "funding_r": -1.3827,
+            "net_portfolio_r": 115.8845,
+            "net_trade_r": 125.8225,
+            "avg_net_portfolio_r": 0.1006,
+            "pf": 1.2,
+            "sharpe_daily": 0.9552,
+            "hac_t": 1.7812,
+            "max_dd_close_pct": 18.0191,
+            "max_dd_intrabar_pct": 18.3615,
+            "g5_mc_b5_pct": 6.72,
+            "g5_mc_b30_pct": 6.59,
+            "g5_mc_intrabar_pct": 7.56,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 7.105427357601002e-15,
+            "p5_1_max_watchdog_drift_usd": 0.03278,
+            "p5_1_watchdog_drift_gt_1e3_count": 9,
+            "p5_4_stale_symbol_exclusions": 0,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 448,
+                "gross_r": 88.0098,
+                "fee_slip_r": -29.3668,
+                "funding_r": -1.1516,
+                "net_portfolio_r": 50.9525,
+                "net_trade_r": 57.4914,
+                "pf": 1.2464
+              },
+              "S4B_SHORT": {
+                "n_trades": 704,
+                "gross_r": 130.3071,
+                "fee_slip_r": -61.7449,
+                "funding_r": -0.2311,
+                "net_portfolio_r": 64.932,
+                "net_trade_r": 68.3311,
+                "pf": 1.1743
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9596,
+                "fee_slip_r": -47.1805,
+                "funding_r": 0.3452,
+                "net_portfolio_r": 38.1714,
+                "net_trade_r": 43.1243,
+                "pf": 1.1304
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 582,
+                "gross_r": 128.3572,
+                "fee_slip_r": -43.9312,
+                "funding_r": -1.7278,
+                "net_portfolio_r": 77.7131,
+                "net_trade_r": 82.6982,
+                "pf": 1.2711
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1729,
+                "fee_slip_r": -43.5819,
+                "funding_r": 0.5761,
+                "net_portfolio_r": 16.668,
+                "net_trade_r": 21.1671,
+                "pf": 1.0594
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 689,
+                "gross_r": 83.9613,
+                "fee_slip_r": -52.8788,
+                "funding_r": 0.6923,
+                "net_portfolio_r": 25.4912,
+                "net_trade_r": 31.7748,
+                "pf": 1.0723
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "PASS",
+              "G4_MARGIN": "PASS",
+              "G5_TAIL_RISK_1Y": "PASS",
+              "passed_count": 3
+            }
+          },
+          "C2_POST_CASCADE": {
+            "variant": "LEGACY_CONTROL_700",
+            "preset": "C2_POST_CASCADE",
+            "initial_equity_usd": 700,
+            "e1_risk_pct": 0.005,
+            "s4b_risk_pct": 0.0075,
+            "n_trades": 1151,
+            "final_eq_usd": 936.4147,
+            "gross_r": 216.9917,
+            "fee_slip_r": -149.1158,
+            "funding_r": -1.389,
+            "net_portfolio_r": 57.296,
+            "net_trade_r": 66.487,
+            "avg_net_portfolio_r": 0.0498,
+            "pf": 1.0932,
+            "sharpe_daily": 0.4629,
+            "hac_t": 0.8608,
+            "max_dd_close_pct": 20.7679,
+            "max_dd_intrabar_pct": 21.1996,
+            "g5_mc_b5_pct": 16,
+            "g5_mc_b30_pct": 15.44,
+            "g5_mc_intrabar_pct": 17.34,
+            "safe04_triggered": false,
+            "lot_reject_count": 0,
+            "delisted_exit_count": 65,
+            "p5_1_max_cashflow_drift_usd": 7.105427357601002e-15,
+            "p5_1_max_watchdog_drift_usd": 0.02286,
+            "p5_1_watchdog_drift_gt_1e3_count": 9,
+            "p5_4_stale_symbol_exclusions": 0,
+            "oracle_violations": 0,
+            "sleeve_split": {
+              "E1_PURE": {
+                "n_trades": 448,
+                "gross_r": 87.3857,
+                "fee_slip_r": -47.0703,
+                "funding_r": -1.1521,
+                "net_portfolio_r": 32.5633,
+                "net_trade_r": 39.1633,
+                "pf": 1.1503
+              },
+              "S4B_SHORT": {
+                "n_trades": 703,
+                "gross_r": 129.606,
+                "fee_slip_r": -102.0454,
+                "funding_r": -0.2368,
+                "net_portfolio_r": 24.7327,
+                "net_trade_r": 27.3238,
+                "pf": 1.0621
+              }
+            },
+            "era_split": {
+              "era1_le_2024_11_30": {
+                "n_trades": 570,
+                "gross_r": 89.9595,
+                "fee_slip_r": -77.2483,
+                "funding_r": 0.3443,
+                "net_portfolio_r": 8.9561,
+                "net_trade_r": 13.0556,
+                "pf": 1.0287
+              },
+              "era2_ge_2024_12_01": {
+                "n_trades": 581,
+                "gross_r": 127.0322,
+                "fee_slip_r": -71.8675,
+                "funding_r": -1.7332,
+                "net_portfolio_r": 48.3398,
+                "net_trade_r": 53.4315,
+                "pf": 1.1595
+              }
+            },
+            "drought_windows": {
+              "window_2023_01_01_to_2024_11_30": {
+                "n_trades": 537,
+                "gross_r": 64.1727,
+                "fee_slip_r": -71.3045,
+                "funding_r": 0.5752,
+                "net_portfolio_r": -10.2039,
+                "net_trade_r": -6.5566,
+                "pf": 0.9658
+              },
+              "window_2023_01_01_to_2025_06_30": {
+                "n_trades": 689,
+                "gross_r": 83.9611,
+                "fee_slip_r": -86.5956,
+                "funding_r": 0.6914,
+                "net_portfolio_r": -8.0626,
+                "net_trade_r": -1.9431,
+                "pf": 0.9785
+              }
+            },
+            "gates": {
+              "G1_SIGNIFICANCE": "FAIL",
+              "G2_REGIME_24M": "FAIL",
+              "G3_DUAL_SLEEVE": "FAIL",
+              "G4_MARGIN": "FAIL",
+              "G5_TAIL_RISK_1Y": "FAIL",
+              "passed_count": 0
+            }
+          }
+        },
+        "p5_guards_enforced": [
+          "P5.1_TRUE_USD_CONSERVATION",
+          "P5.3_DELISTING_LABEL",
+          "P5.4_PIT_RECENCY_AND_CANDLE_FRESHNESS",
+          "H3_EXPLICIT_SLEEVE_RISK"
+        ]
+      }
+    },
+    {
+      "trial_id": "S2A_DONCHIAN20_LONG_V1",
+      "k_index": null,
+      "phase": "PHASE3_DISCOVERY",
+      "sleeve": "S2A_DONCHIAN20_LONG",
+      "created_at": "2026-12-23T08:48:00Z",
+      "is_neighbor_check": false,
+      "preset": "T1_VIP0_BASE",
+      "parameter_delta": {
+        "direction": "LONG",
+        "pitMaxRank": 15,
+        "donchianEntryDays": 20,
+        "donchianExitDays": 10,
+        "atrPeriodDays": 14,
+        "slAtrMultiple": 2.5,
+        "slDistPctBounds": [
+          0.025,
+          0.18
+        ],
+        "riskPct": 0.005,
+        "maxConcurrent": 3
+      },
+      "hypothesis": "Pre-registered daily 20-day Donchian breakout long sleeve on causal PIT Top-15 linear perpetuals with 1h worst-case hardware stop (2.5x Wilder ATR-14D) and 10-day Donchian low exit, designed as a low-correlation trend diversifier to P0A_K2_H3.",
+      "status": "HOLDOUT_FAILED_NO_GO",
+      "metrics": null,
+      "dsr": null,
+      "holdout_unlocked": true,
+      "spec_sha256": "b632110d7e9046c9d80e12aef936d4f5955cda2237c9f43e6a9e90e263f69095",
+      "results": {
+        "verdict": "NO_GO_STANDALONE_HOLDOUT_FAIL",
+        "discovery_source": "artifacts/phase3/phase3_discovery_summary.json",
+        "holdout_source": "artifacts/phase3_holdout/phase3_discovery_summary.json",
+        "discovery_gates_1500": {
+          "n_trades_ge_40": true,
+          "t1_net_r_gt_0_and_pf_ge_120": true,
+          "t2_net_r_gt_0_and_pf_ge_105": true,
+          "extop3_t1_net_r_gt_0_and_pf_ge_105": true,
+          "p0a_corr_le_025": true,
+          "p0a_combo_sharpe_lift_and_dd": true,
+          "all_evaluated_passed": true
+        },
+        "pure_oos_holdout_2024_12_to_2026_11_1500": {
+          "T1_VIP0_BASE_OPEN": {
+            "n_trades": 45,
+            "net_portfolio_r": -6.75,
+            "pf": 0.636,
+            "ex_top3_net_r": -12.31,
+            "ex_top3_pf": 0.336,
+            "sharpe_daily": -0.649,
+            "hac_t": -0.943,
+            "max_dd_close_pct": 7.75,
+            "p0a_corr": -0.0759,
+            "combo_sharpe_lift": -0.262
+          },
+          "T2_STRESS_CASCADE_OPEN": {
+            "n_trades": 45,
+            "net_portfolio_r": -7.08,
+            "pf": 0.623,
+            "ex_top3_net_r": -12.63,
+            "ex_top3_pf": 0.327,
+            "sharpe_daily": -0.667,
+            "hac_t": -0.968,
+            "max_dd_close_pct": 7.88,
+            "p0a_corr": -0.0786,
+            "combo_sharpe_lift": -0.253
+          }
+        },
+        "seamless_48m_1500": {
+          "T1_VIP0_BASE_OPEN": {
+            "strategy_id": "S2A_DONCHIAN20_LONG_V1",
+            "cost_preset": "T1_VIP0_BASE",
+            "entry_fill_mode": "OPEN",
+            "initial_equity_usd": 1500,
+            "n_trades": 92,
+            "final_eq_usd": 1798.6627,
+            "gross_r": 48.0039,
+            "fee_slip_r": -1.3365,
+            "funding_r": -7.5194,
+            "net_portfolio_r": 39.148,
+            "net_trade_r": 39.5397,
+            "avg_net_portfolio_r": 0.4255,
+            "pf": 2.0724,
+            "sharpe_daily": 0.6397,
+            "hac_t": 1.1959,
+            "max_dd_close_pct": 8.3659,
+            "max_dd_intrabar_pct": 8.9136,
+            "g5_mc_b5_pct": 0,
+            "g5_mc_b30_pct": 0,
+            "g5_mc_b5_scaled_pct": 0,
+            "g5_mc_b30_scaled_pct": 0,
+            "safe04_triggered": false,
+            "safe04_trigger_ts_ms": null,
+            "lot_reject_count": 10,
+            "reject_counts": {
+              "REJECT_MISSING_PIT_RANK": 20176,
+              "REJECT_MAX_SLOTS": 29,
+              "REJECT_SL_BOUNDS": 67,
+              "REJECT_LOT_RISK_UNDERFILL": 9,
+              "REJECT_INVALID_1D_BAR": 18,
+              "REJECT_LOT_MIN_QTY": 1
+            },
+            "max_conservation_err_usd": 1.4210854715202004e-14,
+            "exTop3": {
+              "n_trades": 89,
+              "net_portfolio_r": 4.3345,
+              "pf": 1.1187
+            },
+            "p0a_comparison": {
+              "daily_correlation": -0.0531,
+              "overlap_days": 1461,
+              "netted_conflict_count": 204,
+              "combo_window_start": "2023-01-01",
+              "combo_window_end": "2024-11-30",
+              "p0a_sharpe_daily": 0.3382,
+              "combo_sharpe_daily": 1.0538,
+              "sharpe_lift": 0.7156,
+              "p0a_max_dd_pct": 14.1981,
+              "combo_max_dd_pct": 14.1649
+            },
+            "sparsity_rejected": false
+          },
+          "T2_STRESS_CASCADE_OPEN": {
+            "strategy_id": "S2A_DONCHIAN20_LONG_V1",
+            "cost_preset": "T2_STRESS_CASCADE",
+            "entry_fill_mode": "OPEN",
+            "initial_equity_usd": 1500,
+            "n_trades": 92,
+            "final_eq_usd": 1792.442,
+            "gross_r": 48.1339,
+            "fee_slip_r": -2.1597,
+            "funding_r": -7.5234,
+            "net_portfolio_r": 38.4508,
+            "net_trade_r": 38.7343,
+            "avg_net_portfolio_r": 0.4179,
+            "pf": 2.0405,
+            "sharpe_daily": 0.628,
+            "hac_t": 1.1733,
+            "max_dd_close_pct": 8.4263,
+            "max_dd_intrabar_pct": 8.9757,
+            "g5_mc_b5_pct": 0,
+            "g5_mc_b30_pct": 0,
+            "g5_mc_b5_scaled_pct": 0,
+            "g5_mc_b30_scaled_pct": 0,
+            "safe04_triggered": false,
+            "safe04_trigger_ts_ms": null,
+            "lot_reject_count": 10,
+            "reject_counts": {
+              "REJECT_MISSING_PIT_RANK": 20176,
+              "REJECT_MAX_SLOTS": 29,
+              "REJECT_SL_BOUNDS": 67,
+              "REJECT_LOT_RISK_UNDERFILL": 9,
+              "REJECT_INVALID_1D_BAR": 18,
+              "REJECT_LOT_MIN_QTY": 1
+            },
+            "max_conservation_err_usd": 1.4210854715202004e-14,
+            "exTop3": {
+              "n_trades": 89,
+              "net_portfolio_r": 3.6678,
+              "pf": 1.0993
+            },
+            "p0a_comparison": {
+              "daily_correlation": -0.0548,
+              "overlap_days": 1461,
+              "netted_conflict_count": 204,
+              "combo_window_start": "2023-01-01",
+              "combo_window_end": "2024-11-30",
+              "p0a_sharpe_daily": -0.1298,
+              "combo_sharpe_daily": 0.6468,
+              "sharpe_lift": 0.7765,
+              "p0a_max_dd_pct": 15.3279,
+              "combo_max_dd_pct": 15.7732
+            },
+            "sparsity_rejected": false
+          }
+        },
+        "recorded_at_iso": "2026-12-23T19:14:49.370Z"
+      },
+      "diagnostics": null
+    },
+    {
+      "trial_id": "S2B_NEGFUND_SQUEEZE_V1",
+      "k_index": null,
+      "phase": "PHASE3_DISCOVERY",
+      "sleeve": "S2B_NEGFUND_SQUEEZE",
+      "created_at": "2026-12-23T08:48:00Z",
+      "is_neighbor_check": false,
+      "preset": "T1_VIP0_BASE",
+      "parameter_delta": {
+        "direction": "LONG",
+        "pitMaxRank": 30,
+        "cumFund24hMax": -0.001,
+        "breakoutLookbackHours": 12,
+        "exitLowLookbackHours": 6,
+        "depegLookbackHours": 72,
+        "depegMinRatio": 0.6,
+        "emaHours": 24,
+        "slAtrMultiple": 1,
+        "slDistPctBounds": [
+          0.025,
+          0.12
+        ],
+        "minHoldHoursForFundExit": 12,
+        "timeStopHours": 168,
+        "reentryCooldownHours": 24,
+        "riskPct": 0.005,
+        "maxConcurrent": 3
+      },
+      "hypothesis": "Pre-registered 1h negative-funding short-squeeze long sleeve on causal PIT Top-30 linear perpetuals requiring cumFund24h <= -10bp, lastFundingRate < 0, 12h high + 24h EMA breakout, anti-depeg guard (>= 0.60 of 72h high), 1x ATR-14D hardware stop, funding-normalization exit after 12h, and 168h time-stop.",
+      "status": "REJECTED_DISCOVERY",
+      "metrics": null,
+      "dsr": null,
+      "holdout_unlocked": false,
+      "spec_sha256": "b632110d7e9046c9d80e12aef936d4f5955cda2237c9f43e6a9e90e263f69095",
+      "results": {
+        "verdict": "REJECTED_DISCOVERY_EXTOP3_FAIL",
+        "discovery_source": "artifacts/phase3/phase3_discovery_summary.json",
+        "discovery_gates_1500": {
+          "n_trades_ge_40": true,
+          "t1_net_r_gt_0_and_pf_ge_120": true,
+          "t2_net_r_gt_0_and_pf_ge_105": true,
+          "extop3_t1_net_r_gt_0_and_pf_ge_105": false,
+          "p0a_corr_le_025": true,
+          "p0a_combo_sharpe_lift_and_dd": true,
+          "all_evaluated_passed": false
+        },
+        "discovery_1500": {
+          "T1_VIP0_BASE_OPEN": {
+            "strategy_id": "S2B_NEGFUND_SQUEEZE_V1",
+            "cost_preset": "T1_VIP0_BASE",
+            "entry_fill_mode": "OPEN",
+            "initial_equity_usd": 1500,
+            "n_trades": 130,
+            "final_eq_usd": 1683.1087,
+            "gross_r": 19.7486,
+            "fee_slip_r": -4.3039,
+            "funding_r": 9.036,
+            "net_portfolio_r": 24.4807,
+            "net_trade_r": 24.4628,
+            "avg_net_portfolio_r": 0.1883,
+            "pf": 1.3927,
+            "sharpe_daily": 0.9309,
+            "hac_t": 1.0884,
+            "max_dd_close_pct": 6.7437,
+            "max_dd_intrabar_pct": 8.0146,
+            "g5_mc_b5_pct": 0,
+            "g5_mc_b30_pct": 0,
+            "g5_mc_b5_scaled_pct": 0,
+            "g5_mc_b30_scaled_pct": 0,
+            "safe04_triggered": false,
+            "safe04_trigger_ts_ms": null,
+            "lot_reject_count": 0,
+            "reject_counts": {
+              "REJECT_MISSING_PIT_RANK": 80113,
+              "REJECT_REENTRY_COOLDOWN": 2996,
+              "REJECT_SL_BOUNDS": 30,
+              "REJECT_MAX_SLOTS": 3
+            },
+            "max_conservation_err_usd": 7.105427357601002e-15,
+            "exTop3": {
+              "n_trades": 127,
+              "net_portfolio_r": 1.3182,
+              "pf": 1.0211
+            },
+            "p0a_comparison": {
+              "daily_correlation": -0.0708,
+              "overlap_days": 731,
+              "netted_conflict_count": 18,
+              "combo_window_start": "2023-01-01",
+              "combo_window_end": "2024-11-30",
+              "p0a_sharpe_daily": 0.3382,
+              "combo_sharpe_daily": 0.7015,
+              "sharpe_lift": 0.3633,
+              "p0a_max_dd_pct": 14.1981,
+              "combo_max_dd_pct": 16.1664
+            },
+            "sparsity_rejected": false
+          },
+          "T2_STRESS_CASCADE_OPEN": {
+            "strategy_id": "S2B_NEGFUND_SQUEEZE_V1",
+            "cost_preset": "T2_STRESS_CASCADE",
+            "entry_fill_mode": "OPEN",
+            "initial_equity_usd": 1500,
+            "n_trades": 130,
+            "final_eq_usd": 1657.9486,
+            "gross_r": 20.3284,
+            "fee_slip_r": -7.9032,
+            "funding_r": 9.0336,
+            "net_portfolio_r": 21.4588,
+            "net_trade_r": 21.4946,
+            "avg_net_portfolio_r": 0.1651,
+            "pf": 1.3349,
+            "sharpe_daily": 0.8121,
+            "hac_t": 0.9513,
+            "max_dd_close_pct": 7.0277,
+            "max_dd_intrabar_pct": 8.2967,
+            "g5_mc_b5_pct": 0,
+            "g5_mc_b30_pct": 0,
+            "g5_mc_b5_scaled_pct": 0,
+            "g5_mc_b30_scaled_pct": 0,
+            "safe04_triggered": false,
+            "safe04_trigger_ts_ms": null,
+            "lot_reject_count": 0,
+            "reject_counts": {
+              "REJECT_MISSING_PIT_RANK": 80113,
+              "REJECT_REENTRY_COOLDOWN": 2996,
+              "REJECT_SL_BOUNDS": 30,
+              "REJECT_MAX_SLOTS": 3
+            },
+            "max_conservation_err_usd": 1.4210854715202004e-14,
+            "exTop3": {
+              "n_trades": 127,
+              "net_portfolio_r": -1.5574,
+              "pf": 0.9757
+            },
+            "p0a_comparison": {
+              "daily_correlation": -0.0735,
+              "overlap_days": 731,
+              "netted_conflict_count": 18,
+              "combo_window_start": "2023-01-01",
+              "combo_window_end": "2024-11-30",
+              "p0a_sharpe_daily": -0.1298,
+              "combo_sharpe_daily": 0.2124,
+              "sharpe_lift": 0.3422,
+              "p0a_max_dd_pct": 15.3279,
+              "combo_max_dd_pct": 17.3494
+            },
+            "sparsity_rejected": false
+          }
+        },
+        "recorded_at_iso": "2026-12-23T19:14:49.370Z"
+      },
+      "diagnostics": null
+    }
+  ]
+}

@@ -4,20 +4,13 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import type {
-  ChandelierMode,
-  EntryOrderType,
   ExecutionMode,
   RuntimeConfig,
 } from './src/shared/types.ts';
 import {
-  clampAdverseFundingVetoBps,
-  clampHtfAdxThreshold,
-  clampHtfSuperTrendFactor,
-  clampRiskPct,
-  clampS4bMaxSlPct,
   isLiveExecutionPermitted,
   loadRuntimeConfigFromEnv,
-  normalizeCppiMode,
+  mergeRuntimeConfigOverrides,
   resolveBybitEnvironment,
 } from './src/server/config/runtimeConfig.ts';
 import { SqliteStoreV7 } from './src/server/db/sqliteStoreV7.ts';
@@ -66,70 +59,23 @@ export async function createApexV7Server(
   const store = new SqliteStoreV7(options.dbPath ?? env.SQLITE_DB_PATH ?? 'data/apex_v7.sqlite');
   const savedOverrides = store.getRuntimeConfigOverrides();
 
-  const mergedRequestedMode: ExecutionMode =
-    savedOverrides?.executionMode === 'AUTO_LIVE' || savedOverrides?.executionMode === 'SHADOW'
-      ? savedOverrides.executionMode
-      : envConfig.executionMode;
+  const merged = mergeRuntimeConfigOverrides(envConfig, savedOverrides);
   const effectiveMode: ExecutionMode =
-    mergedRequestedMode === 'AUTO_LIVE' && livePermitted ? 'AUTO_LIVE' : 'SHADOW';
+    merged.executionMode === 'AUTO_LIVE' && livePermitted ? 'AUTO_LIVE' : 'SHADOW';
 
-  if (mergedRequestedMode === 'AUTO_LIVE' && !livePermitted) {
+  if (merged.executionMode === 'AUTO_LIVE' && !livePermitted) {
     console.warn(
       '[Apex v7] Saved override requested AUTO_LIVE, but live execution is not permitted (requires NODE_ENV=production or ALLOW_DEV_LIVE_TRADING=true). Forcing SHADOW.'
     );
   }
 
-  const mergedEntryOrderType: EntryOrderType =
-    savedOverrides?.entryOrderType === 'IOC_LIMIT' || savedOverrides?.entryOrderType === 'POST_ONLY'
-      ? savedOverrides.entryOrderType
-      : envConfig.entryOrderType;
-  const mergedChandelierMode: ChandelierMode =
-    savedOverrides?.chandelierMode === 'BAR_1H_MARK' ||
-    savedOverrides?.chandelierMode === 'BYBIT_LASTPRICE_TICK'
-      ? savedOverrides.chandelierMode
-      : envConfig.chandelierMode;
-
   let runtimeConfig: RuntimeConfig = {
-    ...envConfig,
-    ...(savedOverrides ?? {}),
+    ...merged,
     executionMode: effectiveMode,
-    entryOrderType: mergedEntryOrderType,
-    chandelierMode: mergedChandelierMode,
     allowDevLiveTrading: envConfig.allowDevLiveTrading,
     liveExecutionPermitted: livePermitted,
     bybitEnvironment,
     bybitTestnet: bybitEnvironment === 'TESTNET',
-    riskPct: clampRiskPct(
-      savedOverrides?.riskPct ?? envConfig.riskPct,
-      envConfig.maxRiskPct
-    ),
-    s4bEnabled:
-      typeof savedOverrides?.s4bEnabled === 'boolean'
-        ? savedOverrides.s4bEnabled
-        : envConfig.s4bEnabled,
-    s4bRiskPct: clampRiskPct(
-      savedOverrides?.s4bRiskPct ?? envConfig.s4bRiskPct,
-      envConfig.maxRiskPct
-    ),
-    inverseVolEnabled:
-      typeof savedOverrides?.inverseVolEnabled === 'boolean'
-        ? savedOverrides.inverseVolEnabled
-        : envConfig.inverseVolEnabled,
-    cppiMode: savedOverrides?.cppiMode
-      ? normalizeCppiMode(savedOverrides.cppiMode)
-      : envConfig.cppiMode,
-    e1AdverseFundingVetoBps: clampAdverseFundingVetoBps(
-      savedOverrides?.e1AdverseFundingVetoBps ?? envConfig.e1AdverseFundingVetoBps
-    ),
-    s4bMaxSlPct: clampS4bMaxSlPct(
-      savedOverrides?.s4bMaxSlPct ?? envConfig.s4bMaxSlPct
-    ),
-    htfSuperTrendFactor: clampHtfSuperTrendFactor(
-      savedOverrides?.htfSuperTrendFactor ?? envConfig.htfSuperTrendFactor
-    ),
-    htfAdxThreshold: clampHtfAdxThreshold(
-      savedOverrides?.htfAdxThreshold ?? envConfig.htfAdxThreshold
-    ),
   };
 
   const getConfig = (): RuntimeConfig => runtimeConfig;
@@ -291,7 +237,7 @@ export async function createApexV7Server(
     return new Promise((resolve) => {
       httpServer = app.listen(port, '0.0.0.0', () => {
         console.log(
-          `[Apex v7.1] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, breadth=${runtimeConfig.breadthMode}, s4b=${runtimeConfig.s4bEnabled}, invVol=${runtimeConfig.inverseVolEnabled}, cppi=${runtimeConfig.cppiMode})`
+          `[Apex v7.2] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, breadth=${runtimeConfig.breadthMode}, s4b=${runtimeConfig.s4bEnabled}, s4bAllowLong=${runtimeConfig.s4bAllowLong}, e1MaxPitRank=${runtimeConfig.e1MaxPitRank}, chandelier=${runtimeConfig.chandelierMode}, risk=${runtimeConfig.riskPct}%/${runtimeConfig.s4bRiskPct}%, invVol=${runtimeConfig.inverseVolEnabled}, cppi=${runtimeConfig.cppiMode})`
         );
         resolve(httpServer as Server);
       });

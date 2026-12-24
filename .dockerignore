@@ -13,3 +13,8 @@ data/*.sqlite.tmp
 data/backups/
 backups/
 .DS_Store
+/artifacts
+/research
+/docs
+/tests
+/logs

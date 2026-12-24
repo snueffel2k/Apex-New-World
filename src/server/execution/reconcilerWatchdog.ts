@@ -774,6 +774,7 @@ export class ReconcilerWatchdog {
     matchedExchange: boolean;
     closedPnlFetchFailed: boolean;
     partialSettlementPending: boolean;
+    isSettleExit?: boolean;
     claimedOrderIds: string[];
   }> {
     const { pos, nowMs, fallbackExitPrice, envScope } = params;
@@ -824,11 +825,13 @@ export class ReconcilerWatchdog {
       let totalClosedPnl = 0;
       let totalFees = 0;
       let hasExplicitFees = false;
+      let isSettleExit = false;
       const claimedOrderIds: string[] = [];
 
       for (const rec of matching) {
         totalClosedPnl += rec.closedPnl;
         if (rec.orderId) claimedOrderIds.push(rec.orderId);
+        if (rec.execType === 'Settle') isSettleExit = true;
         const sz = rec.closedSize > 0 ? rec.closedSize : pos.qty;
         if (rec.avgExitPrice > 0) {
           totalClosedSize += sz;
@@ -872,6 +875,7 @@ export class ReconcilerWatchdog {
         matchedExchange: true,
         closedPnlFetchFailed,
         partialSettlementPending,
+        isSettleExit,
         claimedOrderIds,
       };
     }
@@ -1110,7 +1114,8 @@ export class ReconcilerWatchdog {
     nowMs: number,
     config: RuntimeConfig,
     options: ReconcileOnceOptions | undefined,
-    result: ReconcileCycleResult
+    result: ReconcileCycleResult,
+    stopOrders: readonly BybitOpenOrderItem[] = []
   ): Promise<string | null> {
     const posId = `pos_${order.orderLinkId}`;
     const alreadyOpen = this.store
@@ -1182,6 +1187,33 @@ export class ReconcilerWatchdog {
       tickerLastPrice = bbo?.lastPrice;
     }
 
+    // NEVER include TrailingProfit.triggerPrice in effectiveCurrentSl (it is an activation price above entry)!
+    const matchingTrailOrder = stopOrders.find(
+      (so) =>
+        normalizeBybitSymbol(so.symbol) === pos.symbol &&
+        so.stopOrderType === 'TrailingStop' &&
+        typeof so.triggerPrice === 'number' &&
+        Number.isFinite(so.triggerPrice) &&
+        so.triggerPrice > 0
+    );
+    const hasExchangeTrail =
+      livePos.trailingStop > 0 ||
+      stopOrders.some(
+        (so) =>
+          normalizeBybitSymbol(so.symbol) === pos.symbol &&
+          (so.stopOrderType === 'TrailingStop' || so.stopOrderType === 'TrailingProfit')
+      );
+    const slCandidates = [
+      livePos.stopLoss > 0 ? livePos.stopLoss : null,
+      matchingTrailOrder?.triggerPrice ?? null,
+    ].filter((v): v is number => v !== null && Number.isFinite(v) && v > 0);
+    const effectiveCurrentSl =
+      slCandidates.length > 0
+        ? pos.side === 'LONG'
+          ? Math.max(...slCandidates)
+          : Math.min(...slCandidates)
+        : null;
+
     const attach = await attachHardwareChandelier({
       client: this.client,
       symbol: pos.symbol,
@@ -1197,8 +1229,9 @@ export class ReconcilerWatchdog {
       activationPriceOverride: pos.activationPrice,
       chandelierMode: config.chandelierMode,
       closed1hExtremePrice: fillPrice,
-      currentSl: livePos.stopLoss > 0 ? livePos.stopLoss : null,
+      currentSl: effectiveCurrentSl,
       currentTrailingStop: livePos.trailingStop > 0 ? livePos.trailingStop : null,
+      forceDisarmTrailingStop: hasExchangeTrail,
       positionIdx: livePos.positionIdx,
     });
 
@@ -1783,7 +1816,8 @@ export class ReconcilerWatchdog {
               nowMs,
               config,
               options,
-              result
+              result,
+              stopOrders
             );
             if (adoptedPosId) {
               newlyFilledPositionIds.add(adoptedPosId);
@@ -1850,7 +1884,8 @@ export class ReconcilerWatchdog {
                   nowMs,
                   config,
                   options,
-                  result
+                  result,
+                  stopOrders
                 );
                 if (adoptedPosId) newlyFilledPositionIds.add(adoptedPosId);
                 return;
@@ -1895,7 +1930,8 @@ export class ReconcilerWatchdog {
                   nowMs,
                   config,
                   options,
-                  result
+                  result,
+                  stopOrders
                 );
                 if (adoptedPosId) {
                   newlyFilledPositionIds.add(adoptedPosId);
@@ -2093,6 +2129,8 @@ export class ReconcilerWatchdog {
               : Number((fillPrice * pos.qty * 0.0002 + exitPrice * pos.qty * 0.00055).toFixed(4));
             const realisedPnlUsd = Number(totalPnl.toFixed(4));
             const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
+            const isSettleExit = matchingClosedList.some((c) => c.execType === 'Settle');
+            const fastCloseReason = isSettleExit ? 'CONTRACT_DELISTED' : 'BYBIT_HARDWARE_EXIT';
             this.store.closePosition({
               id: posId,
               closedAtMs: lastUpdated,
@@ -2101,12 +2139,12 @@ export class ReconcilerWatchdog {
               feesUsd,
               fundingUsd,
               trueR,
-              closeReason: 'BYBIT_HARDWARE_EXIT',
+              closeReason: fastCloseReason,
               stopSlippageBps: computeStopSlippageBps(
                 pos.side,
                 order.slPrice,
                 exitPrice,
-                'BYBIT_HARDWARE_EXIT'
+                fastCloseReason
               ),
             });
             this.accountingMatchedCount++;
@@ -2320,7 +2358,9 @@ export class ReconcilerWatchdog {
             if (acct.matchedExchange) this.accountingMatchedCount++;
             else this.accountingFallbackCount++;
 
-            const closeReason = forcedState?.reason ?? 'BYBIT_HARDWARE_EXIT';
+            const closeReason = acct.isSettleExit
+              ? 'CONTRACT_DELISTED'
+              : (forcedState?.reason ?? 'BYBIT_HARDWARE_EXIT');
             const triggerStopRef = pos.lastActiveStopPrice ?? pos.slPrice;
             this.store.closePosition({
               id: pos.id,
@@ -2348,7 +2388,9 @@ export class ReconcilerWatchdog {
             this.pendingExitSinceByPos.delete(pos.id);
           }
 
-          // Track tightest active hardware/trailing stop price separately from slPrice (INV_01 parity)
+          // Track tightest active hardware/trailing stop price separately from slPrice (INV_01 / INV_04 parity).
+          // CRITICAL: matchingTrailOrder MUST match ONLY 'TrailingStop', NEVER 'TrailingProfit' (its triggerPrice
+          // is the activation price above entry, not a stop-loss!).
           const matchingTrailOrder = stopOrders.find(
             (so) =>
               normalizeBybitSymbol(so.symbol) === pos.symbol &&
@@ -2357,6 +2399,16 @@ export class ReconcilerWatchdog {
               Number.isFinite(so.triggerPrice) &&
               so.triggerPrice > 0
           );
+          const matchingTrailingProfitOrders = stopOrders.filter(
+            (so) =>
+              normalizeBybitSymbol(so.symbol) === pos.symbol &&
+              so.stopOrderType === 'TrailingProfit'
+          );
+          const hasExchangeTrail =
+            livePos.trailingStop > 0 ||
+            Boolean(matchingTrailOrder) ||
+            matchingTrailingProfitOrders.length > 0;
+
           const exchangeCandidates = [
             livePos.stopLoss > 0 ? livePos.stopLoss : null,
             matchingTrailOrder?.triggerPrice ?? null,
@@ -2376,6 +2428,21 @@ export class ReconcilerWatchdog {
               pos.lastActiveStopPrice = tightestExchangeStop;
             }
           }
+
+          // Effective current SL excludes TrailingProfit.triggerPrice (strictly from livePos.stopLoss, TrailingStop, lastActiveStopPrice).
+          const effectiveSlCandidates = [
+            livePos.stopLoss > 0 ? livePos.stopLoss : null,
+            matchingTrailOrder?.triggerPrice ?? null,
+            typeof pos.lastActiveStopPrice === 'number' && pos.lastActiveStopPrice > 0
+              ? pos.lastActiveStopPrice
+              : null,
+          ].filter((v): v is number => v !== null && Number.isFinite(v) && v > 0);
+          const effectiveCurrentSl =
+            effectiveSlCandidates.length > 0
+              ? pos.side === 'LONG'
+                ? Math.max(...effectiveSlCandidates)
+                : Math.min(...effectiveSlCandidates)
+              : null;
 
           // 1. Hardware Stop Self-Heal & BAR_1H_MARK Closed-1h-Bar Chandelier Ratchet / Immediate Breach Exit
           if (!newlyFilledPositionIds.has(pos.id)) {
@@ -2418,12 +2485,13 @@ export class ReconcilerWatchdog {
               );
               bar1hTickSize = resolveTickSize(bar1hSpec, pos.entryPrice);
               const roundedCandidateSl = roundToTick(candidateChandelierSl, bar1hTickSize);
-              // [P2-LF-05] Close 0.5*tickSize rounding dead-zone: only advance when rounded SL strictly improves livePos.stopLoss
+              const refExistingSl = effectiveCurrentSl ?? livePos.stopLoss;
+              // [P2-LF-05] Close 0.5*tickSize rounding dead-zone: only advance when rounded SL strictly improves refExistingSl
               bar1hRatchetAdvancesSl =
-                livePos.stopLoss <= 0 ||
+                refExistingSl <= 0 ||
                 (pos.side === 'LONG'
-                  ? roundedCandidateSl >= livePos.stopLoss + bar1hTickSize * 0.5
-                  : roundedCandidateSl <= livePos.stopLoss - bar1hTickSize * 0.5);
+                  ? roundedCandidateSl >= refExistingSl + bar1hTickSize * 0.5
+                  : roundedCandidateSl <= refExistingSl - bar1hTickSize * 0.5);
             }
 
             const needsBar1hSync =
@@ -2431,7 +2499,7 @@ export class ReconcilerWatchdog {
               (activeForcedChandelier ||
                 !pos.hardwareStopVerified ||
                 livePos.stopLoss <= 0 ||
-                livePos.trailingStop > 0 ||
+                hasExchangeTrail ||
                 bar1hRatchetAdvancesSl);
 
             if (needsTickHeal || needsBar1hSync) {
@@ -2440,16 +2508,36 @@ export class ReconcilerWatchdog {
                 (await this.engine.resolveInstrumentSpec(pos.symbol, options.instrumentOverrides));
               const tickSize = bar1hTickSize > 0 ? bar1hTickSize : resolveTickSize(spec, pos.entryPrice);
 
-              // CRITICAL: If a 1h candle pumped past activation and pulled back >1.4R BEFORE closing,
-              // `livePos.markPrice` is ALREADY past `candidateChandelierSl` (so Bybit /trading-stop cannot place a resting SL).
-              // Execute immediate reduceOnly Market close (with flat-verification + retry loop on partial fills)!
+              // Compute effective target SL strictly from (effectiveCurrentSl, candidateChandelierSl when activated).
+              // NEVER contains TrailingProfit.triggerPrice!
+              const targetSlCandidates = [
+                effectiveCurrentSl,
+                chandelierActivated ? candidateChandelierSl : null,
+              ].filter((v): v is number => v !== null && Number.isFinite(v) && v > 0);
+              const effectiveTargetSl =
+                targetSlCandidates.length > 0
+                  ? pos.side === 'LONG'
+                    ? Math.max(...targetSlCandidates)
+                    : Math.min(...targetSlCandidates)
+                  : null;
+              const effectiveSlTighterThanExchange =
+                effectiveCurrentSl !== null &&
+                (livePos.stopLoss <= 0 ||
+                  (pos.side === 'LONG'
+                    ? effectiveCurrentSl > livePos.stopLoss + 1e-9
+                    : effectiveCurrentSl < livePos.stopLoss - 1e-9));
+
+              // CRITICAL: If a 1h candle pumped past activation and pulled back, OR a migrated TrailingStop
+              // sits above/below current markPrice, execute immediate reduceOnly Market close instead of INV-02 throw!
               const chandelierAlreadyBreached =
                 activeForcedChandelier ||
-                (bar1hRatchetAdvancesSl &&
+                (isBar1hMode &&
+                  (bar1hRatchetAdvancesSl || effectiveSlTighterThanExchange) &&
+                  effectiveTargetSl !== null &&
                   livePos.markPrice > 0 &&
                   (pos.side === 'LONG'
-                    ? livePos.markPrice <= candidateChandelierSl + 3 * tickSize
-                    : livePos.markPrice >= candidateChandelierSl - 3 * tickSize));
+                    ? livePos.markPrice <= effectiveTargetSl + 3 * tickSize
+                    : livePos.markPrice >= effectiveTargetSl - 3 * tickSize));
 
               if (chandelierAlreadyBreached) {
                 const posTrailReason = formatChandelierCloseReason(resolvePosTrailR(pos, config));
@@ -2488,12 +2576,29 @@ export class ReconcilerWatchdog {
                 activationPriceOverride: pos.activationPrice,
                 chandelierMode: config.chandelierMode,
                 closed1hExtremePrice: closed1hExtreme,
-                currentSl: livePos.stopLoss > 0 ? livePos.stopLoss : null,
+                currentSl: effectiveCurrentSl,
                 currentTrailingStop: livePos.trailingStop > 0 ? livePos.trailingStop : null,
+                forceDisarmTrailingStop: isBar1hMode && hasExchangeTrail,
                 positionIdx: livePos.positionIdx,
               });
 
               if (heal.ok) {
+                // Fallback cancel path if Bybit UTA returns 34040 while a resting TrailingProfit order remains
+                if (isBar1hMode && heal.retCode === 34040 && matchingTrailingProfitOrders.length > 0) {
+                  for (const tpOrder of matchingTrailingProfitOrders) {
+                    if (!tpOrder.orderId) continue;
+                    try {
+                      await this.client.cancelOrder({
+                        symbol: pos.symbol,
+                        orderId: tpOrder.orderId,
+                      });
+                    } catch (err) {
+                      result.warnings.push(
+                        `TrailingProfit cancel fallback failed for ${pos.symbol} (${tpOrder.orderId}): ${err instanceof Error ? err.message : String(err)}`
+                      );
+                    }
+                  }
+                }
                 this.store.markHardwareStopVerified(pos.id, true);
                 this.store.updatePositionSlPrice(pos.id, heal.stopLoss);
                 const curActive = pos.lastActiveStopPrice ?? pos.slPrice;

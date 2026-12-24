@@ -108,6 +108,13 @@ export interface ScanCycleOptions {
    * Default: `20m` (strictly `< 60m` so prior-hour blocked signals can NEVER zombie-fire an hour late or post-GATE-01!).
    */
   entryFreshnessMs?: number;
+  /**
+   * Optional causal PIT turnover rank map (`symbol -> 1-based rank`).
+   * - `ReadonlyMap`: filter `E1_PURE` against this map (never affects `S4B_XSEC` or `e1MaxPitRank === 0`).
+   * - `null`: explicit fail-closed from replay resolver — scan 0 `E1_PURE` symbols and do NOT fetch live 1D klines.
+   * - `undefined`: in live mode with `e1MaxPitRank > 0`, resolve causally from 30d closed 1D USDT turnover.
+   */
+  pitRankBySymbol?: ReadonlyMap<string, number> | null;
   postOnlyVerifyDelayMs?: number;
   klineRollRetryDelayMs?: number;
 }
@@ -138,6 +145,26 @@ export interface ScanCycleResult {
 
 const MAX_KLINE_CACHE_1H = 2_400; // 100 days -> 99.98% EMA(480) convergence
 const MAX_KLINE_CACHE_4H = 360;
+const ONE_DAY_MS = 86_400_000;
+const PIT_RANK_LOOKBACK_DAYS = 30;
+const PIT_RANK_MIN_VALID_DAYS = 20;
+export const MIN_PIT_RANK_QUORUM = 36;
+const PIT_RANK_ALERT_COOLDOWN_MS = 30 * 60_000;
+const PIT_RANK_KV_PREFIX = 'e1_pit_rank_snapshot_v1:';
+
+interface PitRankSnapshotKv {
+  asOfDayOpenMs: number;
+  computedAtMs: number;
+  validCount: number;
+  ranks: Record<string, number>;
+}
+
+function computeMedianPositive(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >>> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
 
 function decimalsForStep(step: number): number {
   if (!Number.isFinite(step) || step <= 0) return 8;
@@ -604,9 +631,10 @@ export async function attachHardwareChandelier(params: {
   closed1hExtremePrice?: number | null;
   currentSl?: number | null;
   currentTrailingStop?: number | null;
+  forceDisarmTrailingStop?: boolean;
   positionIdx?: number;
 }): Promise<ChandelierAttachmentResult> {
-  const mode: ChandelierMode = params.chandelierMode ?? 'BYBIT_LASTPRICE_TICK';
+  const mode: ChandelierMode = params.chandelierMode ?? 'BAR_1H_MARK';
   const trailR = params.trailR ?? 1.4;
   const activationR = params.activationR ?? 0.4;
   const slAbsDist = Math.abs(params.entryPrice - params.slPrice);
@@ -657,15 +685,16 @@ export async function attachHardwareChandelier(params: {
         : desiredSl;
 
     const roundedTargetSl = roundToTick(targetSl, params.tickSize);
+    const shouldDisarmTrail =
+      (params.currentTrailingStop ?? 0) > 0 || params.forceDisarmTrailingStop === true;
 
     // [P2-LF-05] In BAR_1H_MARK mode, check unchanged exchange SL BEFORE assertNeverWidenSl so a markPrice
     // approaching an already-placed stop does not trigger spurious self-heal errors when no API write is needed.
     if (mode === 'BAR_1H_MARK') {
       const existingSl = params.currentSl ?? 0;
-      const existingTrail = params.currentTrailingStop ?? 0;
       if (
         existingSl > 0 &&
-        existingTrail <= 0 &&
+        !shouldDisarmTrail &&
         Math.abs(existingSl - roundedTargetSl) < params.tickSize * 0.5
       ) {
         return {
@@ -689,13 +718,11 @@ export async function attachHardwareChandelier(params: {
     });
 
     if (mode === 'BAR_1H_MARK') {
-      const existingTrail = params.currentTrailingStop ?? 0;
-
       const res = await params.client.setTradingStop({
         symbol: params.symbol,
         tpslMode: 'Full',
         stopLoss: formatFixedDecimal(stopLoss, params.tickSize),
-        ...(existingTrail > 0 ? { trailingStop: '0' } : {}),
+        ...(shouldDisarmTrail ? { trailingStop: '0' } : {}),
         slTriggerBy: 'MarkPrice',
         positionIdx: params.positionIdx ?? 0,
       });
@@ -784,6 +811,7 @@ export class ExecutionEngineV7 {
   private shuttingDown = false;
 
   private readonly persistedSignalIds = new Set<string>();
+  private readonly pitRankAlertLastSentByEnv = new Map<string, number>();
   private lastPhantomPruneAtMs = 0;
   private lastHistoricalPruneAtMs = 0;
 
@@ -804,6 +832,165 @@ export class ExecutionEngineV7 {
     this.getConfig = deps.getConfig;
     this.symbolMutex = deps.symbolMutex ?? new SymbolOrderMutex();
     this.onAlert = deps.onAlert;
+  }
+
+  private notifyPitRankFailClosed(env: BybitEnvironment, nowMs: number, message: string): void {
+    const lastMs = this.pitRankAlertLastSentByEnv.get(env) ?? -Infinity;
+    if (nowMs - lastMs < PIT_RANK_ALERT_COOLDOWN_MS) return;
+    this.pitRankAlertLastSentByEnv.set(env, nowMs);
+    this.onAlert?.({
+      title: `Apex v7 E1 PIT-Rank Fail-Closed (${env})`,
+      message,
+      priority: 'high',
+      tags: ['warning'],
+    });
+  }
+
+  /**
+   * Resolves the causal 30d median daily USDT-turnover ranking over the full 40-coin
+   * `APEX_V7_UNIVERSE`, scoped per `bybitEnvironment` in SQLite `kv` (`INV_09`).
+   * Returns `null` on quorum failure (`validCount < 36`) or API outage (caller must fail closed).
+   */
+  public async resolveLivePitRankMap(params: {
+    nowMs: number;
+    bybitEnvironment: BybitEnvironment;
+    concurrency?: number;
+    klineRollRetryDelayMs?: number;
+  }): Promise<{ ranks: Map<string, number> | null; reason: string | null; fromCache: boolean; validCount: number }> {
+    const { nowMs, bybitEnvironment } = params;
+    const todayUtcOpenMs = Math.floor(nowMs / ONE_DAY_MS) * ONE_DAY_MS;
+    const expectedLastClosed1dOpenMs = todayUtcOpenMs - ONE_DAY_MS;
+    const windowStartOpenMs = todayUtcOpenMs - PIT_RANK_LOOKBACK_DAYS * ONE_DAY_MS;
+    const kvKey = `${PIT_RANK_KV_PREFIX}${bybitEnvironment}`;
+
+    const cached = this.store.getKv<PitRankSnapshotKv>(kvKey);
+    if (
+      cached &&
+      typeof cached === 'object' &&
+      cached.asOfDayOpenMs === todayUtcOpenMs &&
+      typeof cached.validCount === 'number' &&
+      cached.validCount >= MIN_PIT_RANK_QUORUM &&
+      cached.ranks &&
+      typeof cached.ranks === 'object'
+    ) {
+      const hydrated = new Map<string, number>();
+      for (const [sym, rawRank] of Object.entries(cached.ranks)) {
+        if (typeof rawRank === 'number' && Number.isFinite(rawRank) && rawRank >= 1) {
+          hydrated.set(normalizeBybitSymbol(sym), Math.floor(rawRank));
+        }
+      }
+      if (hydrated.size >= MIN_PIT_RANK_QUORUM) {
+        return { ranks: hydrated, reason: null, fromCache: true, validCount: hydrated.size };
+      }
+    }
+
+    const fullUniverse = APEX_V7_UNIVERSE.map(normalizeBybitSymbol);
+    const concurrency = Math.max(1, params.concurrency ?? 8);
+    const retryDelayMs = Math.max(0, params.klineRollRetryDelayMs ?? 1_000);
+    const barsBySymbol = new Map<string, OhlcvBar[]>();
+
+    const fetchSymbolDaily = async (symbol: string): Promise<void> => {
+      try {
+        const raw = await this.client.getKlines(symbol, 'D', 35);
+        barsBySymbol.set(symbol, raw);
+      } catch {
+        // Leave missing; quorum guard enforces >= 36/40 valid symbols
+      }
+    };
+
+    await mapWithConcurrency(fullUniverse, concurrency, fetchSymbolDaily);
+
+    const getClosedWindowBars = (bars: readonly OhlcvBar[] | undefined): OhlcvBar[] => {
+      if (!bars || bars.length === 0) return [];
+      return bars.filter(
+        (b) =>
+          Number.isFinite(b.open_time) &&
+          b.open_time + ONE_DAY_MS <= todayUtcOpenMs &&
+          b.open_time >= windowStartOpenMs
+      );
+    };
+
+    const getLatestClosedOpenMs = (bars: readonly OhlcvBar[] | undefined): number | null => {
+      const closed = getClosedWindowBars(bars);
+      if (closed.length === 0) return null;
+      let maxOpen = -Infinity;
+      for (const b of closed) {
+        if (b.open_time > maxOpen) maxOpen = b.open_time;
+      }
+      return Number.isFinite(maxOpen) ? maxOpen : null;
+    };
+
+    // Day-boundary roll guard (e.g. 00:00:25 UTC): retry lagging symbols exactly once
+    const laggingSymbols = fullUniverse.filter((symbol) => {
+      const raw = barsBySymbol.get(symbol);
+      if (!raw) return false; // Hard fetch failure already handled by quorum guard
+      const latest = getLatestClosedOpenMs(raw);
+      return latest === null || latest < expectedLastClosed1dOpenMs;
+    });
+    if (laggingSymbols.length > 0) {
+      if (retryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      }
+      await mapWithConcurrency(laggingSymbols, concurrency, fetchSymbolDaily);
+    }
+
+    const scored: Array<{ symbol: string; medianDailyTurnoverUsd: number }> = [];
+    for (const symbol of fullUniverse) {
+      const closed = getClosedWindowBars(barsBySymbol.get(symbol));
+      if (closed.length === 0) continue;
+
+      let latestClosedOpenMs = -Infinity;
+      const validTurnovers: number[] = [];
+      for (const b of closed) {
+        if (b.open_time > latestClosedOpenMs) latestClosedOpenMs = b.open_time;
+        if (typeof b.turnover === 'number' && Number.isFinite(b.turnover) && b.turnover > 0) {
+          validTurnovers.push(b.turnover);
+        }
+      }
+
+      if (latestClosedOpenMs !== expectedLastClosed1dOpenMs) continue;
+      if (validTurnovers.length < PIT_RANK_MIN_VALID_DAYS) continue;
+
+      const medianDailyTurnoverUsd = computeMedianPositive(validTurnovers);
+      if (medianDailyTurnoverUsd === null || medianDailyTurnoverUsd <= 0) continue;
+
+      scored.push({ symbol, medianDailyTurnoverUsd });
+    }
+
+    if (scored.length < MIN_PIT_RANK_QUORUM) {
+      return {
+        ranks: null,
+        reason: `valid 1D turnover quorum failed (${scored.length}/${fullUniverse.length} < ${MIN_PIT_RANK_QUORUM}) for day ${new Date(todayUtcOpenMs).toISOString().slice(0, 10)}`,
+        fromCache: false,
+        validCount: scored.length,
+      };
+    }
+
+    // Strict descending by median USDT turnover; deterministic alphabetical tie-break; 1-based ordinal ranks
+    scored.sort((a, b) => {
+      if (b.medianDailyTurnoverUsd !== a.medianDailyTurnoverUsd) {
+        return b.medianDailyTurnoverUsd - a.medianDailyTurnoverUsd;
+      }
+      return a.symbol.localeCompare(b.symbol);
+    });
+
+    const rankMap = new Map<string, number>();
+    const rankRecord: Record<string, number> = {};
+    for (let i = 0; i < scored.length; i++) {
+      const rank = i + 1;
+      rankMap.set(scored[i].symbol, rank);
+      rankRecord[scored[i].symbol] = rank;
+    }
+
+    const snapshot: PitRankSnapshotKv = {
+      asOfDayOpenMs: todayUtcOpenMs,
+      computedAtMs: nowMs,
+      validCount: scored.length,
+      ranks: rankRecord,
+    };
+    this.store.setKv(kvKey, snapshot, nowMs);
+
+    return { ranks: rankMap, reason: null, fromCache: false, validCount: scored.length };
   }
 
   public getSymbolMutex(): SymbolOrderMutex {
@@ -1074,32 +1261,70 @@ export class ExecutionEngineV7 {
     }
 
     const allSignals: PureSignalV7[] = [];
+    const e1MaxPitRank = config.e1MaxPitRank ?? 0;
+    let resolvedPitRanks: ReadonlyMap<string, number> | null = null;
+    let e1BlockedFailClosed = false;
 
-    for (const symbol of symbols) {
-      const ltfBars = bars1hBySymbol.get(symbol);
-      const htfBars = bars4hBySymbol.get(symbol);
-      if (!ltfBars || !htfBars || ltfBars.length === 0) continue;
-
-      const sensorLtf = ltfBars.length > 1_000 ? ltfBars.slice(-1_000) : ltfBars;
-      const sensorHtf = htfBars.length > 260 ? htfBars.slice(-260) : htfBars;
-
-      const found = scanPureSensorV7({
-        symbol,
-        ltfBars: sensorLtf,
-        htfBars: sensorHtf,
-        options: {
-          htfSuperTrendFactor: config.htfSuperTrendFactor,
-          htfSuperTrendAtrPeriod: config.htfSuperTrendAtrPeriod,
-          htfAdxThreshold: config.htfAdxThreshold,
-          wt1Threshold: config.wt1Threshold,
-          includeRejected: true,
-        },
-      });
-      for (const sig of found) {
-        allSignals.push({
-          ...sig,
-          sleeve: 'E1_PURE',
+    if (e1MaxPitRank > 0) {
+      if (options.pitRankBySymbol === null) {
+        // Explicit fail-closed from replay resolver: NEVER fetch live 1D klines
+        e1BlockedFailClosed = true;
+        const msg = `E1_PIT_RANK_UNAVAILABLE_FAIL_CLOSED: pitRankBySymbol=null (replay fail-closed); scanning 0 E1_PURE symbols`;
+        warnings.push(msg);
+        this.notifyPitRankFailClosed(config.bybitEnvironment, nowMs, msg);
+      } else if (options.pitRankBySymbol !== undefined) {
+        resolvedPitRanks = options.pitRankBySymbol;
+      } else {
+        const liveRank = await this.resolveLivePitRankMap({
+          nowMs,
+          bybitEnvironment: config.bybitEnvironment,
+          concurrency,
+          klineRollRetryDelayMs: retryDelayMs,
         });
+        if (liveRank.ranks) {
+          resolvedPitRanks = liveRank.ranks;
+        } else {
+          e1BlockedFailClosed = true;
+          const msg = `E1_PIT_RANK_UNAVAILABLE_FAIL_CLOSED: ${liveRank.reason ?? 'unknown live 1D turnover error'}; scanning 0 E1_PURE symbols`;
+          warnings.push(msg);
+          this.notifyPitRankFailClosed(config.bybitEnvironment, nowMs, msg);
+        }
+      }
+    }
+
+    if (!e1BlockedFailClosed) {
+      for (const symbol of symbols) {
+        if (e1MaxPitRank > 0) {
+          const rank = resolvedPitRanks?.get(symbol);
+          if (rank === undefined || !Number.isFinite(rank) || rank < 1 || rank > e1MaxPitRank) {
+            continue;
+          }
+        }
+        const ltfBars = bars1hBySymbol.get(symbol);
+        const htfBars = bars4hBySymbol.get(symbol);
+        if (!ltfBars || !htfBars || ltfBars.length === 0) continue;
+
+        const sensorLtf = ltfBars.length > 1_000 ? ltfBars.slice(-1_000) : ltfBars;
+        const sensorHtf = htfBars.length > 260 ? htfBars.slice(-260) : htfBars;
+
+        const found = scanPureSensorV7({
+          symbol,
+          ltfBars: sensorLtf,
+          htfBars: sensorHtf,
+          options: {
+            htfSuperTrendFactor: config.htfSuperTrendFactor,
+            htfSuperTrendAtrPeriod: config.htfSuperTrendAtrPeriod,
+            htfAdxThreshold: config.htfAdxThreshold,
+            wt1Threshold: config.wt1Threshold,
+            includeRejected: true,
+          },
+        });
+        for (const sig of found) {
+          allSignals.push({
+            ...sig,
+            sleeve: 'E1_PURE',
+          });
+        }
       }
     }
 
@@ -1118,6 +1343,7 @@ export class ExecutionEngineV7 {
           timeStopHours: config.s4bTimeStopHours,
           trailR: config.s4bTrailR,
           activationR: config.s4bActivationR,
+          allowLong: config.s4bAllowLong ?? false,
           includeRejected: true,
         },
       });
@@ -1453,22 +1679,32 @@ export class ExecutionEngineV7 {
           prefetchedBbo: prefetchedBboBySymbol.get(sig.symbol),
         });
         outcomes.push(outcome);
-        if (!outcome.placed && outcome.reason.startsWith('POST_ONLY_REJECTED')) {
-          try {
-            const ph = createMissedFillPhantomFromSignal({
-              signal: sig,
-              mode: config.executionMode,
-              bybitEnv: envScope,
-              gateKey: 'EXEC_POSTONLY_REJECTED',
-              detail: outcome.reason,
-              config,
-              nowMs,
-            });
-            if (ph) {
-              this.store.insertPhantomTradesBatch([ph]);
+        if (!outcome.placed) {
+          if (outcome.reason.startsWith('POST_ONLY_REJECTED')) {
+            try {
+              const ph = createMissedFillPhantomFromSignal({
+                signal: sig,
+                mode: config.executionMode,
+                bybitEnv: envScope,
+                gateKey: 'EXEC_POSTONLY_REJECTED',
+                detail: outcome.reason,
+                config,
+                nowMs,
+              });
+              if (ph) {
+                this.store.insertPhantomTradesBatch([ph]);
+              }
+            } catch {
+              // Counterfactual attribution is strictly observational
             }
-          } catch {
-            // Counterfactual attribution is strictly observational
+          } else if (
+            /minQty|minNotional|free margin|qty\s+0|below\s+min|Insufficient\s+free/i.test(
+              outcome.reason
+            )
+          ) {
+            const sizingMsg = `SIZING_REJECT (${sig.symbol}, ${sleeve}): ${outcome.reason}`;
+            warnings.push(sizingMsg);
+            executionBlocked.push({ signal: sig, reason: sizingMsg });
           }
         }
         if (outcome.placed && outcome.order) {

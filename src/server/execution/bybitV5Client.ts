@@ -504,6 +504,7 @@ export class BybitV5Client {
       low: Number(row[3]),
       close: Number(row[4]),
       volume: Number(row[5]),
+      turnover: parseBybitNumber(row[6]) ?? undefined,
     }));
     bars.sort((a, b) => a.open_time - b.open_time);
     return bars;
@@ -987,7 +988,9 @@ export class BybitV5Client {
     startTimeMs: number,
     endTimeMs: number
   ): Promise<BybitFundingSettlementItem[]> {
-    const items: BybitFundingSettlementItem[] = [];
+    const MAX_PAGES = 50;
+    const deduped = new Map<string, BybitFundingSettlementItem>();
+    const anonymousItems: BybitFundingSettlementItem[] = [];
     const maxChunkMs = 7 * 24 * 3600_000 - 1;
     let windowStart = startTimeMs;
 
@@ -995,8 +998,9 @@ export class BybitV5Client {
       const windowEnd = Math.min(endTimeMs, windowStart + maxChunkMs);
       let cursor: string | undefined;
       const seenCursors = new Set<string>();
+      let truncatedCursor = '';
 
-      for (let page = 0; page < 5; page++) {
+      for (let page = 0; page < MAX_PAGES; page++) {
         const res = await this.rawRequest<{
           list?: Array<Record<string, unknown>>;
           nextPageCursor?: string;
@@ -1020,25 +1024,43 @@ export class BybitV5Client {
           if (String(row.symbol ?? '') !== symbol) continue;
           const funding = parseBybitNumber(row.funding);
           if (funding === null) continue;
-          items.push({
-            id: String(row.id ?? ''),
+          const id = String(row.id ?? '').trim();
+          const item: BybitFundingSettlementItem = {
+            id,
             symbol,
             funding,
             transactionTime: parseBybitNumber(row.transactionTime) ?? 0,
-          });
+          };
+          if (id) {
+            if (!deduped.has(id)) {
+              deduped.set(id, item);
+            }
+          } else {
+            anonymousItems.push(item);
+          }
         }
 
         const next =
           typeof res.result?.nextPageCursor === 'string' ? res.result.nextPageCursor.trim() : '';
-        if (!next || seenCursors.has(next)) break;
+        if (!next || seenCursors.has(next)) {
+          truncatedCursor = '';
+          break;
+        }
         seenCursors.add(next);
         cursor = next;
+        truncatedCursor = page === MAX_PAGES - 1 ? next : '';
+      }
+
+      if (truncatedCursor) {
+        console.warn(
+          `[BybitV5Client] getFundingSettlements truncated for ${symbol} window [${windowStart}..${windowEnd}] after ${MAX_PAGES} pages; nextPageCursor still non-empty.`
+        );
       }
 
       windowStart = windowEnd + 1;
     }
 
-    return items;
+    return [...deduped.values(), ...anonymousItems];
   }
 
   public async placeEntryOrder(

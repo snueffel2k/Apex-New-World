@@ -478,7 +478,7 @@ export interface DynamicRiskPctResult {
 
 export function computeInverseVolMultiplier(
   volRatio24v30d: number | undefined,
-  enabled = true
+  enabled = false
 ): number {
   if (!enabled || volRatio24v30d === undefined || !Number.isFinite(volRatio24v30d) || volRatio24v30d <= 0) {
     return 1.0;
@@ -506,7 +506,7 @@ export function computeDynamicRiskPct(params: {
 }): DynamicRiskPctResult {
   const inverseVolMultiplier = computeInverseVolMultiplier(
     params.volRatio24v30d,
-    params.inverseVolEnabled ?? true
+    params.inverseVolEnabled ?? false
   );
   const cppiMultiplier = computeCppiMultiplier(
     params.drawdownPct ?? 0,
