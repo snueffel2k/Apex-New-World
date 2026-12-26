@@ -586,12 +586,45 @@ export class BybitV5DigitalTwin {
   public stepSymbolBar(
     symbol: string,
     bar: OhlcvBar,
-    opts?: { lastPriceWickBps?: number; endTimeMs?: number; highFirst?: boolean; exitOnlyWick?: boolean }
+    opts?: {
+      lastPriceWickBps?: number;
+      endTimeMs?: number;
+      highFirst?: boolean;
+      exitOnlyWick?: boolean;
+      intrabarMode?: 'OHLC_DEFAULT' | 'ADVERSE_FIRST' | 'FAVORABLE_FIRST';
+    }
   ): void {
     const norm = normalizeBybitSymbol(symbol);
     const endTimeMs = opts?.endTimeMs ?? bar.open_time + 30 * 60_000;
     const wickFrac = (opts?.lastPriceWickBps ?? 0) / 10_000;
-    const highFirst = opts?.highFirst ?? bar.close < bar.open;
+    let highFirst = opts?.highFirst;
+    if (highFirst === undefined) {
+      const mode = opts?.intrabarMode ?? 'OHLC_DEFAULT';
+      if (mode === 'ADVERSE_FIRST' || mode === 'FAVORABLE_FIRST') {
+        let activeSide: 'Buy' | 'Sell' | null = this.positions.get(norm)?.side ?? null;
+        if (!activeSide) {
+          for (const ord of this.orders.values()) {
+            if (
+              ord.symbol === norm &&
+              ord.stopOrderType === '' &&
+              (ord.orderStatus === 'New' || ord.orderStatus === 'PartiallyFilled')
+            ) {
+              activeSide = ord.side;
+              break;
+            }
+          }
+        }
+        if (activeSide === 'Buy') {
+          highFirst = mode === 'FAVORABLE_FIRST';
+        } else if (activeSide === 'Sell') {
+          highFirst = mode === 'ADVERSE_FIRST';
+        } else {
+          highFirst = bar.close < bar.open;
+        }
+      } else {
+        highFirst = bar.close < bar.open;
+      }
+    }
 
     const markPoints = highFirst
       ? [bar.open, bar.high, bar.low, bar.close]
@@ -1235,20 +1268,26 @@ export class BybitV5DigitalTwin {
     const rawLimit = url.searchParams.get('limit');
     const startMs =
       rawStart !== null && rawStart !== '' && Number.isFinite(Number(rawStart)) ? Number(rawStart) : 0;
-    const endMs =
+    const requestedEndMs =
       rawEnd !== null && rawEnd !== '' && Number.isFinite(Number(rawEnd))
         ? Number(rawEnd)
-        : Number.MAX_SAFE_INTEGER;
+        : this.nowMs;
+    const maxOpen = Math.min(this.nowMs, requestedEndMs);
     const limit =
       rawLimit !== null && rawLimit !== '' && Number.isFinite(Number(rawLimit))
         ? Math.min(1000, Math.max(1, Math.floor(Number(rawLimit))))
         : 200;
     const src = this.markKlines1h.get(sym) ?? this.klines1h.get(sym) ?? [];
+    let lo = 0;
+    let hi = src.length - 1;
     let endIdx = -1;
-    for (let i = src.length - 1; i >= 0; i--) {
-      if (src[i].open_time <= endMs) {
-        endIdx = i;
-        break;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (src[mid].open_time <= maxOpen) {
+        endIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
       }
     }
     const list: string[][] = [];
@@ -1974,6 +2013,11 @@ export class BybitV5DigitalTwin {
     const endParam = url.searchParams.get('endTime');
     const typeFilter = url.searchParams.get('type');
     const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') ?? '20')));
+    const cursorParam = url.searchParams.get('cursor');
+    const offset =
+      cursorParam !== null && cursorParam !== '' && /^\d+$/.test(cursorParam.trim())
+        ? Number(cursorParam.trim())
+        : 0;
 
     let startMs = this.nowMs - 24 * 3600_000;
     let endMs = this.nowMs;
@@ -1995,10 +2039,12 @@ export class BybitV5DigitalTwin {
       return this.reply(method, endpoint, 0, 'OK', { list: [], nextPageCursor: '' });
     }
 
-    const matching = this.fundingHistory
+    const allMatching = this.fundingHistory
       .filter((f) => f.transactionTime >= startMs && f.transactionTime <= endMs)
-      .sort((a, b) => b.transactionTime - a.transactionTime)
-      .slice(0, limit);
+      .sort((a, b) => b.transactionTime - a.transactionTime || b.id.localeCompare(a.id));
+    const matching = allMatching.slice(offset, offset + limit);
+    const nextOffset = offset + matching.length;
+    const nextPageCursor = nextOffset < allMatching.length ? String(nextOffset) : '';
 
     const list = matching.map((f) => ({
       id: f.id,
@@ -2010,6 +2056,6 @@ export class BybitV5DigitalTwin {
       transactionTime: String(f.transactionTime),
     }));
 
-    return this.reply(method, endpoint, 0, 'OK', { list, nextPageCursor: '' });
+    return this.reply(method, endpoint, 0, 'OK', { list, nextPageCursor });
   }
 }

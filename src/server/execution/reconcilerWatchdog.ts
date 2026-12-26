@@ -321,6 +321,7 @@ export class ReconcilerWatchdog {
   private readonly fallbackBars1hCache = new Map<string, { hourBucket: number; bars: OhlcvBar[] }>();
   private readonly markPriceBars1hCache = new Map<string, { hourBucket: number; bars: OhlcvBar[] }>();
   private readonly claimedClosedPnlIds = new Set<string>();
+  private readonly claimedFundingIds = new Set<string>();
   private claimedIdsLoaded = false;
   private accountingMatchedCount = 0;
   private accountingFallbackCount = 0;
@@ -446,6 +447,12 @@ export class ReconcilerWatchdog {
         if (typeof id === 'string' && id) this.claimedClosedPnlIds.add(id);
       }
     }
+    const savedFunding = this.store.getKv<string[]>('claimed_funding_settlement_ids');
+    if (Array.isArray(savedFunding)) {
+      for (const id of savedFunding) {
+        if (typeof id === 'string' && id) this.claimedFundingIds.add(id);
+      }
+    }
   }
 
   private isClosedPnlClaimed(orderId: string, envScope: BybitEnvironment): boolean {
@@ -468,6 +475,28 @@ export class ReconcilerWatchdog {
       return;
     }
     this.store.setKv('claimed_closed_pnl_order_ids', Array.from(this.claimedClosedPnlIds));
+  }
+
+  private isFundingIdClaimed(fundingId: string, envScope: BybitEnvironment): boolean {
+    if (!fundingId) return false;
+    this.ensureClaimedIdsLoaded();
+    return this.claimedFundingIds.has(`${envScope}:${fundingId}`);
+  }
+
+  private markFundingIdsClaimed(fundingIds: readonly string[], envScope: BybitEnvironment): void {
+    if (fundingIds.length === 0) return;
+    this.ensureClaimedIdsLoaded();
+    for (const id of fundingIds) {
+      if (id) this.claimedFundingIds.add(`${envScope}:${id}`);
+    }
+    if (this.claimedFundingIds.size > MAX_CLAIMED_CLOSED_PNL_IDS) {
+      const tail = Array.from(this.claimedFundingIds).slice(-MAX_CLAIMED_CLOSED_PNL_IDS);
+      this.claimedFundingIds.clear();
+      for (const id of tail) this.claimedFundingIds.add(id);
+      this.store.setKv('claimed_funding_settlement_ids', tail);
+      return;
+    }
+    this.store.setKv('claimed_funding_settlement_ids', Array.from(this.claimedFundingIds));
   }
 
   public getRuntimeDiagnostics(): RuntimeDiagnostics {
@@ -914,6 +943,7 @@ export class ReconcilerWatchdog {
     partialSettlementPending: boolean;
     isSettleExit?: boolean;
     claimedOrderIds: string[];
+    claimedFundingIds: string[];
   }> {
     const { pos, nowMs, fallbackExitPrice, envScope, closedPnlRetryDelayMs = CLOSED_PNL_SINGLE_RETRY_MS } = params;
     const origOrder = this.store.getOrderByLinkId(pos.orderLinkId);
@@ -956,14 +986,23 @@ export class ReconcilerWatchdog {
     const matching = closedResult.matching;
 
     let fundingUsd = 0;
+    const claimedFundingIds: string[] = [];
+    const maxMatchedCloseTs = matching.reduce(
+      (maxTs, rec) => Math.max(maxTs, rec.updatedTime || rec.createdTime || 0),
+      0
+    );
+    const fundingEndMs =
+      maxMatchedCloseTs > 0 ? Math.min(nowMs, Math.max(pos.openedAtMs, maxMatchedCloseTs)) : nowMs;
     try {
       const settlements = await this.client.getFundingSettlements(
         pos.symbol,
-        pos.openedAtMs,
-        nowMs
+        minCausalMs,
+        fundingEndMs
       );
       for (const s of settlements) {
+        if (s.id && this.isFundingIdClaimed(s.id, envScope)) continue;
         fundingUsd += s.funding;
+        if (s.id) claimedFundingIds.push(s.id);
       }
       fundingUsd = Number(fundingUsd.toFixed(4));
     } catch {
@@ -1028,6 +1067,7 @@ export class ReconcilerWatchdog {
         partialSettlementPending,
         isSettleExit,
         claimedOrderIds,
+        claimedFundingIds,
       };
     }
 
@@ -1051,6 +1091,7 @@ export class ReconcilerWatchdog {
       closedPnlFetchFailed,
       partialSettlementPending: false,
       claimedOrderIds: [],
+      claimedFundingIds,
     };
   }
 
@@ -1843,6 +1884,9 @@ export class ReconcilerWatchdog {
       if (acct.claimedOrderIds.length > 0) {
         this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
       }
+      if (acct.claimedFundingIds.length > 0) {
+        this.markFundingIdsClaimed(acct.claimedFundingIds, envScope);
+      }
       this.store.closePosition({
         id: pos.id,
         closedAtMs: nowMs,
@@ -2625,13 +2669,18 @@ export class ReconcilerWatchdog {
 
             // [BUG-10] Await funding BEFORE opening atomic SQLite transaction
             let fundingUsd = 0;
+            const claimedFundingIds: string[] = [];
             try {
               const settlements = await this.client.getFundingSettlements(
                 order.symbol,
                 order.createdAtMs,
-                nowMs
+                Math.min(nowMs, Math.max(order.createdAtMs, lastUpdated))
               );
-              for (const s of settlements) fundingUsd += s.funding;
+              for (const s of settlements) {
+                if (s.id && this.isFundingIdClaimed(s.id, envScope)) continue;
+                fundingUsd += s.funding;
+                if (s.id) claimedFundingIds.push(s.id);
+              }
               fundingUsd = Number(fundingUsd.toFixed(4));
             } catch {
               fundingUsd = 0;
@@ -2649,6 +2698,9 @@ export class ReconcilerWatchdog {
             this.store.runInTransaction(() => {
               if (claimedIds.length > 0) {
                 this.markClosedPnlClaimed(claimedIds, envScope);
+              }
+              if (claimedFundingIds.length > 0) {
+                this.markFundingIdsClaimed(claimedFundingIds, envScope);
               }
               this.store.fillOrderAndInsertPosition({
                 orderLinkId: order.orderLinkId,
@@ -2756,13 +2808,18 @@ export class ReconcilerWatchdog {
             };
 
             let fundingUsd = 0;
+            const claimedFundingIds: string[] = [];
             try {
               const settlements = await this.client.getFundingSettlements(
                 order.symbol,
                 order.createdAtMs,
                 nowMs
               );
-              for (const s of settlements) fundingUsd += s.funding;
+              for (const s of settlements) {
+                if (s.id && this.isFundingIdClaimed(s.id, envScope)) continue;
+                fundingUsd += s.funding;
+                if (s.id) claimedFundingIds.push(s.id);
+              }
               fundingUsd = Number(fundingUsd.toFixed(4));
             } catch {
               fundingUsd = 0;
@@ -2779,6 +2836,9 @@ export class ReconcilerWatchdog {
             const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
 
             this.store.runInTransaction(() => {
+              if (claimedFundingIds.length > 0) {
+                this.markFundingIdsClaimed(claimedFundingIds, envScope);
+              }
               this.store.fillOrderAndInsertPosition({
                 orderLinkId: order.orderLinkId,
                 updatedAtMs: nowMs,
@@ -2916,6 +2976,9 @@ export class ReconcilerWatchdog {
             this.store.runInTransaction(() => {
               if (acct.claimedOrderIds.length > 0) {
                 this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
+              }
+              if (acct.claimedFundingIds.length > 0) {
+                this.markFundingIdsClaimed(acct.claimedFundingIds, envScope);
               }
               this.store.closePosition({
                 id: pos.id,

@@ -1,5 +1,5 @@
 import type { PositionRecord } from '../../shared/types.ts';
-import type { TradeFourWayR } from './costModel.ts';
+import { COST_PRESETS, type CostPresetId, type TradeFourWayR } from './costModel.ts';
 
 export const DAY_MS_STATS = 86_400_000;
 const EULER_MASCHERONI = 0.5772156649015329;
@@ -75,6 +75,10 @@ export interface GateScorecardInput {
   e1Pf: number;
   s4bPf: number;
   avgNetTrueR: number;
+  /** Optional portfolio-normalized avg Net-R; when supplied, G4 enforces min(avgNetTrueR, avgNetPortfolioR) >= 0.12. */
+  avgNetPortfolioR?: number;
+  /** Optional preset guard; diagnostic-only presets throw fail-closed if passed as sole promotion gate input. */
+  presetId?: CostPresetId;
   mc1yProbDd25Pct: number | null;
 }
 
@@ -368,7 +372,7 @@ export function computePsrDsr(
   };
 }
 
-function mulberry32(seed: number): () => number {
+export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) >>> 0;
@@ -624,14 +628,143 @@ export function extractSleeveDailyRSeries(
   return out;
 }
 
+export interface AsymmetricWinnerMissOptions {
+  missRatePct?: number;
+  iterations?: number;
+  seed?: number;
+}
+
+export interface AsymmetricWinnerMissResult {
+  missRatePct: number;
+  iterations: number;
+  seed: number;
+  totalTrades: number;
+  winnerCount: number;
+  loserCount: number;
+  observedNetR: number;
+  meanNetR: number;
+  p05NetR: number;
+  p50NetR: number;
+  p95NetR: number;
+  meanProfitFactor: number;
+  p05ProfitFactor: number;
+  meanSharpePerTrade: number;
+}
+
+/**
+ * Deterministic stress test that randomly drops `missRatePct`% of winning trades (`netR > 0`)
+ * while retaining 100% of losing trades (`netR <= 0`) to quantify execution/fill-miss asymmetry.
+ */
+export function runAsymmetricWinnerMissStress(
+  netRs: readonly number[],
+  opts?: AsymmetricWinnerMissOptions
+): AsymmetricWinnerMissResult {
+  const missRatePct = Math.max(0, Math.min(100, opts?.missRatePct ?? 15));
+  const iterations = Math.max(1, Math.trunc(opts?.iterations ?? 1000));
+  const seed = Math.trunc(opts?.seed ?? 42);
+  const missProb = missRatePct / 100;
+
+  let winnerCount = 0;
+  let loserCount = 0;
+  let observedNetR = 0;
+  for (const r of netRs) {
+    if (!Number.isFinite(r)) continue;
+    observedNetR += r;
+    if (r > 0) winnerCount += 1;
+    else loserCount += 1;
+  }
+  const totalTrades = winnerCount + loserCount;
+  if (totalTrades === 0) {
+    return {
+      missRatePct,
+      iterations,
+      seed,
+      totalTrades: 0,
+      winnerCount: 0,
+      loserCount: 0,
+      observedNetR: 0,
+      meanNetR: 0,
+      p05NetR: 0,
+      p50NetR: 0,
+      p95NetR: 0,
+      meanProfitFactor: 0,
+      p05ProfitFactor: 0,
+      meanSharpePerTrade: 0,
+    };
+  }
+
+  const rng = mulberry32(seed);
+  const netRSamples: number[] = [];
+  const pfSamples: number[] = [];
+  let sumNetR = 0;
+  let sumPf = 0;
+  let sumSharpe = 0;
+
+  for (let it = 0; it < iterations; it++) {
+    let pos = 0;
+    let neg = 0;
+    let kept = 0;
+    let sum = 0;
+    let sumSq = 0;
+    for (let i = 0; i < netRs.length; i++) {
+      const r = netRs[i];
+      if (!Number.isFinite(r)) continue;
+      if (r > 0 && rng() < missProb) continue;
+      kept += 1;
+      sum += r;
+      sumSq += r * r;
+      if (r > 0) pos += r;
+      else if (r < 0) neg += Math.abs(r);
+    }
+    const pf = neg > 0 ? pos / neg : pos > 0 ? 100 : 0;
+    const mean = kept > 0 ? sum / kept : 0;
+    const variance = kept > 1 ? Math.max(0, (sumSq - kept * mean * mean) / (kept - 1)) : 0;
+    const sharpe = variance > 1e-12 ? (mean / Math.sqrt(variance)) * Math.sqrt(kept) : 0;
+    netRSamples.push(sum);
+    pfSamples.push(pf);
+    sumNetR += sum;
+    sumPf += pf;
+    sumSharpe += sharpe;
+  }
+
+  netRSamples.sort((a, b) => a - b);
+  pfSamples.sort((a, b) => a - b);
+
+  return {
+    missRatePct,
+    iterations,
+    seed,
+    totalTrades,
+    winnerCount,
+    loserCount,
+    observedNetR,
+    meanNetR: sumNetR / iterations,
+    p05NetR: quantileSorted(netRSamples, 0.05),
+    p50NetR: quantileSorted(netRSamples, 0.5),
+    p95NetR: quantileSorted(netRSamples, 0.95),
+    meanProfitFactor: sumPf / iterations,
+    p05ProfitFactor: quantileSorted(pfSamples, 0.05),
+    meanSharpePerTrade: sumSharpe / iterations,
+  };
+}
+
 export function evaluateMainnetGatesG1ToG5(input: GateScorecardInput): MainnetGateResult {
+  if (input.presetId && COST_PRESETS[input.presetId]?.diagnosticOnly) {
+    throw new Error(
+      `evaluateMainnetGatesG1ToG5: preset "${input.presetId}" is diagnosticOnly and cannot be used as sole promotion gate input`
+    );
+  }
   const g1 =
     input.sharpeAnnualized >= 0.8 && input.psrVsZeroPct >= 95.0 && input.hacT >= 2.0
       ? 'PASS'
       : 'FAIL';
   const g2 = input.era1Pf >= 1.15 && input.era2Pf >= 1.15 ? 'PASS' : 'FAIL';
   const g3 = input.e1Pf >= 1.1 && input.s4bPf >= 1.1 ? 'PASS' : 'FAIL';
-  const g4 = input.avgNetTrueR >= 0.12 ? 'PASS' : 'FAIL';
+  const effectiveAvgR =
+    typeof input.avgNetPortfolioR === 'number' && Number.isFinite(input.avgNetPortfolioR)
+      ? Math.min(input.avgNetTrueR, input.avgNetPortfolioR)
+      : input.avgNetTrueR;
+  const g4 = effectiveAvgR >= 0.12 ? 'PASS' : 'FAIL';
   const g5 =
     input.mc1yProbDd25Pct === null
       ? 'PENDING_LOCAL_MC'

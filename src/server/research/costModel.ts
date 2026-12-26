@@ -5,7 +5,8 @@ export type CostPresetId =
   | 'PHASE1A_0BP_PARITY'
   | 'C1_VIP0_BASE'
   | 'C1_VIP0_STRESS'
-  | 'C2_POST_CASCADE';
+  | 'C2_POST_CASCADE'
+  | 'C1_MAKER_TAKER_REALISTIC';
 
 export type CostTierId = 'BTC' | 'ETH_SOL' | 'ALT_TOP15_45';
 
@@ -27,7 +28,17 @@ export interface CostPresetSpec {
   description: string;
   /** Round-trip total fee+slippage bps per tier (no MNT API discount), or null for exact Phase-1A Twin parity. */
   roundTripBpsByTier: Record<CostTierId, number> | null;
+  /** When true, preset is strictly for diagnostic telemetry and MUST NOT be used as sole promotion gate input. */
+  diagnosticOnly?: boolean;
   twinCalibration: TwinExecutionPreset;
+}
+
+/** Diagnostic per-tier taker slippage (bps) for `C1_MAKER_TAKER_REALISTIC` (additive to 5.5 bps VIP-0 taker fee). */
+export function getTierTakerSlippageBps(symbol: string): number {
+  const tier = classifySymbolCostTier(symbol);
+  if (tier === 'BTC') return 1.5;
+  if (tier === 'ETH_SOL') return 2.5;
+  return 5.0;
 }
 
 /**
@@ -37,6 +48,7 @@ export interface CostPresetSpec {
  *   `spreadBps: 0`, `marketSlippageBps: 0`, `exitStopSlippageBps: 0` and charge 50% of the
  *   symbol-tier RT bps natively on EACH leg (entry + exit) inside `BybitV5DigitalTwin`.
  *   `postOnlyQueueCrossBps` only gates the fill touch condition and never alters the fill price.
+ * - `C1_MAKER_TAKER_REALISTIC` is `diagnosticOnly: true` (maker 2.0bp, taker 5.5bp + tier slippage).
  */
 export const COST_PRESETS: Record<CostPresetId, CostPresetSpec> = {
   PHASE1A_0BP_PARITY: {
@@ -119,6 +131,24 @@ export const COST_PRESETS: Record<CostPresetId, CostPresetSpec> = {
       exitOnlyWick: true,
     },
   },
+  C1_MAKER_TAKER_REALISTIC: {
+    id: 'C1_MAKER_TAKER_REALISTIC',
+    description:
+      'Diagnostic-only realistic VIP-0 maker/taker split (maker 2.0bp, taker 5.5bp + tier slippage BTC 1.5 / ETH-SOL 2.5 / Alts 5.0 bps; spread=0, slip=0)',
+    roundTripBpsByTier: null,
+    diagnosticOnly: true,
+    twinCalibration: {
+      makerFeeRate: 0.0002,
+      takerFeeRate: 0.00055,
+      useNativeTierFeeResolver: true,
+      marketSlippageBps: 0,
+      exitStopSlippageBps: 0,
+      postOnlyQueueCrossBps: 2,
+      spreadBps: 0,
+      lastPriceWickBps: 0,
+      exitOnlyWick: true,
+    },
+  },
 };
 
 export interface FourWayRComponents {
@@ -170,7 +200,7 @@ export function getRoundTripCostBps(presetId: CostPresetId, symbol: string): num
 
 /**
  * Returns the single-leg fee/cost decimal rate (50% of round-trip bps) for native Digital Twin booking.
- * Returns `null` for `PHASE1A_0BP_PARITY` so Twin keeps its default maker/taker rates untouched.
+ * Returns `null` for `PHASE1A_0BP_PARITY` and `C1_MAKER_TAKER_REALISTIC` so Twin uses maker/taker legs.
  */
 export function getLegCostRate(presetId: CostPresetId, symbol: string): number | null {
   const rtBps = getRoundTripCostBps(presetId, symbol);
@@ -179,7 +209,8 @@ export function getLegCostRate(presetId: CostPresetId, symbol: string): number |
 }
 
 /**
- * Builds a Digital Twin `feeRateResolver` for native symbol-tier VIP-0 cost booking (symmetric 50% RT/leg).
+ * Builds a Digital Twin `feeRateResolver` for native symbol-tier VIP-0 cost booking (symmetric 50% RT/leg),
+ * or realistic maker/taker per-leg split for `C1_MAKER_TAKER_REALISTIC`.
  * Returns `undefined` for `PHASE1A_0BP_PARITY`.
  */
 export function createTwinFeeRateResolver(
@@ -187,6 +218,12 @@ export function createTwinFeeRateResolver(
 ): ((symbol: string, isMaker: boolean) => number) | undefined {
   const spec = COST_PRESETS[presetId];
   if (!spec.twinCalibration.useNativeTierFeeResolver) return undefined;
+  if (presetId === 'C1_MAKER_TAKER_REALISTIC') {
+    return (symbol: string, isMaker: boolean) =>
+      isMaker
+        ? spec.twinCalibration.makerFeeRate
+        : spec.twinCalibration.takerFeeRate + getTierTakerSlippageBps(symbol) / 10_000;
+  }
   return (symbol: string) => getLegCostRate(presetId, symbol) ?? spec.twinCalibration.takerFeeRate;
 }
 
@@ -233,7 +270,7 @@ export function decomposePosition4WayR(
   pos: Pick<
     PositionRecord,
     'id' | 'symbol' | 'side' | 'qty' | 'entryPrice' | 'exitPrice' | 'riskUsd' | 'feesUsd' | 'fundingUsd' | 'closeReason'
-  >,
+  > & { realisedPnlUsd?: number | null },
   presetId: CostPresetId,
   opts?: DecomposePositionOptions
 ): TradeFourWayR {
@@ -311,6 +348,19 @@ export function decomposePosition4WayR(
   const funding_R = fundingUsd / pos.riskUsd;
   const net_true_R = gross_price_R + fee_slippage_R + funding_R;
   const netTrueUsd = grossPriceUsd + feeSlippageUsd + fundingUsd;
+
+  if (
+    (tieredRtBps === null || nativeFeesBooked) &&
+    typeof pos.realisedPnlUsd === 'number' &&
+    Number.isFinite(pos.realisedPnlUsd)
+  ) {
+    const usdDrift = Math.abs(netTrueUsd - pos.realisedPnlUsd);
+    if (usdDrift > 0.05) {
+      throw new Error(
+        `trade:${pos.id}:${presetId}: non-tautological PnL cross-check failed (netTrueUsd=${netTrueUsd.toFixed(4)} vs realisedPnlUsd=${pos.realisedPnlUsd.toFixed(4)}, drift=${usdDrift.toFixed(4)})`
+      );
+    }
+  }
 
   assertFourWayRConservation(
     { gross_price_R, fee_slippage_R, funding_R, net_true_R },
