@@ -17,7 +17,7 @@ import type {
   SignalDirection,
   SleeveId,
 } from '../../shared/types.ts';
-import { isLiveExecutionPermitted } from '../config/runtimeConfig.ts';
+import { isLiveExecutionPermitted, resolveSleeveEntryOrderType } from '../config/runtimeConfig.ts';
 import { APEX_V7_UNIVERSE, getInstrumentMinSpec, normalizeBybitSymbol } from '../../shared/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import {
@@ -26,6 +26,11 @@ import {
   PHANTOM_PRUNE_AGE_MS,
   stepPhantomTrade,
 } from '../quant/attributionEngine.ts';
+import {
+  buildCausal4hBarsFrom1h,
+  hasContiguousSpacing,
+  isDeltaSpliceContiguous,
+} from '../quant/barSynthesis.ts';
 import { computeCausalBreadthSnapshot, passesBreadthGate } from '../quant/breadthEngine.ts';
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
 import { FOUR_HOUR_MS, ONE_HOUR_MS, scanPureSensorV7 } from '../quant/pureSensorV7.ts';
@@ -170,8 +175,12 @@ function decimalsForStep(step: number): number {
   if (!Number.isFinite(step) || step <= 0) return 8;
   const s = step.toString().toLowerCase();
   if (s.includes('e-')) {
-    const exp = Number(s.split('e-')[1]);
-    return Number.isFinite(exp) ? exp : 8;
+    const [mantissa, expStr] = s.split('e-');
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp)) return 8;
+    const dotIdx = mantissa.indexOf('.');
+    const mantissaDecimals = dotIdx === -1 ? 0 : mantissa.length - dotIdx - 1;
+    return exp + mantissaDecimals;
   }
   const dot = s.indexOf('.');
   return dot === -1 ? 0 : s.length - dot - 1;
@@ -406,17 +415,6 @@ function mergeAndDeduplicateBars(
   for (const b of incoming) byTs.set(b.open_time, b);
   const merged = Array.from(byTs.values()).sort((a, b) => a.open_time - b.open_time);
   return merged.length > maxBars ? merged.slice(merged.length - maxBars) : merged;
-}
-
-function hasContiguousSpacing(bars: readonly OhlcvBar[], intervalMs: number): boolean {
-  if (bars.length <= 1) return true;
-  const checkStart = Math.max(1, bars.length - 500);
-  for (let i = checkStart; i < bars.length; i++) {
-    if (bars[i].open_time - bars[i - 1].open_time !== intervalMs) {
-      return false;
-    }
-  }
-  return true;
 }
 
 /**
@@ -808,10 +806,14 @@ export class ExecutionEngineV7 {
     tags?: string[];
   }) => void;
   private scanInFlightPromise: Promise<ScanCycleResult> | null = null;
+  private scanInFlightMeta: { executeEntries: boolean; hourBucket: number } | null = null;
   private shuttingDown = false;
+  private onExchangeWrite?: () => void;
 
   private readonly persistedSignalIds = new Set<string>();
   private readonly pitRankAlertLastSentByEnv = new Map<string, number>();
+  private readonly pitDailyTurnoverPrewarm = new Map<string, Map<number, number>>();
+  private pitDailyPrewarmTargetDayOpenMs: number | null = null;
   private lastPhantomPruneAtMs = 0;
   private lastHistoricalPruneAtMs = 0;
 
@@ -826,12 +828,18 @@ export class ExecutionEngineV7 {
       priority?: 'min' | 'low' | 'default' | 'high' | 'urgent';
       tags?: string[];
     }) => void;
+    onExchangeWrite?: () => void;
   }) {
     this.store = deps.store;
     this.client = deps.client;
     this.getConfig = deps.getConfig;
     this.symbolMutex = deps.symbolMutex ?? new SymbolOrderMutex();
     this.onAlert = deps.onAlert;
+    this.onExchangeWrite = deps.onExchangeWrite;
+  }
+
+  public setOnExchangeWrite(cb: (() => void) | undefined): void {
+    this.onExchangeWrite = cb;
   }
 
   private notifyPitRankFailClosed(env: BybitEnvironment, nowMs: number, message: string): void {
@@ -844,6 +852,136 @@ export class ExecutionEngineV7 {
       priority: 'high',
       tags: ['warning'],
     });
+  }
+
+  /**
+   * Off-peak (e.g. 23:55 UTC) pre-warm caching the 29 closed 1D USDT turnovers for the
+   * upcoming UTC day (`todayUtcOpenMs + 1d`), keeping strict 30d Zero-Drift parity with `v7.2`.
+   */
+  public async prewarmPitRankDailyTurnovers(
+    nowMs = Date.now(),
+    concurrency = 8
+  ): Promise<{ warmedSymbols: number; targetDayOpenMs: number }> {
+    const currentDayOpenMs = Math.floor(nowMs / ONE_DAY_MS) * ONE_DAY_MS;
+    const targetDayOpenMs = currentDayOpenMs + ONE_DAY_MS;
+    const windowStartOpenMs = targetDayOpenMs - PIT_RANK_LOOKBACK_DAYS * ONE_DAY_MS;
+    const fullUniverse = APEX_V7_UNIVERSE.map(normalizeBybitSymbol);
+    const nextCache = new Map<string, Map<number, number>>();
+
+    await mapWithConcurrency(fullUniverse, Math.max(1, concurrency), async (symbol) => {
+      try {
+        const raw = await this.client.getKlines(symbol, 'D', 35);
+        const dayMap = new Map<number, number>();
+        for (const b of raw) {
+          if (
+            Number.isFinite(b.open_time) &&
+            b.open_time >= windowStartOpenMs &&
+            b.open_time + ONE_DAY_MS <= currentDayOpenMs &&
+            typeof b.turnover === 'number' &&
+            Number.isFinite(b.turnover) &&
+            b.turnover > 0
+          ) {
+            dayMap.set(b.open_time, b.turnover);
+          }
+        }
+        if (dayMap.size > 0) {
+          nextCache.set(symbol, dayMap);
+        }
+      } catch {
+        // Leave missing; 00:00 UTC falls back cleanly to synchronous 1D fetch
+      }
+    });
+
+    if (nextCache.size >= MIN_PIT_RANK_QUORUM) {
+      this.pitDailyTurnoverPrewarm.clear();
+      for (const [sym, map] of nextCache) {
+        this.pitDailyTurnoverPrewarm.set(sym, map);
+      }
+      this.pitDailyPrewarmTargetDayOpenMs = targetDayOpenMs;
+    }
+
+    return { warmedSymbols: nextCache.size, targetDayOpenMs };
+  }
+
+  private tryResolvePitRanksFromPrewarm(
+    todayUtcOpenMs: number,
+    expectedLastClosed1dOpenMs: number,
+    windowStartOpenMs: number,
+    nowMs: number,
+    kvKey: string
+  ): { ranks: Map<string, number>; validCount: number } | null {
+    if (this.pitDailyPrewarmTargetDayOpenMs !== todayUtcOpenMs) {
+      return null;
+    }
+    const fullUniverse = APEX_V7_UNIVERSE.map(normalizeBybitSymbol);
+    const scored: Array<{ symbol: string; medianDailyTurnoverUsd: number }> = [];
+
+    for (const symbol of fullUniverse) {
+      const priorDays = this.pitDailyTurnoverPrewarm.get(symbol);
+      const bars1h = this.klineCache1h.get(symbol);
+      if (!priorDays || !bars1h || bars1h.length < 24) continue;
+
+      // Sum strictly all 24 contiguous closed 1h bars belonging to expectedLastClosed1dOpenMs
+      const seenHours = new Set<number>();
+      let dayTurnoverSum = 0;
+      let day1hValid = true;
+      for (let i = bars1h.length - 1; i >= 0; i--) {
+        const b = bars1h[i];
+        if (b.open_time < expectedLastClosed1dOpenMs) break;
+        if (b.open_time >= todayUtcOpenMs) continue;
+        if (typeof b.turnover !== 'number' || !Number.isFinite(b.turnover) || b.turnover < 0) {
+          day1hValid = false;
+          break;
+        }
+        seenHours.add(b.open_time);
+        dayTurnoverSum += b.turnover;
+      }
+      if (!day1hValid || seenHours.size !== 24 || !(dayTurnoverSum > 0)) continue;
+
+      const validTurnovers: number[] = [dayTurnoverSum];
+      for (const [dayTs, t] of priorDays) {
+        if (
+          dayTs >= windowStartOpenMs &&
+          dayTs < expectedLastClosed1dOpenMs &&
+          Number.isFinite(t) &&
+          t > 0
+        ) {
+          validTurnovers.push(t);
+        }
+      }
+      if (validTurnovers.length < PIT_RANK_MIN_VALID_DAYS) continue;
+      const medianDailyTurnoverUsd = computeMedianPositive(validTurnovers);
+      if (medianDailyTurnoverUsd === null || medianDailyTurnoverUsd <= 0) continue;
+      scored.push({ symbol, medianDailyTurnoverUsd });
+    }
+
+    if (scored.length < MIN_PIT_RANK_QUORUM) {
+      return null;
+    }
+
+    scored.sort((a, b) => {
+      if (b.medianDailyTurnoverUsd !== a.medianDailyTurnoverUsd) {
+        return b.medianDailyTurnoverUsd - a.medianDailyTurnoverUsd;
+      }
+      return a.symbol.localeCompare(b.symbol);
+    });
+
+    const rankMap = new Map<string, number>();
+    const rankRecord: Record<string, number> = {};
+    for (let i = 0; i < scored.length; i++) {
+      const rank = i + 1;
+      rankMap.set(scored[i].symbol, rank);
+      rankRecord[scored[i].symbol] = rank;
+    }
+
+    const snapshot: PitRankSnapshotKv = {
+      asOfDayOpenMs: todayUtcOpenMs,
+      computedAtMs: nowMs,
+      validCount: scored.length,
+      ranks: rankRecord,
+    };
+    this.store.setKv(kvKey, snapshot, nowMs);
+    return { ranks: rankMap, validCount: scored.length };
   }
 
   /**
@@ -882,6 +1020,18 @@ export class ExecutionEngineV7 {
       if (hydrated.size >= MIN_PIT_RANK_QUORUM) {
         return { ranks: hydrated, reason: null, fromCache: true, validCount: hydrated.size };
       }
+    }
+
+    // OPT-06A (Zero-Drift 30d): if 23:55 UTC pre-warm + contiguous 24h 1h cache are ready, 0 HTTP calls at 00:00 UTC!
+    const prewarmed = this.tryResolvePitRanksFromPrewarm(
+      todayUtcOpenMs,
+      expectedLastClosed1dOpenMs,
+      windowStartOpenMs,
+      nowMs,
+      kvKey
+    );
+    if (prewarmed) {
+      return { ranks: prewarmed.ranks, reason: null, fromCache: true, validCount: prewarmed.validCount };
     }
 
     const fullUniverse = APEX_V7_UNIVERSE.map(normalizeBybitSymbol);
@@ -1035,10 +1185,14 @@ export class ExecutionEngineV7 {
   }
 
   /**
-   * [P1-CE-02] Batch-warms live Bybit instrument specs (tickSize, qtyStep, minQty, minNotionalUsd, maxLeverage)
-   * on boot with a single public API call so entries never rely on stale static fallbacks.
+   * [P1-CE-02] / [NEW-01] Batch-warms live Bybit instrument specs (tickSize, qtyStep, minQty,
+   * minNotionalUsd, maxLeverage, contractStatus, isPreListing, deliveryTimeMs).
+   * When `notifyOpenExposure` is true (24h refresh), emits an urgent alert if any open position
+   * or pending order becomes non-Trading or receives a scheduled delisting `deliveryTimeMs`.
    */
-  public async warmInstrumentSpecs(): Promise<number> {
+  public async warmInstrumentSpecs(
+    options?: { notifyOpenExposure?: boolean; nowMs?: number }
+  ): Promise<number> {
     try {
       const list = await this.client.getInstrumentsInfo();
       let cached = 0;
@@ -1047,6 +1201,44 @@ export class ExecutionEngineV7 {
         if (norm && item.qtyStep > 0) {
           this.instrumentCache.set(norm, item);
           cached++;
+        }
+      }
+      if (options?.notifyOpenExposure) {
+        const cfg = this.getConfig();
+        const envScope: BybitEnvironment | undefined =
+          cfg.executionMode === 'AUTO_LIVE' ? cfg.bybitEnvironment : undefined;
+        const flagged: string[] = [];
+        const seenSyms = new Set<string>();
+        const checkSym = (sym: string, kind: 'OPEN_POS' | 'PENDING_ORD') => {
+          const norm = normalizeBybitSymbol(sym);
+          const tag = `${kind}:${norm}`;
+          if (seenSyms.has(tag)) return;
+          const spec = this.instrumentCache.get(norm);
+          if (!spec) return;
+          const nonTrading = spec.contractStatus !== undefined && spec.contractStatus !== 'Trading';
+          const hasDelivery =
+            typeof spec.deliveryTimeMs === 'number' &&
+            Number.isFinite(spec.deliveryTimeMs) &&
+            spec.deliveryTimeMs > 0;
+          if (nonTrading || hasDelivery) {
+            seenSyms.add(tag);
+            const delivStr = hasDelivery ? new Date(spec.deliveryTimeMs!).toISOString() : 'none';
+            flagged.push(`${norm} (${kind}, status=${spec.contractStatus ?? 'unknown'}, deliveryTime=${delivStr})`);
+          }
+        };
+        for (const p of this.store.getOpenPositions(cfg.executionMode, envScope)) {
+          checkSym(p.symbol, 'OPEN_POS');
+        }
+        for (const o of this.store.getPendingOrders(cfg.executionMode, envScope)) {
+          checkSym(o.symbol, 'PENDING_ORD');
+        }
+        if (flagged.length > 0) {
+          this.onAlert?.({
+            title: `Apex v7.2 Delisting-Warnung (${flagged.length})`,
+            message: `Aktive Exposure auf Delisting-/Non-Trading-Kontrakt(en): ${flagged.join('; ')}`,
+            priority: 'urgent',
+            tags: ['rotating_light', 'warning'],
+          });
         }
       }
       return cached;
@@ -1092,7 +1284,7 @@ export class ExecutionEngineV7 {
    * Fetches and maintains a verified contiguous 2,000+ closed-bar ring buffer per symbol:
    * - Cold boot: fetches up to 2 pages (`2,000` 1h bars -> 99.84% EMA(480) convergence, eliminating the 999-bar seed drift!)
    * - Warm hourly scans: fetches only newly closed delta bars (skipping 4h fetches on intermediate hours via exact closed-bar boundary math)
-   * - Automatic gap detection: falls back to full 2-page resync if any timestamp discontinuity is detected.
+   * - Delta splice check (`M-08`): checks contiguity only across the splice boundary so old exchange gaps never thrash full resyncs.
    */
   public async fetchConvergedClosedKlines(
     symbol: string,
@@ -1117,8 +1309,8 @@ export class ExecutionEngineV7 {
       if (missingClosedBars <= 20) {
         const deltaRaw = await this.client.getKlines(norm, interval, Math.min(50, missingClosedBars + 4));
         const deltaClosed = filterClosedBars(deltaRaw, intervalMs, nowMs);
-        const merged = mergeAndDeduplicateBars(existing, deltaClosed, maxCache);
-        if (hasContiguousSpacing(merged, intervalMs)) {
+        if (isDeltaSpliceContiguous(existing, deltaClosed, intervalMs)) {
+          const merged = mergeAndDeduplicateBars(existing, deltaClosed, maxCache);
           cacheMap.set(norm, merged);
           return merged;
         }
@@ -1150,9 +1342,24 @@ export class ExecutionEngineV7 {
   }
 
   public async runHourlyScanCycle(options: ScanCycleOptions = {}): Promise<ScanCycleResult> {
-    if (this.scanInFlightPromise) {
-      return this.scanInFlightPromise;
+    const incomingNowMs = options.nowMs ?? Date.now();
+    const incomingHourBucket = Math.floor(incomingNowMs / ONE_HOUR_MS);
+    const incomingExecuteEntries = options.executeEntries ?? true;
+
+    // BUG-04: Upgrade-capable coalescing — never swallow a scheduled executeEntries=true or newer-hour
+    // scan behind an in-flight read-only (/api/scan) or stale-hour boot scan!
+    while (this.scanInFlightPromise) {
+      const activeMeta = this.scanInFlightMeta;
+      const mustRerunAfter =
+        !activeMeta ||
+        (incomingExecuteEntries && !activeMeta.executeEntries) ||
+        incomingHourBucket > activeMeta.hourBucket;
+      const result = await this.scanInFlightPromise;
+      if (!mustRerunAfter || this.shuttingDown) {
+        return result;
+      }
     }
+
     if (this.shuttingDown) {
       const nowMs = options.nowMs ?? Date.now();
       const config = this.getConfig();
@@ -1172,10 +1379,17 @@ export class ExecutionEngineV7 {
 
     const promise = this.runHourlyScanCycleInner(options);
     this.scanInFlightPromise = promise;
+    this.scanInFlightMeta = {
+      executeEntries: incomingExecuteEntries,
+      hourBucket: incomingHourBucket,
+    };
     try {
       return await promise;
     } finally {
-      this.scanInFlightPromise = null;
+      if (this.scanInFlightPromise === promise) {
+        this.scanInFlightPromise = null;
+        this.scanInFlightMeta = null;
+      }
     }
   }
 
@@ -1191,20 +1405,33 @@ export class ExecutionEngineV7 {
     const entryFreshnessMs = options.entryFreshnessMs ?? 20 * 60_000;
     const warnings: string[] = [];
 
+    const currentHourBoundaryMs = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+    const expectedClosed1hOpenMs = currentHourBoundaryMs - ONE_HOUR_MS;
     const bars1hBySymbol = new Map<string, OhlcvBar[]>();
     const bars4hBySymbol = new Map<string, OhlcvBar[]>();
 
+    // OPT-02: Fetch/refresh 1h bars first, then synthesize 4h bars locally ONLY when >= 1,200
+    // strictly contiguous 1h bars are aligned (else fail-closed fallback to REST 240).
     await mapWithConcurrency(symbols, concurrency, async (symbol) => {
       try {
-        const [closed1h, closed4h] = await Promise.all([
-          options.bars1hBySymbol?.get(symbol)
-            ? Promise.resolve(filterClosedBars(options.bars1hBySymbol.get(symbol)!, ONE_HOUR_MS, nowMs))
-            : this.fetchConvergedClosedKlines(symbol, '60', nowMs),
-          options.bars4hBySymbol?.get(symbol)
-            ? Promise.resolve(filterClosedBars(options.bars4hBySymbol.get(symbol)!, FOUR_HOUR_MS, nowMs))
-            : this.fetchConvergedClosedKlines(symbol, '240', nowMs),
-        ]);
+        const closed1h = options.bars1hBySymbol?.get(symbol)
+          ? filterClosedBars(options.bars1hBySymbol.get(symbol)!, ONE_HOUR_MS, nowMs)
+          : await this.fetchConvergedClosedKlines(symbol, '60', nowMs);
         if (closed1h.length > 0) bars1hBySymbol.set(symbol, closed1h);
+
+        let closed4h: OhlcvBar[];
+        if (options.bars4hBySymbol?.get(symbol)) {
+          closed4h = filterClosedBars(options.bars4hBySymbol.get(symbol)!, FOUR_HOUR_MS, nowMs);
+        } else if (
+          !options.bars1hBySymbol &&
+          closed1h.length >= 1_200 &&
+          hasContiguousSpacing(closed1h, ONE_HOUR_MS, 1_200) &&
+          closed1h[closed1h.length - 1].open_time === expectedClosed1hOpenMs
+        ) {
+          closed4h = filterClosedBars(buildCausal4hBarsFrom1h(closed1h), FOUR_HOUR_MS, nowMs);
+        } else {
+          closed4h = await this.fetchConvergedClosedKlines(symbol, '240', nowMs);
+        }
         if (closed4h.length > 0) bars4hBySymbol.set(symbol, closed4h);
       } catch (err) {
         warnings.push(
@@ -1213,30 +1440,77 @@ export class ExecutionEngineV7 {
       }
     });
 
-    // At XX:00:05 UTC, ensure lagging symbols have rolled the just-closed (XX-1):00 1h bar so Breadth is 100% timestamp-aligned
-    const expectedClosed1hOpenMs = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS - ONE_HOUR_MS;
+    // OPT-02: Fix `lagging.length < symbols.length` (40 < 40 blackout bug!) with adaptive closed-bar roll barrier
+    // (non-funding: 4s base, funding hours 00/08/16 UTC: 8s base, capped at 25s past hour boundary;
+    // when klineRollRetryDelayMs === 0, perform at most 1 immediate retry and stop on stagnation so mock tests stay instant).
     const retryDelayMs = options.klineRollRetryDelayMs ?? 1_000;
     if (
       !options.bars1hBySymbol &&
       bars1hBySymbol.size > 0 &&
-      nowMs - (expectedClosed1hOpenMs + ONE_HOUR_MS) <= 45_000
+      nowMs - currentHourBoundaryMs <= 45_000
     ) {
-      const lagging = symbols.filter((sym) => {
-        const b = bars1hBySymbol.get(sym);
-        return b && b.length > 0 && b[b.length - 1].open_time < expectedClosed1hOpenMs;
-      });
-      if (lagging.length > 0 && lagging.length < symbols.length) {
-        if (retryDelayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-        }
-        await mapWithConcurrency(lagging, concurrency, async (symbol) => {
-          try {
-            const refreshed = await this.fetchConvergedClosedKlines(symbol, '60', nowMs);
-            if (refreshed.length > 0) bars1hBySymbol.set(symbol, refreshed);
-          } catch {
-            // Keep existing bars if retry fails
-          }
+      const getLagging = (): string[] =>
+        symbols.filter((sym) => {
+          const b = bars1hBySymbol.get(sym);
+          return b && b.length > 0 && b[b.length - 1].open_time < expectedClosed1hOpenMs;
         });
+
+      const snapshotMaxOpenKey = (syms: readonly string[]): string =>
+        syms
+          .map((sym) => {
+            const b = bars1hBySymbol.get(sym);
+            return b && b.length > 0 ? String(b[b.length - 1].open_time) : '0';
+          })
+          .join(',');
+
+      let lagging = getLagging();
+      if (lagging.length > 0) {
+        const curUtcHour = new Date(currentHourBoundaryMs).getUTCHours();
+        const isFundingHour = curUtcHour === 0 || curUtcHour === 8 || curUtcHour === 16;
+        const maxRetries = retryDelayMs === 0 ? 1 : 5;
+        const barrierDeadlineMs = currentHourBoundaryMs + 25_000;
+        const targetInitialWaitMs = isFundingHour ? 8_000 : 4_000;
+
+        for (let attempt = 0; attempt < maxRetries && lagging.length > 0; attempt++) {
+          const prevKey = snapshotMaxOpenKey(lagging);
+          if (retryDelayMs > 0) {
+            const realNowMs = Date.now();
+            const remainingBudgetMs = barrierDeadlineMs - realNowMs;
+            if (attempt > 0 && remainingBudgetMs <= 0) break;
+            const waitMs =
+              attempt === 0 && realNowMs >= currentHourBoundaryMs && realNowMs - currentHourBoundaryMs < targetInitialWaitMs
+                ? Math.min(retryDelayMs * 2, targetInitialWaitMs - (realNowMs - currentHourBoundaryMs), 3_000)
+                : Math.min(retryDelayMs, Math.max(0, remainingBudgetMs));
+            if (waitMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, waitMs));
+            }
+          }
+          await mapWithConcurrency(lagging, concurrency, async (symbol) => {
+            try {
+              const refreshed = await this.fetchConvergedClosedKlines(symbol, '60', nowMs);
+              if (refreshed.length > 0) {
+                bars1hBySymbol.set(symbol, refreshed);
+                // Refresh synthesized 4h if we crossed a 4h boundary cleanly
+                if (
+                  !options.bars4hBySymbol?.get(symbol) &&
+                  refreshed.length >= 1_200 &&
+                  hasContiguousSpacing(refreshed, ONE_HOUR_MS, 1_200) &&
+                  refreshed[refreshed.length - 1].open_time === expectedClosed1hOpenMs
+                ) {
+                  const synth4h = filterClosedBars(buildCausal4hBarsFrom1h(refreshed), FOUR_HOUR_MS, nowMs);
+                  if (synth4h.length > 0) bars4hBySymbol.set(symbol, synth4h);
+                }
+              }
+            } catch {
+              // Keep existing bars if retry fails
+            }
+          });
+          const nextLagging = getLagging();
+          if (retryDelayMs === 0 && nextLagging.length === lagging.length && snapshotMaxOpenKey(nextLagging) === prevKey) {
+            break; // Deterministic mock stagnation — do not spin
+          }
+          lagging = nextLagging;
+        }
       }
     }
 
@@ -1399,19 +1673,40 @@ export class ExecutionEngineV7 {
     const eligibleAfterFunding: PureSignalV7[] = [];
     const executionBlocked: Array<{ signal: PureSignalV7; reason: string }> = [];
     const prefetchedBboBySymbol = new Map<string, BybitTickerBbo>();
+    const needsE1FundingBatch = breadthEligible.some(
+      (sig) =>
+        (sig.sleeve ?? 'E1_PURE') === 'E1_PURE' &&
+        config.e1AdverseFundingVetoBps > 0 &&
+        options.fundingRateBySymbol?.get(sig.symbol) === undefined
+    );
+    if (needsE1FundingBatch && typeof this.client.getAllTickersBbo === 'function') {
+      try {
+        const batch = await this.client.getAllTickersBbo();
+        for (const [sym, bbo] of batch) {
+          prefetchedBboBySymbol.set(sym, bbo);
+        }
+      } catch {
+        // Fallback to per-symbol getTickerBbo below
+      }
+    }
 
     // GUARD-2 Rule #1: E1 Crowded-Funding Veto (NEVER applied to S4B_XSEC!)
     for (const sig of breadthEligible) {
       const sigSleeve: SleeveId = sig.sleeve ?? 'E1_PURE';
       if (sigSleeve === 'E1_PURE' && config.e1AdverseFundingVetoBps > 0) {
         let fundingRateDecimal = options.fundingRateBySymbol?.get(sig.symbol);
-        let bboForFunding: BybitTickerBbo | null = prefetchedBboBySymbol.get(sig.symbol) ?? null;
+        let bboForFunding: BybitTickerBbo | null =
+          prefetchedBboBySymbol.get(normalizeBybitSymbol(sig.symbol)) ?? null;
         if (fundingRateDecimal === undefined) {
           const bbo = bboForFunding ?? (await this.client.getTickerBbo(sig.symbol).catch(() => null));
           if (bbo) {
             bboForFunding = bbo;
-            prefetchedBboBySymbol.set(sig.symbol, bbo);
+            prefetchedBboBySymbol.set(normalizeBybitSymbol(sig.symbol), bbo);
             fundingRateDecimal = bbo.fundingRate;
+          } else {
+            warnings.push(
+              `GUARD-2 funding BBO unavailable for ${sig.symbol}; adverse funding veto could not evaluate`
+            );
           }
         }
         const normSym = normalizeBybitSymbol(sig.symbol);
@@ -1603,6 +1898,7 @@ export class ExecutionEngineV7 {
       const knownSymbols = new Set([
         ...this.store.getOpenPositions('AUTO_LIVE', envScope).map((p) => normalizeBybitSymbol(p.symbol)),
         ...this.store.getPendingOrders('AUTO_LIVE', envScope).map((o) => normalizeBybitSymbol(o.symbol)),
+        ...this.store.getPlacementIntents('AUTO_LIVE', envScope).map((i) => normalizeBybitSymbol(i.symbol)),
       ]);
       const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
       if (collision.blockAutoLive) {
@@ -1640,6 +1936,26 @@ export class ExecutionEngineV7 {
         continue;
       }
 
+      // BUG-01: Never double-enter a symbol with an unreconciled placement_intent (INV_03)
+      if (
+        config.executionMode === 'AUTO_LIVE' &&
+        this.store
+          .getPlacementIntents('AUTO_LIVE', envScope)
+          .some((i) => normalizeBybitSymbol(i.symbol) === normalizeBybitSymbol(sig.symbol))
+      ) {
+        const intentBlock = `PLACEMENT_INTENT_PENDING: ${sig.symbol} awaiting exchange intent reconciliation`;
+        executionBlocked.push({ signal: sig, reason: intentBlock });
+        outcomes.push({
+          signalId: sig.id,
+          sleeve,
+          symbol: sig.symbol,
+          action: sig.action,
+          placed: false,
+          reason: intentBlock,
+        });
+        continue;
+      }
+
       const openPositions = this.store.getOpenPositions(config.executionMode, envScope);
       const pendingOrders = this.store.getPendingOrders(config.executionMode, envScope);
       const slotCheck = checkDualSleevePortfolioSlots({
@@ -1671,12 +1987,13 @@ export class ExecutionEngineV7 {
           availableBalanceUsd: remainingAvailableBalanceUsd,
           nowMs,
           config,
-          entryOrderType: config.entryOrderType,
+          entryOrderType: resolveSleeveEntryOrderType(sleeve, config),
           instrumentOverrides: options.instrumentOverrides,
           postOnlyVerifyDelayMs: options.postOnlyVerifyDelayMs,
           marketVolRatio24v30d: breadth.marketVolRatio24v30d,
           drawdownPct: safe04.drawdownPct,
-          prefetchedBbo: prefetchedBboBySymbol.get(sig.symbol),
+          // OPT-02: Placed orders ALWAYS fetch fresh per-symbol getTickerBbo (never stale batch snapshot!)
+          prefetchedBbo: undefined,
         });
         outcomes.push(outcome);
         if (!outcome.placed) {
@@ -1858,7 +2175,8 @@ export class ExecutionEngineV7 {
     const sleeve: SleeveId = signal.sleeve ?? 'E1_PURE';
     const nowMs = params.nowMs ?? Date.now();
     const config = params.config ?? this.getConfig();
-    const orderStyle: EntryOrderType = params.entryOrderType ?? config.entryOrderType ?? 'IOC_LIMIT';
+    const orderStyle: EntryOrderType =
+      params.entryOrderType ?? resolveSleeveEntryOrderType(sleeve, config) ?? 'IOC_LIMIT';
     const envScope: BybitEnvironment | undefined =
       config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
     // [P1-LF-01] Strictly mode- and env-scoped orderLinkId (sh_/d_/t_/m_); never fall back to unscoped legacyLinkId!
@@ -1917,10 +2235,51 @@ export class ExecutionEngineV7 {
         };
       }
 
+      const effectiveTimeStopHours =
+        signal.timeStopHoursOverride ??
+        (sleeve === 'S4B_XSEC' ? config.s4bTimeStopHours : config.timeStopHours);
+
       const instrument = await this.resolveInstrumentSpec(
         signal.symbol,
         params.instrumentOverrides
       );
+
+      // NEW-01: Zero-parameter pre-delisting, non-Trading & isPreListing entry veto
+      if (instrument.contractStatus !== undefined && instrument.contractStatus !== 'Trading') {
+        return {
+          signalId: signal.id,
+          sleeve,
+          symbol: signal.symbol,
+          action: signal.action,
+          placed: false,
+          reason: `NEW-01_CONTRACT_NOT_TRADING: ${instrument.symbol} status=${instrument.contractStatus}`,
+        };
+      }
+      if (instrument.isPreListing === true) {
+        return {
+          signalId: signal.id,
+          sleeve,
+          symbol: signal.symbol,
+          action: signal.action,
+          placed: false,
+          reason: `NEW-01_PRE_LISTING_VETO: ${instrument.symbol} isPreListing=true`,
+        };
+      }
+      if (
+        typeof instrument.deliveryTimeMs === 'number' &&
+        Number.isFinite(instrument.deliveryTimeMs) &&
+        instrument.deliveryTimeMs > 0 &&
+        instrument.deliveryTimeMs <= nowMs + effectiveTimeStopHours * ONE_HOUR_MS + 24 * ONE_HOUR_MS
+      ) {
+        return {
+          signalId: signal.id,
+          sleeve,
+          symbol: signal.symbol,
+          action: signal.action,
+          placed: false,
+          reason: `NEW-01_DELISTING_SOON_VETO: ${instrument.symbol} deliveryTime=${new Date(instrument.deliveryTimeMs).toISOString()}`,
+        };
+      }
       const tickSize = resolveTickSize(instrument, signal.entryPrice);
       const signalLimitPrice =
         orderStyle === 'POST_ONLY'
@@ -1970,6 +2329,23 @@ export class ExecutionEngineV7 {
 
       let activeOrderLinkId = baseOrderLinkId;
       let bybitOrderId: string | null = null;
+      let entrySpreadBps: number | null = null;
+      const computeSpreadBps = (bid: number | undefined, ask: number | undefined): number | null => {
+        if (
+          typeof bid !== 'number' ||
+          typeof ask !== 'number' ||
+          !Number.isFinite(bid) ||
+          !Number.isFinite(ask) ||
+          bid <= 0 ||
+          ask <= 0 ||
+          ask < bid
+        ) {
+          return null;
+        }
+        const mid = (bid + ask) / 2;
+        if (!(mid > 0)) return null;
+        return Number((((ask - bid) / mid) * 10_000).toFixed(2));
+      };
 
       // [P1-LF-02] Compute raw sizing without margin check first, cap qty to baseSignalSizing.qty,
       // then re-validate effectiveMinNotional and free margin on the capped notional & exact leverage.
@@ -2033,6 +2409,7 @@ export class ExecutionEngineV7 {
             if (bbo) {
               bboBid = bbo.bid1Price;
               bboAsk = bbo.ask1Price;
+              entrySpreadBps = computeSpreadBps(bbo.bid1Price, bbo.ask1Price);
             }
           } catch {
             // Proceed with signal-anchored slippage cap if public ticker transiently unavailable
@@ -2101,8 +2478,10 @@ export class ExecutionEngineV7 {
               positionIdx: 0,
             });
             bybitOrderId = placed.orderId || null;
+            this.onExchangeWrite?.();
           } catch (err) {
             if (err instanceof BybitApiError && err.retCode === 110072) {
+              // BUG-01: 110072 proves orderLinkId EXISTS on Bybit; keep intent on transient miss!
               const existingActive = await this.client
                 .getOpenOrders(signal.symbol, {
                   openOnly: 0,
@@ -2112,15 +2491,17 @@ export class ExecutionEngineV7 {
               const matched =
                 existingActive.find((o) => o.orderLinkId === activeOrderLinkId) ??
                 (
-                  await this.client.getOpenOrders(signal.symbol, {
-                    openOnly: 1,
-                    orderLinkId: activeOrderLinkId,
-                  })
+                  await this.client
+                    .getOpenOrders(signal.symbol, {
+                      openOnly: 1,
+                      orderLinkId: activeOrderLinkId,
+                    })
+                    .catch(() => [])
                 ).find((o) => o.orderLinkId === activeOrderLinkId);
               if (matched) {
                 bybitOrderId = matched.orderId || null;
+                this.onExchangeWrite?.();
               } else {
-                clearLiveIntentIfAny();
                 throw err;
               }
             } else {
@@ -2176,6 +2557,7 @@ export class ExecutionEngineV7 {
                   ? params.prefetchedBbo
                   : await this.client.getTickerBbo(signal.symbol);
               if (bbo) {
+                entrySpreadBps = computeSpreadBps(bbo.bid1Price, bbo.ask1Price);
                 const clamped = clampPostOnlyLimitToBbo({
                   signalLimitPrice,
                   slPrice,
@@ -2183,7 +2565,8 @@ export class ExecutionEngineV7 {
                   tickSize,
                   bid1Price: bbo.bid1Price,
                   ask1Price: bbo.ask1Price,
-                  extraMakerTicks: attempt,
+                  // OPT-05: Preserve FIFO queue priority on Retry #1 before stepping 1 tick back on Retry #2
+                  extraMakerTicks: attempt <= 1 ? 0 : attempt - 1,
                 });
                 if (!clamped.ok) {
                   clearLiveIntentIfAny();
@@ -2245,6 +2628,8 @@ export class ExecutionEngineV7 {
               createdAtMs: nowMs,
             });
 
+            let postOnlyRejected = false;
+            let rejectReasonText = '';
             try {
               const placed = await this.client.placePostOnlyLimitOrder({
                 symbol: signal.symbol,
@@ -2256,26 +2641,40 @@ export class ExecutionEngineV7 {
                 positionIdx: 0,
               });
               bybitOrderId = placed.orderId || null;
+              this.onExchangeWrite?.();
             } catch (err) {
               if (err instanceof BybitApiError && err.retCode === 110072) {
-                const existingOnExchange = await this.client.getOpenOrders(signal.symbol, {
-                  openOnly: 0,
-                  orderLinkId: activeOrderLinkId,
-                });
+                // BUG-01: Never delete intent when 110072 proved orderLinkId exists on Bybit!
+                const existingOnExchange = await this.client
+                  .getOpenOrders(signal.symbol, {
+                    openOnly: 0,
+                    orderLinkId: activeOrderLinkId,
+                  })
+                  .catch(() => []);
                 const matched =
                   existingOnExchange.find((o) => o.orderLinkId === activeOrderLinkId) ??
                   (
-                    await this.client.getOpenOrders(signal.symbol, {
-                      openOnly: 1,
-                      orderLinkId: activeOrderLinkId,
-                    })
+                    await this.client
+                      .getOpenOrders(signal.symbol, {
+                        openOnly: 1,
+                        orderLinkId: activeOrderLinkId,
+                      })
+                      .catch(() => [])
                   ).find((o) => o.orderLinkId === activeOrderLinkId);
                 if (matched) {
                   bybitOrderId = matched.orderId || null;
+                  this.onExchangeWrite?.();
                 } else {
-                  clearLiveIntentIfAny();
                   throw err;
                 }
+              } else if (
+                err instanceof BybitApiError &&
+                (err.retCode === 170070 || /PostOnly/i.test(err.retMsg))
+              ) {
+                // OPT-05: Catch synchronous PostOnly rejection (e.g. 170070) inside retry loop
+                postOnlyRejected = true;
+                rejectReasonText = `${err.retCode}:${err.retMsg}`;
+                this.onExchangeWrite?.();
               } else {
                 if (err instanceof BybitApiError) {
                   clearLiveIntentIfAny();
@@ -2284,44 +2683,46 @@ export class ExecutionEngineV7 {
               }
             }
 
-            if (verifyDelayMs > 0) {
-              await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
-            }
-            let postOnlyRejected = false;
-            let rejectReasonText = '';
-            try {
-              const statusList = await this.client.getOpenOrders(signal.symbol, {
-                openOnly: 1,
-                orderLinkId: activeOrderLinkId,
-              });
-              const statusItem = statusList.find(
-                (o) =>
-                  o.orderLinkId === activeOrderLinkId ||
-                  (bybitOrderId !== null && o.orderId === bybitOrderId)
-              );
-              if (
-                statusItem &&
-                statusItem.cumExecQty <= 0 &&
-                (statusItem.orderStatus === 'Cancelled' || statusItem.orderStatus === 'Rejected')
-              ) {
-                rejectReasonText = statusItem.rejectReason || statusItem.orderStatus;
-                if (statusItem.rejectReason === 'EC_PostOnlyWillTakeLiquidity') {
-                  postOnlyRejected = true;
-                } else {
-                  // Immediate exchange rejection (e.g. EC_InsufficientBalance) -> do NOT insert ghost PENDING_LIMIT!
-                  clearLiveIntentIfAny();
-                  return {
-                    signalId: signal.id,
-                    sleeve,
-                    symbol: signal.symbol,
-                    action: signal.action,
-                    placed: false,
-                    reason: `BYBIT_ORDER_REJECTED (${rejectReasonText})`,
-                  };
-                }
+            if (!postOnlyRejected) {
+              if (verifyDelayMs > 0) {
+                await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
               }
-            } catch {
-              // Best-effort verification; reconciler handles subsequent tracking
+              try {
+                const statusList = await this.client.getOpenOrders(signal.symbol, {
+                  openOnly: 1,
+                  orderLinkId: activeOrderLinkId,
+                });
+                const statusItem = statusList.find(
+                  (o) =>
+                    o.orderLinkId === activeOrderLinkId ||
+                    (bybitOrderId !== null && o.orderId === bybitOrderId)
+                );
+                if (
+                  statusItem &&
+                  statusItem.cumExecQty <= 0 &&
+                  (statusItem.orderStatus === 'Cancelled' || statusItem.orderStatus === 'Rejected')
+                ) {
+                  rejectReasonText = statusItem.rejectReason || statusItem.orderStatus;
+                  if (statusItem.rejectReason === 'EC_PostOnlyWillTakeLiquidity') {
+                    postOnlyRejected = true;
+                    this.onExchangeWrite?.();
+                  } else {
+                    // Immediate exchange rejection (e.g. EC_InsufficientBalance) -> do NOT insert ghost PENDING_LIMIT!
+                    clearLiveIntentIfAny();
+                    this.onExchangeWrite?.();
+                    return {
+                      signalId: signal.id,
+                      sleeve,
+                      symbol: signal.symbol,
+                      action: signal.action,
+                      placed: false,
+                      reason: `BYBIT_ORDER_REJECTED (${rejectReasonText})`,
+                    };
+                  }
+                }
+              } catch {
+                // Best-effort verification; reconciler handles subsequent tracking
+              }
             }
 
             if (!postOnlyRejected) {
@@ -2351,9 +2752,6 @@ export class ExecutionEngineV7 {
       const effectiveLimitTtlMs =
         signal.limitTtlMsOverride ??
         (sleeve === 'S4B_XSEC' ? config.s4bLimitTtlMs : config.limitTtlMs);
-      const effectiveTimeStopHours =
-        signal.timeStopHoursOverride ??
-        (sleeve === 'S4B_XSEC' ? config.s4bTimeStopHours : config.timeStopHours);
 
       // Preserve structural Swing16 / ATR Chandelier distances (never shrink Chandelier on adverse entry drift!)
       const structuralSlDist = origSlDist > 0 ? origSlDist : Math.abs(limitPrice - slPrice);
@@ -2392,6 +2790,8 @@ export class ExecutionEngineV7 {
         filledAtMs: null,
         fillPrice: null,
         cancelReason: null,
+        entryOrderType: orderStyle,
+        entrySpreadBps,
       };
 
       this.store.insertOrderAndClearIntent(order);

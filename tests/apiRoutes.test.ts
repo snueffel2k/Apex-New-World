@@ -161,7 +161,7 @@ test('API routes enforce Owner PIN, liveExecutionPermitted, BYBIT_ENV, isolatedM
       bybitEnvironment: string;
     };
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '7.1.0');
+    assert.equal(healthJson.version, '7.2.0');
     assert.equal(healthJson.executionMode, 'SHADOW');
     assert.equal(healthJson.bybitEnvironment, 'DEMO');
 

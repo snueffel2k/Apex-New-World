@@ -52,7 +52,14 @@ Trage in `/opt/apex-v7/.env` deine Werte ein (für `OWNER_PIN` bitte eine starke
   OWNER_PIN="REPLACE_WITH_STRONG_8PLUS_PIN"
   APEX_VAULT_SECRET="<64-zeichen-hex-random>"
   OWNER_TOTP_SECRET=""
-  RISK_PCT="1.0"
+  RISK_PCT="0.5"
+  S4B_ENABLED="true"
+  S4B_RISK_PCT="0.5"
+  S4B_ALLOW_LONG="false"
+  E1_MAX_PIT_RANK="15"
+  INVERSE_VOL_ENABLED="false"
+  CPPI_MODE="OFF"
+  CHANDELIER_MODE="BAR_1H_MARK"
   BREADTH_MODE="ALL40_40PCT"
   ```
 * `APEX_VAULT_SECRET` erzeugen:
@@ -125,11 +132,11 @@ ssh -L 3000:127.0.0.1:3000 user@vps-ip
 ## 5. Updates ausrollen & SQLite-Backup
 
 ```bash
-# Update
-cd /opt/apex-v7 && git pull && docker compose up -d --build
+# Empfohlen: Zero-Upsie Deploy (VACUUM INTO Backup, Health-Check, Auto-Rollback)
+cd /opt/apex-v7 && ./scripts/deploy.sh
 
-# Schnelles Online-Backup der SQLite-DB
-sqlite3 /opt/apex-v7/data/apex_v7.sqlite ".backup '/opt/apex-v7/data/apex_v7_backup.sqlite'"
+# Optional: alte Docker-Images nach erfolgreichem Deploy aufräumen
+docker image prune -f
 ```
 
 *(Falls du lieber ohne Docker direkt mit Node.js `>= 22.18` (natives Type-Stripping) + `systemd` laufen willst, liegt eine fertige Unit-Datei unter `deploy/apex-v7.service` — stelle sicher, dass `npm run build` vorher gelaufen ist und der User `apex` Schreibrechte auf `/opt/apex-v7/data` besitzt.)*

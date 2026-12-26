@@ -16,6 +16,7 @@ export interface BybitHttpRequest {
 export interface BybitHttpResponse {
   statusCode: number;
   body: string;
+  headers?: Record<string, string | string[] | undefined>;
 }
 
 export type BybitTransport = (req: BybitHttpRequest) => Promise<BybitHttpResponse>;
@@ -237,7 +238,14 @@ export function createIpv4HttpsTransport(): BybitTransport {
             finishResolve({
               statusCode: res.statusCode ?? 0,
               body: Buffer.concat(chunks).toString('utf8'),
+              headers: res.headers as Record<string, string | string[] | undefined>,
             });
+          });
+          res.on('aborted', () => finishReject(new Error(`Bybit IPv4 response aborted for ${reqOpts.method} ${parsed.pathname}`)));
+          res.on('close', () => {
+            if (!res.complete) {
+              finishReject(new Error(`Bybit IPv4 response closed prematurely for ${reqOpts.method} ${parsed.pathname}`));
+            }
           });
           res.on('error', (err) => finishReject(err));
         }
@@ -287,6 +295,11 @@ export class BybitV5Client {
     { verifiedAtMs: number; result: { oneWayMode: boolean; detectedPositionIdx: number[] } }
   >();
   private readonly oneWayModeCacheTtlMs = 5 * 60_000;
+  private accountInfoCache: {
+    verifiedAtMs: number;
+    result: { marginMode: string; unifiedMarginStatus?: number };
+  } | null = null;
+  private readonly accountInfoCacheTtlMs = 60_000;
 
   constructor(options: BybitV5ClientOptions = {}) {
     this.baseUrl = resolveBybitBaseUrl(options);
@@ -367,8 +380,42 @@ export class BybitV5Client {
       msg.includes('econnreset') ||
       msg.includes('etimedout') ||
       msg.includes('eai_again') ||
-      msg.includes('socket hang up')
+      msg.includes('epipe') ||
+      msg.includes('aborted') ||
+      msg.includes('closed prematurely') ||
+      msg.includes('socket hang up') ||
+      msg.includes('tls')
     );
+  }
+
+  private resolveRateLimitWaitMs(
+    headers: Record<string, string | string[] | undefined> | undefined,
+    attempt: number
+  ): number {
+    if (headers) {
+      let rawHeader: string | string[] | undefined;
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === 'x-bapi-limit-reset-timestamp') {
+          rawHeader = v;
+          break;
+        }
+      }
+      const headerStr = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+      const resetTsMs = headerStr !== undefined ? Number(headerStr) : Number.NaN;
+      if (Number.isFinite(resetTsMs) && resetTsMs > 0) {
+        const serverNowMs = this.nowFn() + this.serverTimeOffsetMs;
+        const deltaMs = resetTsMs - serverNowMs;
+        return Math.max(50, Math.min(5_000, Math.round(deltaMs)));
+      }
+    }
+    if (this.retryDelayMs <= 0) return 0;
+    const expMs = this.retryDelayMs * 2 ** attempt;
+    const jitter = 0.5 + Math.random() * 0.5;
+    return Math.min(5_000, Math.round(expMs * jitter));
+  }
+
+  public invalidateAccountInfoCache(): void {
+    this.accountInfoCache = null;
   }
 
   private async rawRequest<T>(
@@ -414,6 +461,7 @@ export class BybitV5Client {
         headers['X-BAPI-RECV-WINDOW'] = String(this.recvWindowMs);
       }
 
+      let lastRespHeaders: Record<string, string | string[] | undefined> | undefined;
       try {
         const resp = await this.transport({
           method,
@@ -423,6 +471,7 @@ export class BybitV5Client {
           timeoutMs: this.timeoutMs,
           freshSocket: attempt > 0,
         });
+        lastRespHeaders = resp.headers;
 
         if (resp.statusCode === 429 || (resp.statusCode >= 500 && resp.statusCode <= 599)) {
           throw new RetryableHttpStatusError(endpoint, resp.statusCode);
@@ -439,16 +488,25 @@ export class BybitV5Client {
           return parsed;
         }
 
-        // 10002: invalid timestamp / clock skew -> resync once and retry
-        if (parsed.retCode === 10002 && !clockSynced && endpoint !== '/v5/market/time') {
+        if (parsed.retCode === 110007 || parsed.retCode === 10001 || parsed.retCode === 10032) {
+          this.invalidateAccountInfoCache();
+        }
+
+        // 10002: invalid timestamp / clock skew -> resync once and retry (skip on final exhausted attempt)
+        if (
+          parsed.retCode === 10002 &&
+          !clockSynced &&
+          attempt < this.maxRetries &&
+          endpoint !== '/v5/market/time'
+        ) {
           clockSynced = true;
           await this.syncServerTime();
           continue;
         }
 
-        // 10006: too many visits / rate limit -> backoff and retry
+        // 10006: too many visits / rate limit -> header-aware jittered backoff and retry
         if (parsed.retCode === 10006 && attempt < this.maxRetries) {
-          await sleep(this.retryDelayMs * (attempt + 1));
+          await sleep(this.resolveRateLimitWaitMs(resp.headers, attempt));
           continue;
         }
 
@@ -462,7 +520,7 @@ export class BybitV5Client {
           (typeof params.orderLinkId === 'string' && params.orderLinkId.length > 0);
 
         if (attempt < this.maxRetries && canRetryPostCreate && this.isRetryableTransportError(err)) {
-          await sleep(this.retryDelayMs * (attempt + 1));
+          await sleep(this.resolveRateLimitWaitMs(lastRespHeaders, attempt));
           continue;
         }
         throw err;
@@ -544,28 +602,47 @@ export class BybitV5Client {
   }
 
   public async getInstrumentsInfo(symbol?: string): Promise<BybitInstrumentSpec[]> {
-    const res = await this.rawRequest<{
-      list?: Array<{
-        symbol: string;
-        status?: string;
-        fundingInterval?: string | number;
-        isPreListing?: boolean;
-        lotSizeFilter?: { minOrderQty?: string; qtyStep?: string; minNotionalValue?: string };
-        priceFilter?: { tickSize?: string };
-        leverageFilter?: { maxLeverage?: string };
-      }>;
-    }>(
-      'GET',
-      '/v5/market/instruments-info',
-      { category: 'linear', symbol, limit: symbol ? undefined : 1000 },
-      false
-    );
+    type RawInstrument = {
+      symbol: string;
+      status?: string;
+      fundingInterval?: string | number;
+      isPreListing?: boolean;
+      deliveryTime?: string | number;
+      lotSizeFilter?: { minOrderQty?: string; qtyStep?: string; minNotionalValue?: string };
+      priceFilter?: { tickSize?: string };
+      leverageFilter?: { maxLeverage?: string };
+    };
+    const allItems: RawInstrument[] = [];
+    let cursor: string | undefined;
+    const maxPages = symbol ? 1 : 10;
 
-    return (res.result?.list ?? []).map((item) => {
+    for (let page = 0; page < maxPages; page++) {
+      const res = await this.rawRequest<{
+        list?: RawInstrument[];
+        nextPageCursor?: string;
+      }>(
+        'GET',
+        '/v5/market/instruments-info',
+        { category: 'linear', symbol, limit: symbol ? undefined : 1000, cursor },
+        false
+      );
+      const batch = res.result?.list ?? [];
+      allItems.push(...batch);
+      const nextCursor = typeof res.result?.nextPageCursor === 'string' ? res.result.nextPageCursor.trim() : '';
+      if (!nextCursor || symbol || batch.length === 0) break;
+      cursor = nextCursor;
+    }
+
+    return allItems.map((item) => {
       const parsedMinNotional = parseBybitPositiveNumber(item.lotSizeFilter?.minNotionalValue) ?? 5;
       const fundingIntervalMin = parseBybitPositiveNumber(item.fundingInterval) ?? undefined;
       const contractStatus = typeof item.status === 'string' && item.status.trim() !== '' ? item.status.trim() : undefined;
       const isPreListing = typeof item.isPreListing === 'boolean' ? item.isPreListing : undefined;
+      const parsedDeliveryMs = parseBybitPositiveNumber(item.deliveryTime);
+      const deliveryTimeMs =
+        parsedDeliveryMs !== null && Number.isFinite(parsedDeliveryMs) && parsedDeliveryMs > 0
+          ? parsedDeliveryMs
+          : undefined;
       return {
         symbol: item.symbol,
         minQty: parseBybitPositiveNumber(item.lotSizeFilter?.minOrderQty) ?? 0,
@@ -576,6 +653,7 @@ export class BybitV5Client {
         ...(fundingIntervalMin !== undefined ? { fundingIntervalMin } : {}),
         ...(contractStatus !== undefined ? { contractStatus } : {}),
         ...(isPreListing !== undefined ? { isPreListing } : {}),
+        ...(deliveryTimeMs !== undefined ? { deliveryTimeMs } : {}),
       };
     });
   }
@@ -879,11 +957,12 @@ export class BybitV5Client {
       const markPrice = parseBybitPositiveNumber(item.markPrice) ?? 0;
       const fundingRate = parseBybitNumber(item.fundingRate);
       const fundingIntervalHour = parseBybitPositiveNumber(item.fundingIntervalHour);
-      if (bid1Price <= 0 && ask1Price <= 0 && lastPrice <= 0 && markPrice <= 0) continue;
+      // Fail-closed: NEVER spoof missing bid1/ask1 with lastPrice/markPrice (OPT-02 empty-book guard)
+      if (bid1Price <= 0 || ask1Price <= 0) continue;
       out.set(sym, {
         symbol: sym,
-        bid1Price: bid1Price > 0 ? bid1Price : lastPrice || markPrice,
-        ask1Price: ask1Price > 0 ? ask1Price : lastPrice || markPrice,
+        bid1Price,
+        ask1Price,
         lastPrice: lastPrice > 0 ? lastPrice : markPrice || bid1Price,
         markPrice: markPrice > 0 ? markPrice : lastPrice || bid1Price,
         ...(fundingRate !== null ? { fundingRate } : {}),
@@ -1210,25 +1289,44 @@ export class BybitV5Client {
     );
   }
 
-  public async getAccountInfo(): Promise<{ marginMode: string; unifiedMarginStatus?: number }> {
+  public async getAccountInfo(
+    options?: { force?: boolean }
+  ): Promise<{ marginMode: string; unifiedMarginStatus?: number }> {
+    const nowMs = this.nowFn();
+    if (
+      !options?.force &&
+      this.accountInfoCache &&
+      this.accountInfoCache.result.marginMode === 'ISOLATED_MARGIN' &&
+      nowMs - this.accountInfoCache.verifiedAtMs < this.accountInfoCacheTtlMs
+    ) {
+      return this.accountInfoCache.result;
+    }
     const res = await this.rawRequest<{ marginMode?: string; unifiedMarginStatus?: number }>(
       'GET',
       '/v5/account/info',
       {},
       true
     );
-    return {
+    const result = {
       marginMode: String(res.result?.marginMode ?? ''),
       unifiedMarginStatus: res.result?.unifiedMarginStatus,
     };
+    if (result.marginMode === 'ISOLATED_MARGIN') {
+      this.accountInfoCache = { verifiedAtMs: nowMs, result };
+    } else {
+      this.accountInfoCache = null;
+    }
+    return result;
   }
 
   public async setMarginMode(
     marginMode: 'ISOLATED_MARGIN' | 'REGULAR_MARGIN' | 'PORTFOLIO_MARGIN'
   ): Promise<{ reasons: Array<{ reasonCode: string; reasonMsg: string }> }> {
+    this.invalidateAccountInfoCache();
     const res = await this.rawRequest<{
       reasons?: Array<{ reasonCode: string; reasonMsg: string }>;
     }>('POST', '/v5/account/set-margin-mode', { setMarginMode: marginMode }, true);
+    this.invalidateAccountInfoCache();
     return {
       reasons: res.result?.reasons ?? [],
     };

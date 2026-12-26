@@ -55,21 +55,22 @@ export interface SleeveFullStackReference {
 }
 
 /**
- * Reference expectations & N-dependent 90%-confidence corridors calibrated directly on the
- * unmodified 22.3-month Bybit V5 Full-Stack Replay (`runFullStackReplay`, 40 Coins,
- * 2025-01-15 .. 2026-11-22, 600 trades, 0 invariant violations, $0.0006 accounting drift).
+ * Reference expectations calibrated on the verified 48M PIT Truth-Engine `H3_EQUAL_RISK_700`
+ * (`C1_VIP0_BASE`, `docs/research/trial_register.json`, N=1,152, 0 violations).
+ * Note: `fillRatePct` and N-dependent bootstrap `bands` remain inherited from the
+ * 22.3M Full-Stack Replay (`N=600`) until a 48M bootstrap pass is committed.
  */
-export const FULLSTACK_22M_REFERENCE: {
+export const FULLSTACK_48M_H3_REFERENCE: {
   source: string;
   sleeves: Record<SleeveId | 'ALL', SleeveFullStackReference>;
 } = {
-  source: 'Bybit V5 Full-Stack Replay (22,3M · 40 Coins · N=600 · 0 Violations)',
+  source: '48M PIT H3_EQUAL_RISK_700 C1 (N=1,152 · 0 Violations; Bands/Fill-Ref aus 22,3M)',
   sleeves: {
     ALL: {
-      avgTrueR: 0.099,
-      winRatePct: 39.5,
+      avgTrueR: 0.100,
+      winRatePct: 38.0,
       fillRatePct: 94.3,
-      avgFundingR: -0.0034,
+      avgFundingR: -0.0012,
       bands: [
         { sampleN: 15, p05AvgR: -0.457, p10AvgR: -0.357, p50AvgR: 0.062, p90AvgR: 0.605, p05WinPct: 20.0, p90WinPct: 53.3 },
         { sampleN: 25, p05AvgR: -0.344, p10AvgR: -0.261, p50AvgR: 0.076, p90AvgR: 0.482, p05WinPct: 24.0, p90WinPct: 52.0 },
@@ -79,10 +80,10 @@ export const FULLSTACK_22M_REFERENCE: {
       ],
     },
     E1_PURE: {
-      avgTrueR: 0.103,
-      winRatePct: 39.8,
+      avgTrueR: 0.113,
+      winRatePct: 38.0,
       fillRatePct: 99.0,
-      avgFundingR: -0.0012,
+      avgFundingR: -0.0026,
       bands: [
         { sampleN: 15, p05AvgR: -0.452, p10AvgR: -0.346, p50AvgR: 0.079, p90AvgR: 0.577, p05WinPct: 20.0, p90WinPct: 53.3 },
         { sampleN: 25, p05AvgR: -0.343, p10AvgR: -0.258, p50AvgR: 0.084, p90AvgR: 0.486, p05WinPct: 24.0, p90WinPct: 52.0 },
@@ -92,10 +93,10 @@ export const FULLSTACK_22M_REFERENCE: {
       ],
     },
     S4B_XSEC: {
-      avgTrueR: 0.096,
-      winRatePct: 39.3,
+      avgTrueR: 0.092,
+      winRatePct: 38.0,
       fillRatePct: 90.5,
-      avgFundingR: -0.005,
+      avgFundingR: -0.0003,
       bands: [
         { sampleN: 15, p05AvgR: -0.462, p10AvgR: -0.366, p50AvgR: 0.065, p90AvgR: 0.593, p05WinPct: 20.0, p90WinPct: 53.3 },
         { sampleN: 25, p05AvgR: -0.347, p10AvgR: -0.261, p50AvgR: 0.082, p90AvgR: 0.49, p05WinPct: 24.0, p90WinPct: 52.0 },
@@ -933,12 +934,15 @@ export function computeAltcoinGate1Metrics(
 
   const altStopSamples: number[] = [];
   const altRtCostSamples: number[] = [];
+  const bySleeveStop: Record<SleeveId, number[]> = { E1_PURE: [], S4B_XSEC: [] };
+  const bySleeveRt: Record<SleeveId, number[]> = { E1_PURE: [], S4B_XSEC: [] };
   let timeStopExcludedCount = 0;
   let delistedExcludedCount = 0;
 
   for (const p of positions) {
     const sym = String(p.symbol ?? '').trim().toUpperCase();
     if (!sym || GATE1_MAJOR_SET.has(sym)) continue;
+    const sleeve: SleeveId = p.sleeve === 'S4B_XSEC' ? 'S4B_XSEC' : 'E1_PURE';
 
     const reasonUpper = (p.closeReason ?? '').toUpperCase();
     if (reasonUpper === 'CONTRACT_DELISTED') {
@@ -955,12 +959,13 @@ export function computeAltcoinGate1Metrics(
       Number.isFinite(p.stopSlippageBps)
     ) {
       altStopSamples.push(p.stopSlippageBps);
+      bySleeveStop[sleeve].push(p.stopSlippageBps);
     }
 
     // Realized all-in round-trip bps without double-counting:
     // feeBps = (feesUsd / (qty * entryPrice)) * 10_000
     // + adverse entrySlippageBps (positive = worse than limit)
-    // + stopSlippageBps (strictly for stop/chandelier exits; never for TIME_STOP or CONTRACT_DELISTED)
+    // + stopSlippageBps (for stop/chandelier exits) OR real exit-vs-exitTriggerMarkPrice bps (for TIME_STOP when recorded)
     if (p.qty > 0 && p.entryPrice > 0 && Number.isFinite(p.feesUsd)) {
       const notional = p.qty * p.entryPrice;
       const feeBps = (p.feesUsd / notional) * 10_000;
@@ -972,22 +977,37 @@ export function computeAltcoinGate1Metrics(
             ? ((matchedOrder.fillPrice - matchedOrder.limitPrice) / matchedOrder.limitPrice) * 10_000
             : ((matchedOrder.limitPrice - matchedOrder.fillPrice) / matchedOrder.limitPrice) * 10_000;
       }
-      const exitSlipBps =
-        !isTimeStop &&
+      let exitSlipBps = 0;
+      if (isTimeStop) {
+        if (
+          typeof p.exitTriggerMarkPrice === 'number' &&
+          Number.isFinite(p.exitTriggerMarkPrice) &&
+          p.exitTriggerMarkPrice > 0 &&
+          typeof p.exitPrice === 'number' &&
+          Number.isFinite(p.exitPrice) &&
+          p.exitPrice > 0
+        ) {
+          exitSlipBps = computeStopSlippageBps(p.side, p.exitTriggerMarkPrice, p.exitPrice) ?? 0;
+        }
+      } else if (
         p.stopSlippageBps !== null &&
         p.stopSlippageBps !== undefined &&
         Number.isFinite(p.stopSlippageBps)
-          ? p.stopSlippageBps
-          : 0;
+      ) {
+        exitSlipBps = p.stopSlippageBps;
+      }
       const rtBps = feeBps + entrySlipBps + exitSlipBps;
       if (Number.isFinite(rtBps)) {
         altRtCostSamples.push(rtBps);
+        bySleeveRt[sleeve].push(rtBps);
       }
     }
   }
 
   altStopSamples.sort((a, b) => a - b);
   altRtCostSamples.sort((a, b) => a - b);
+  bySleeveStop.E1_PURE.sort((a, b) => a - b);
+  bySleeveStop.S4B_XSEC.sort((a, b) => a - b);
   const stopN = altStopSamples.length;
 
   return {
@@ -1002,6 +1022,22 @@ export function computeAltcoinGate1Metrics(
     roundTripCostMedianBps: computeMedianBps(altRtCostSamples),
     timeStopExcludedCount,
     delistedExcludedCount,
+    bySleeve: {
+      E1_PURE: {
+        stopSlippageSampleSize: bySleeveStop.E1_PURE.length,
+        stopSlippageMeanBps: computeMeanBps(bySleeveStop.E1_PURE),
+        stopSlippageMedianBps: computeMedianBps(bySleeveStop.E1_PURE),
+        roundTripCostSampleSize: bySleeveRt.E1_PURE.length,
+        roundTripCostMeanBps: computeMeanBps(bySleeveRt.E1_PURE),
+      },
+      S4B_XSEC: {
+        stopSlippageSampleSize: bySleeveStop.S4B_XSEC.length,
+        stopSlippageMeanBps: computeMeanBps(bySleeveStop.S4B_XSEC),
+        stopSlippageMedianBps: computeMedianBps(bySleeveStop.S4B_XSEC),
+        roundTripCostSampleSize: bySleeveRt.S4B_XSEC.length,
+        roundTripCostMeanBps: computeMeanBps(bySleeveRt.S4B_XSEC),
+      },
+    },
   };
 }
 
@@ -1030,7 +1066,7 @@ export function evaluateLiveDrift(params: {
     params.sleeveStats.E1_PURE.expiredOrdersCount + params.sleeveStats.S4B_XSEC.expiredOrdersCount;
   const fillDenom = totalFilled + totalExpired;
   const fillRatePct = fillDenom > 0 ? Number(((totalFilled / fillDenom) * 100).toFixed(1)) : null;
-  const refFill = FULLSTACK_22M_REFERENCE.sleeves.ALL.fillRatePct;
+  const refFill = FULLSTACK_48M_H3_REFERENCE.sleeves.ALL.fillRatePct;
 
   let fillSeverity: HealthSeverity = 'CALIBRATING';
   let fillDetail = `Benötigt ≥ 10 Orders (aktuell ${fillDenom}).`;
@@ -1083,7 +1119,7 @@ export function evaluateLiveDrift(params: {
     fundSamples.length > 0
       ? Number((fundSamples.reduce((a, b) => a + b, 0) / fundSamples.length).toFixed(4))
       : null;
-  const refFundR = FULLSTACK_22M_REFERENCE.sleeves.ALL.avgFundingR;
+  const refFundR = FULLSTACK_48M_H3_REFERENCE.sleeves.ALL.avgFundingR;
 
   let fundSeverity: HealthSeverity = 'CALIBRATING';
   let fundDetail = `Benötigt ≥ 10 geschlossene Trades (aktuell ${fundSamples.length}).`;
@@ -1154,7 +1190,19 @@ export function evaluateLiveDrift(params: {
       : `Benötigt ≥ 10 potenzielle Gewinner (aktuell ${potWins}).`;
   if (potWins >= 10 && winnerMissPct !== null) {
     const rateSummary = `Winner-Miss ${winnerMissPct.toFixed(1)}% (${missedWins}/${potWins}) vs. Verlierer-Miss ${loserMissPct !== null ? `${loserMissPct.toFixed(1)}% (${missedLosses}/${potLosses})` : '—'}`;
-    if (winnerMissPct > 15) {
+    if (loserMissPct !== null && potLosses >= 10) {
+      const asymPp = Number((winnerMissPct - loserMissPct).toFixed(1));
+      if (asymPp > 8) {
+        winnerMissSeverity = 'ALERT';
+        winnerMissDetail = `Asymmetrische Adverse Selection erkannt (+${asymPp.toFixed(1)} pp): ${rateSummary} (> +8 pp-Schwelle!).`;
+      } else if (asymPp > 6) {
+        winnerMissSeverity = 'WARN';
+        winnerMissDetail = `Leichte Gewinner-Miss-Asymmetrie (+${asymPp.toFixed(1)} pp): ${rateSummary} (Warnschwelle +6 pp).`;
+      } else {
+        winnerMissSeverity = 'OK';
+        winnerMissDetail = `Gesunde Fill-Symmetrie (${asymPp >= 0 ? '+' : ''}${asymPp.toFixed(1)} pp): ${rateSummary}.`;
+      }
+    } else if (winnerMissPct > 15) {
       winnerMissSeverity = 'ALERT';
       winnerMissDetail = `Asymmetrische Adverse Selection erkannt: ${rateSummary} (> 15%-Schwelle!).`;
     } else if (winnerMissPct > 12) {
@@ -1259,7 +1307,7 @@ export function evaluateLiveDrift(params: {
       minSample: 10,
       actualValue: winnerMissPct,
       actualFormatted: winnerMissPct !== null ? `${winnerMissPct.toFixed(1)}%` : '—',
-      referenceFormatted: '≤ 12% (E1 ≤ 15%)',
+      referenceFormatted: 'Δ ≤ +6 pp (Alert > +8 pp)',
       severity: winnerMissSeverity,
       detail: winnerMissDetail,
     },
@@ -1278,7 +1326,7 @@ export function evaluateLiveDrift(params: {
 
   // ---------- TIER 2: Statistical Edge Corridor (Anti-False-Alarm, N-dependent Bootstrap Bands) ----------
   const buildSleeveReport = (scope: SleeveId | 'ALL', label: string): SleeveDriftReport => {
-    const ref = FULLSTACK_22M_REFERENCE.sleeves[scope];
+    const ref = FULLSTACK_48M_H3_REFERENCE.sleeves[scope];
     const subset =
       scope === 'ALL'
         ? validClosed
@@ -1377,7 +1425,7 @@ export function evaluateLiveDrift(params: {
     generatedAtMs: nowMs,
     mode: params.mode,
     bybitEnv: envScope,
-    referenceSource: FULLSTACK_22M_REFERENCE.source,
+    referenceSource: FULLSTACK_48M_H3_REFERENCE.source,
     overallStatus,
     executionPhysics,
     sleeves,
@@ -1395,7 +1443,7 @@ export function formatWeeklyQuantReportText(params: {
     `Apex v7.2 Quant-Report (${driftReport.mode}${driftReport.bybitEnv !== 'ALL' ? ` · ${driftReport.bybitEnv}` : ''}) — Status: ${driftReport.overallStatus}`
   );
   lines.push('');
-  lines.push('1) Sleeve Edge-Korridor (Live vs. 22,3M Full-Stack-Ref):');
+  lines.push('1) Sleeve Edge-Korridor (Live vs. 48M H3_EQUAL_RISK_700 C1 Ref):');
   for (const s of driftReport.sleeves) {
     const avg = s.avgTrueR !== null ? `${s.avgTrueR >= 0 ? '+' : ''}${s.avgTrueR.toFixed(3)}R` : '—';
     const wr = s.winRatePct !== null ? `${s.winRatePct.toFixed(1)}%` : '—';

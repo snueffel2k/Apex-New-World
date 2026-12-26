@@ -257,6 +257,7 @@ export default function App() {
         body: JSON.stringify({
           halted: !currentlyHalted,
           resetCircuitBreaker: currentlyHalted,
+          ...(currentlyHalted ? { scope: 'GLOBAL' } : {}),
         }),
       });
       if (!res.ok) {
@@ -355,7 +356,7 @@ export default function App() {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 min-w-9 items-center justify-center rounded-lg bg-emerald-500/15 px-1.5 font-mono text-xs font-bold text-emerald-400 ring-1 ring-emerald-500/30">
-              v7.1
+              v7.2
             </div>
             <h1 className="text-base font-bold tracking-tight text-slate-100">Apex</h1>
           </div>
@@ -599,7 +600,7 @@ export default function App() {
       </dialog>
       <footer className="border-t border-slate-800/80 bg-slate-950/70">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs text-slate-400">
-          <span className="font-mono text-[11px] text-slate-500">Apex v7.1 Pure Quant</span>
+          <span className="font-mono text-[11px] text-slate-500">Apex v7.2 Pure Quant</span>
           <label
             className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-slate-200 hover:border-slate-500"
             title="UI-Theme auswählen"

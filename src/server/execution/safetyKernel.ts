@@ -80,7 +80,7 @@ export async function ensureIsolatedMarginFailClosed(
         );
       }
 
-      const recheck = await client.getAccountInfo();
+      const recheck = await client.getAccountInfo({ force: true });
       if (recheck.marginMode !== 'ISOLATED_MARGIN') {
         throw new Error(
           `ISOLATED_MARGIN fail-closed: UTA verification failed for ${symbol} (marginMode=${recheck.marginMode})`
@@ -131,8 +131,12 @@ export function decimalsForStep(step: number): number {
   if (!Number.isFinite(step) || step <= 0) return 8;
   const s = step.toString().toLowerCase();
   if (s.includes('e-')) {
-    const exp = Number(s.split('e-')[1]);
-    return Number.isFinite(exp) ? exp : 8;
+    const [mantissa, expStr] = s.split('e-');
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp)) return 8;
+    const dotIdx = mantissa.indexOf('.');
+    const mantissaDecimals = dotIdx === -1 ? 0 : mantissa.length - dotIdx - 1;
+    return exp + mantissaDecimals;
   }
   const dot = s.indexOf('.');
   return dot === -1 ? 0 : s.length - dot - 1;

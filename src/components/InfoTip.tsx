@@ -49,7 +49,7 @@ export function InfoTip({ text, label = 'Info anzeigen' }: InfoTipProps) {
       {open && (
         <span
           role="tooltip"
-          className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-[11px] font-normal leading-relaxed text-slate-200 shadow-xl sm:w-72"
+          className="absolute right-0 top-full z-40 mt-1.5 w-64 max-w-[calc(100vw-2rem)] rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-[11px] font-normal leading-relaxed text-slate-200 shadow-xl sm:left-0 sm:right-auto sm:w-72"
         >
           {text}
         </span>

@@ -114,6 +114,8 @@ export interface BybitInstrumentSpec {
   fundingIntervalMin?: number;
   contractStatus?: string;
   isPreListing?: boolean;
+  /** Unix ms delisting/delivery timestamp from Bybit V5 (`"0"` normalized to undefined). */
+  deliveryTimeMs?: number;
 }
 
 export type OrderStatus =
@@ -150,6 +152,9 @@ export interface OrderRecord {
   filledAtMs: number | null;
   fillPrice: number | null;
   cancelReason: string | null;
+  entryOrderType?: EntryOrderType | null;
+  entrySpreadBps?: number | null;
+  fillDelayMs?: number | null;
 }
 
 export type PositionStatus = 'OPEN' | 'CLOSED';
@@ -187,6 +192,10 @@ export interface PositionRecord {
   hardwareStopVerified: boolean;
   lastActiveStopPrice?: number | null;
   stopSlippageBps?: number | null;
+  exitTriggerMarkPrice?: number | null;
+  entrySpreadBps?: number | null;
+  fillDelayMs?: number | null;
+  maxIntrabarUnrealizedR?: number | null;
   /** Enriched live from Bybit V5 StopOrder/Position snapshot in /api/state (not persisted in SQLite). */
   liveTrailingStopPrice?: number | null;
   liveTrailingStopStatus?: 'ACTIVE' | 'ARMED' | null;
@@ -247,6 +256,8 @@ export interface RuntimeConfig {
   allowDevLiveTrading: boolean;
   liveExecutionPermitted: boolean;
   entryOrderType: EntryOrderType;
+  e1EntryOrderType?: EntryOrderType;
+  s4bEntryOrderType?: EntryOrderType;
   maxEntrySlippageBps: number;
   chandelierMode: ChandelierMode;
   riskPct: number;
@@ -333,6 +344,8 @@ export interface ApiPositionsResponse {
 export interface ApiConfigUpdateRequest {
   executionMode?: ExecutionMode;
   entryOrderType?: EntryOrderType;
+  e1EntryOrderType?: EntryOrderType;
+  s4bEntryOrderType?: EntryOrderType;
   chandelierMode?: ChandelierMode;
   riskPct?: number;
   s4bRiskPct?: number;
@@ -491,6 +504,16 @@ export interface AltcoinGate1Metrics {
   roundTripCostMedianBps: number | null;
   timeStopExcludedCount: number;
   delistedExcludedCount: number;
+  bySleeve?: Record<
+    SleeveId,
+    {
+      stopSlippageSampleSize: number;
+      stopSlippageMeanBps: number | null;
+      stopSlippageMedianBps: number | null;
+      roundTripCostSampleSize: number;
+      roundTripCostMeanBps: number | null;
+    }
+  >;
 }
 
 export interface DriftAttributionReport {

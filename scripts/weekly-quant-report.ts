@@ -56,9 +56,10 @@ async function main(): Promise<void> {
       { closedCount: 0, winCount: 0, sumTrueR: 0 }
     );
     const closedPositions = store.getClosedPositions(2_000, mode, envScope);
-    const filledOrders = store.getFilledOrdersForAttribution(500, mode, envScope);
+    const filledOrders = store.getFilledOrdersForAttribution(2_000, mode, envScope);
     const sleeveStats = store.getSleevePerfStats(mode, envScope);
     const missedFillStatsBySleeve = store.getMissedFillStatsBySleeve(mode, envScope);
+    const accountingCounts = store.getAccountingCounts(mode, envScope ?? bybitEnv);
 
     const driftReport = evaluateLiveDrift({
       mode,
@@ -66,8 +67,8 @@ async function main(): Promise<void> {
       closedPositions,
       filledOrders,
       sleeveStats,
-      accountingMatchedCount: 0,
-      accountingFallbackCount: 0,
+      accountingMatchedCount: accountingCounts.matched,
+      accountingFallbackCount: accountingCounts.fallback,
       missedFillStats,
       missedFillStatsBySleeve,
     });
@@ -77,7 +78,7 @@ async function main(): Promise<void> {
 
     if (pushNtfy) {
       const sent = await sendNtfyNotification({
-        title: `Apex v7.1 Wochen-Quant-Report (${mode}${envScope ? ` · ${envScope}` : ''})`,
+        title: `Apex v7.2 Wochen-Quant-Report (${mode}${envScope ? ` · ${envScope}` : ''})`,
         message: reportText.slice(0, 3500),
         priority: driftReport.overallStatus === 'ALERT' ? 'high' : 'default',
         tags: driftReport.overallStatus === 'ALERT' ? ['warning'] : ['bar_chart'],

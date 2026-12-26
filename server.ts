@@ -101,6 +101,7 @@ export async function createApexV7Server(
     },
   });
   const watchdog = new ReconcilerWatchdog({ store, client, engine, getConfig });
+  engine.setOnExchangeWrite(() => watchdog.invalidateLiveSnapshot());
   const radar = new BearPennantRadarService({
     store,
     client,
@@ -188,7 +189,11 @@ export async function createApexV7Server(
   }
 
   // Express JSON error handler (catches malformed JSON payloads cleanly)
-  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
     const statusCode =
       typeof err === 'object' &&
       err !== null &&
@@ -206,28 +211,82 @@ export async function createApexV7Server(
 
   let httpServer: Server | null = null;
   let shutdownPromise: Promise<void> | null = null;
+  let shuttingDown = false;
+  let radarStaggerTimer: ReturnType<typeof setTimeout> | null = null;
+  let specRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  let pitPrewarmTimer: ReturnType<typeof setInterval> | null = null;
+  let lastPrewarmDayBucket = -1;
 
   const start = async (port = Number(env.PORT ?? 3000)): Promise<Server> => {
     if (options.startWatchdog !== false) {
-      // [P1-CE-02] Batch-warm live instrument specs (tickSize/qtyStep/maxLeverage) on boot non-blockingly
-      void engine.warmInstrumentSpecs().catch((err) => {
-        console.warn('[Apex v7] Boot instrument spec warm-up warning:', err);
+      // [P1-CE-02] Batch-warm live instrument specs (tickSize/qtyStep/maxLeverage/deliveryTimeMs) on boot
+      void engine.warmInstrumentSpecs({ notifyOpenExposure: true }).catch((err) => {
+        console.warn('[Apex v7.2] Boot instrument spec warm-up warning:', err);
       });
+      specRefreshTimer = setInterval(() => {
+        if (shuttingDown) return;
+        void engine.warmInstrumentSpecs({ notifyOpenExposure: true }).catch((err) => {
+          console.warn('[Apex v7.2] 24h instrument spec refresh warning:', err);
+        });
+      }, 24 * 3_600_000);
+      specRefreshTimer.unref?.();
+
+      // [OPT-06A] Check every minute for 23:55 UTC pre-warm of 29 closed 1D turnovers (strictly 30d Zero-Drift)
+      pitPrewarmTimer = setInterval(() => {
+        if (shuttingDown) return;
+        const now = new Date();
+        const utcHour = now.getUTCHours();
+        const utcMin = now.getUTCMinutes();
+        const dayBucket = Math.floor(now.getTime() / 86_400_000);
+        if (utcHour === 23 && utcMin >= 55 && dayBucket !== lastPrewarmDayBucket) {
+          lastPrewarmDayBucket = dayBucket;
+          void engine
+            .prewarmPitRankDailyTurnovers(now.getTime())
+            .catch((err) => {
+              console.warn('[Apex v7.2] 23:55 UTC PIT pre-warm warning:', err);
+            });
+        }
+      }, 60_000);
+      pitPrewarmTimer.unref?.();
+
       watchdog.start({
         reconcileIntervalMs: 30_000,
         onHourlyScan: async () => {
-          await engine.runHourlyScanCycle();
-          void radar.runScanCycle().catch((err) => {
-            console.warn('[Apex Radar] Background 4h pennant scan warning:', err);
+          await watchdog.reconcileOnce().catch((err) => {
+            console.warn('[Apex v7.2] Pre-scan reconcile warning:', err);
           });
+          await engine.runHourlyScanCycle();
+          if (radarStaggerTimer) clearTimeout(radarStaggerTimer);
+          radarStaggerTimer = setTimeout(() => {
+            radarStaggerTimer = null;
+            if (shuttingDown) return;
+            void radar.runScanCycle().catch((err) => {
+              console.warn('[Apex Radar] Background 4h pennant scan warning:', err);
+            });
+          }, 45_000);
+          radarStaggerTimer.unref?.();
         },
       });
-      heartbeat.start();
+
+      // Sync Bybit server clock and run initial reconcile before starting dead-man's-switch heartbeat
+      void (async () => {
+        await client.syncServerTime().catch((err) => {
+          console.warn('[Apex v7.2] Boot server-time sync warning:', err);
+        });
+        if (!shuttingDown) {
+          await watchdog.reconcileOnce().catch((err) => {
+            console.warn('[Apex v7.2] Boot reconcile warning:', err);
+          });
+        }
+        if (!shuttingDown) {
+          heartbeat.start();
+        }
+      })();
     }
 
     if (options.runInitialScan ?? env.RUN_INITIAL_SCAN === 'true') {
       void engine.runHourlyScanCycle().catch((err) => {
-        console.error('[Apex v7] Initial scan error:', err);
+        console.error('[Apex v7.2] Initial scan error:', err);
       });
       void radar.runScanCycle().catch((err) => {
         console.warn('[Apex Radar] Initial scan warning:', err);
@@ -245,11 +304,24 @@ export async function createApexV7Server(
   };
 
   // [P1-LF-06] Graceful SIGTERM/SIGINT drain: stop scheduling new cycles, close HTTP, wait for in-flight
-  // scan/reconcile work (up to 15s), then checkpoint & close SQLite cleanly.
+  // scan/reconcile/radar work (up to 15s), then checkpoint & close SQLite cleanly.
   const shutdown = async (): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
     shutdownPromise = (async () => {
       heartbeat.stop();
+      if (radarStaggerTimer) {
+        clearTimeout(radarStaggerTimer);
+        radarStaggerTimer = null;
+      }
+      if (specRefreshTimer) {
+        clearInterval(specRefreshTimer);
+        specRefreshTimer = null;
+      }
+      if (pitPrewarmTimer) {
+        clearInterval(pitPrewarmTimer);
+        pitPrewarmTimer = null;
+      }
       engine.beginShutdown();
       watchdog.stop();
       if (viteCloser) {
@@ -257,17 +329,29 @@ export async function createApexV7Server(
         viteCloser = null;
       }
       if (httpServer) {
-        httpServer.closeIdleConnections?.();
-        await new Promise<void>((resolve) => httpServer?.close(() => resolve()));
+        const srvToClose = httpServer;
         httpServer = null;
+        srvToClose.closeIdleConnections?.();
+        let closeTimer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          new Promise<void>((resolve) => srvToClose.close(() => resolve())),
+          new Promise<void>((resolve) => {
+            closeTimer = setTimeout(() => {
+              srvToClose.closeAllConnections?.();
+              resolve();
+            }, 10_000);
+          }),
+        ]);
+        if (closeTimer) clearTimeout(closeTimer);
       }
-      const [watchdogIdle, engineIdle] = await Promise.all([
+      const [watchdogIdle, engineIdle, radarIdle] = await Promise.all([
         watchdog.waitForIdle(15_000),
         engine.waitForIdle(15_000),
+        radar.waitForIdle(10_000),
       ]);
-      if (!watchdogIdle || !engineIdle) {
+      if (!watchdogIdle || !engineIdle || !radarIdle) {
         console.warn(
-          `[Apex v7] Graceful drain timed out after 15s (watchdogIdle=${watchdogIdle}, engineIdle=${engineIdle}); closing SQLite.`
+          `[Apex v7.2] Graceful drain timed out (watchdogIdle=${watchdogIdle}, engineIdle=${engineIdle}, radarIdle=${radarIdle}); closing SQLite.`
         );
       }
       store.close();

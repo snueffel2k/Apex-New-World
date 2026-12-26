@@ -579,6 +579,34 @@ export function ScannerForensicsTab({
               );
             })}
           </div>
+
+          {/* Gate #1 Altcoin Execution Cost Strip (ex-BTC/ETH/SOL) */}
+          {driftReport.altcoinGate1 && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-sans font-semibold text-slate-200">
+                Gate #1 Altcoin-Kosten (ex-BTC/ETH/SOL):
+              </span>
+              <span>
+                Stop-Slip Med{' '}
+                <strong className="text-slate-100">
+                  {driftReport.altcoinGate1.stopSlippageMedianBps !== null
+                    ? `${driftReport.altcoinGate1.stopSlippageMedianBps >= 0 ? '+' : ''}${driftReport.altcoinGate1.stopSlippageMedianBps.toFixed(1)} bp`
+                    : '—'}
+                </strong>{' '}
+                / P95{' '}
+                {driftReport.altcoinGate1.stopSlippageP95Bps !== null
+                  ? `${driftReport.altcoinGate1.stopSlippageP95Bps >= 0 ? '+' : ''}${driftReport.altcoinGate1.stopSlippageP95Bps.toFixed(1)} bp`
+                  : '—'}{' '}
+                (N={driftReport.altcoinGate1.stopSlippageSampleSize}) · All-In RT Ø{' '}
+                <strong className="text-slate-100">
+                  {driftReport.altcoinGate1.roundTripCostMeanBps !== null
+                    ? `${driftReport.altcoinGate1.roundTripCostMeanBps.toFixed(1)} bp`
+                    : '—'}
+                </strong>{' '}
+                (N={driftReport.altcoinGate1.roundTripCostSampleSize}, TIME_STOP={driftReport.altcoinGate1.timeStopExcludedCount}, DELIST={driftReport.altcoinGate1.delistedExcludedCount})
+              </span>
+            </div>
+          )}
         </section>
       )}
 

@@ -1,9 +1,10 @@
-import { DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
+import { DEFAULT_RUNTIME_CONFIG, resolveSleeveEntryOrderType } from '../config/runtimeConfig.ts';
 import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../../shared/universe.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { BybitV5Client } from '../execution/bybitV5Client.ts';
 import { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';
 import { ReconcilerWatchdog } from '../execution/reconcilerWatchdog.ts';
+import { buildCausal4hBarsFrom1h } from '../quant/barSynthesis.ts';
 import { FOUR_HOUR_MS, ONE_HOUR_MS } from '../quant/pureSensorV7.ts';
 import type {
   BybitInstrumentSpec,
@@ -32,40 +33,7 @@ import {
 import { formatUtcMonthKey } from '../research/pitUniverse.ts';
 import { deriveCausalFundingIntervalMin } from '../research/researchPitStore.ts';
 
-export function buildCausal4hBarsFrom1h(bars1h: readonly OhlcvBar[]): OhlcvBar[] {
-  const buckets = new Map<number, OhlcvBar[]>();
-  for (const b of bars1h) {
-    const bucketOpen = Math.floor(b.open_time / FOUR_HOUR_MS) * FOUR_HOUR_MS;
-    let arr = buckets.get(bucketOpen);
-    if (!arr) {
-      arr = [];
-      buckets.set(bucketOpen, arr);
-    }
-    arr.push(b);
-  }
-  const out: OhlcvBar[] = [];
-  for (const [openTime, group] of Array.from(buckets.entries()).sort((a, b) => a[0] - b[0])) {
-    if (group.length < 4) continue; // Strictly complete 4h bars
-    group.sort((a, b) => a.open_time - b.open_time);
-    let high = -Infinity;
-    let low = Infinity;
-    let vol = 0;
-    for (const b of group) {
-      if (b.high > high) high = b.high;
-      if (b.low < low) low = b.low;
-      vol += b.volume;
-    }
-    out.push({
-      open_time: openTime,
-      open: group[0].open,
-      high,
-      low,
-      close: group[group.length - 1].close,
-      volume: vol,
-    });
-  }
-  return out;
-}
+export { buildCausal4hBarsFrom1h };
 
 export interface FullStackReplayOptions {
   symbols: readonly string[];
@@ -804,8 +772,9 @@ export async function runFullStackReplay(
             cancelReason: 'END_OF_REPLAY_CLEANUP',
           });
         }
-        const entryFeeRate = config.entryOrderType === 'IOC_LIMIT' ? 0.00055 : 0.0002;
         for (const pos of store.getOpenPositions('SHADOW')) {
+          const posOrderType = resolveSleeveEntryOrderType(pos.sleeve, config);
+          const entryFeeRate = posOrderType === 'IOC_LIMIT' ? 0.00055 : 0.0002;
           const lastBar = sorted1hMap.get(pos.symbol)?.filter((b) => b.open_time <= alignedEnd).pop();
           const exitPrice = lastBar ? lastBar.close : pos.entryPrice;
           const grossPnl =

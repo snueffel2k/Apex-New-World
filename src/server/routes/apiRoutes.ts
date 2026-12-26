@@ -27,6 +27,7 @@ import {
   createOwnerAuthMiddleware,
   DualPinRateLimiter,
   extractBearerToken,
+  isSameOriginForCookieMutation,
   issueOwnerToken,
   isTotpSecretConfigured,
   OWNER_COOKIE_NAME,
@@ -100,12 +101,17 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
   router.get('/health', (_req: Request, res: Response) => {
     const config = deps.getConfig();
-    res.json({
-      ok: true,
+    const dbOk = deps.store.ping();
+    const watchdogOk = deps.watchdog ? deps.watchdog.isHealthy() : true;
+    const healthy = dbOk && watchdogOk;
+    res.status(healthy ? 200 : 503).json({
+      ok: healthy,
       service: 'apex-v7-pure-quant',
-      version: '7.1.0',
+      version: '7.2.0',
       executionMode: config.executionMode,
       bybitEnvironment: config.bybitEnvironment,
+      dbOk,
+      watchdogOk,
       timestampMs: Date.now(),
     });
   });
@@ -276,6 +282,29 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   });
 
   router.post('/auth/login', (req: Request, res: Response) => {
+    // [BUG-14] Reject malformed content-type or cross-origin login attempts BEFORE consuming shared SSH-tunnel rate-limit bucket
+    const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+    if (contentType && !contentType.includes('application/json')) {
+      res.status(415).json({ ok: false, error: 'Content-Type must be application/json' });
+      return;
+    }
+    const hasOriginOrReferer = Boolean(req.headers.origin || req.headers.referer);
+    if (
+      hasOriginOrReferer &&
+      !isSameOriginForCookieMutation({
+        origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+        referer: typeof req.headers.referer === 'string' ? req.headers.referer : undefined,
+        host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
+        'x-forwarded-host':
+          typeof req.headers['x-forwarded-host'] === 'string'
+            ? req.headers['x-forwarded-host']
+            : undefined,
+      })
+    ) {
+      res.status(403).json({ ok: false, error: 'CSRF origin check failed' });
+      return;
+    }
+
     const clientIp = getClientIp(req);
     const limit = rateLimiter.checkAndConsume(clientIp);
     if (!limit.allowed) {
@@ -329,6 +358,22 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   });
 
   router.post('/auth/logout', (req: Request, res: Response) => {
+    const cookieToken = parseCookieValue(req.headers.cookie, OWNER_COOKIE_NAME);
+    if (cookieToken) {
+      const sameOrigin = isSameOriginForCookieMutation({
+        origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+        referer: typeof req.headers.referer === 'string' ? req.headers.referer : undefined,
+        host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
+        'x-forwarded-host':
+          typeof req.headers['x-forwarded-host'] === 'string'
+            ? req.headers['x-forwarded-host']
+            : undefined,
+      });
+      if (!sameOrigin) {
+        res.status(403).json({ ok: false, error: 'CSRF origin check failed' });
+        return;
+      }
+    }
     const secure = isRequestSecure(req);
     const expired = `${OWNER_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax${secure ? '; Secure' : ''}`;
     res.setHeader('Set-Cookie', expired);
@@ -366,7 +411,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
 
     if (hasKeys) {
       try {
-        let snapshot = deps.watchdog?.getCachedLiveSnapshot(15_000, nowMs) ?? null;
+        let snapshot = deps.watchdog?.getCachedLiveSnapshot(undefined, nowMs) ?? null;
         if (!snapshot && deps.watchdog) {
           snapshot = await deps.watchdog.refreshLiveSnapshot(false, nowMs);
         }
@@ -415,6 +460,9 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
             ...deps.store
               .getPendingOrders('AUTO_LIVE', config.bybitEnvironment)
               .map((o) => normalizeBybitSymbol(o.symbol)),
+            ...deps.store
+              .getPlacementIntents('AUTO_LIVE', config.bybitEnvironment)
+              .map((i) => normalizeBybitSymbol(i.symbol)),
           ]);
           const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
           foreignBotDetected = collision.collisionDetected;
@@ -588,6 +636,10 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const sleeveStats = deps.store.getSleevePerfStats(modeFilter, envFilter);
     const missedFillStatsBySleeve = deps.store.getMissedFillStatsBySleeve(modeFilter, envFilter);
     const diag = deps.watchdog?.getRuntimeDiagnostics();
+    const persistedCounts = deps.store.getAccountingCounts(
+      modeFilter,
+      envFilter ?? config.bybitEnvironment
+    );
 
     const driftReport = evaluateLiveDrift({
       mode: modeFilter,
@@ -595,8 +647,8 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       closedPositions,
       filledOrders,
       sleeveStats,
-      accountingMatchedCount: diag?.accountingMatchedCount ?? 0,
-      accountingFallbackCount: diag?.accountingFallbackCount ?? 0,
+      accountingMatchedCount: diag?.accountingMatchedCount ?? persistedCounts.matched,
+      accountingFallbackCount: diag?.accountingFallbackCount ?? persistedCounts.fallback,
       missedFillStats,
       missedFillStatsBySleeve,
       nowMs,
@@ -799,7 +851,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           deps.client.getOpenOrders(),
           deps.client.getPositions(),
           deps.client.checkOneWayPositionMode('BTCUSDT', { force: true }),
-          deps.client.getAccountInfo(),
+          deps.client.getAccountInfo({ force: true }),
         ]);
         // [P1-LF-05] Fail-closed Isolated Margin verification before activating AUTO_LIVE
         const marginMode = String(accountInfo?.marginMode ?? '').trim().toUpperCase();
@@ -834,6 +886,9 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           ...deps.store
             .getPendingOrders('AUTO_LIVE', current.bybitEnvironment)
             .map((o) => normalizeBybitSymbol(o.symbol)),
+          ...deps.store
+            .getPlacementIntents('AUTO_LIVE', current.bybitEnvironment)
+            .map((i) => normalizeBybitSymbol(i.symbol)),
         ]);
         const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
         if (collision.blockAutoLive) {
@@ -857,30 +912,11 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     }
 
     const nextConfig: RuntimeConfig = merged;
-
-    deps.setConfig(nextConfig);
-    deps.store.saveRuntimeConfigOverrides({
-      executionMode: nextConfig.executionMode,
-      entryOrderType: nextConfig.entryOrderType,
-      chandelierMode: nextConfig.chandelierMode,
-      breadthMode: nextConfig.breadthMode,
-      riskPct: nextConfig.riskPct,
-      s4bEnabled: nextConfig.s4bEnabled,
-      s4bAllowLong: nextConfig.s4bAllowLong,
-      e1MaxPitRank: nextConfig.e1MaxPitRank,
-      s4bRiskPct: nextConfig.s4bRiskPct,
-      inverseVolEnabled: nextConfig.inverseVolEnabled,
-      cppiMode: nextConfig.cppiMode,
-      e1AdverseFundingVetoBps: nextConfig.e1AdverseFundingVetoBps,
-      s4bMaxSlPct: nextConfig.s4bMaxSlPct,
-      htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
-      htfAdxThreshold: nextConfig.htfAdxThreshold,
-    });
-
     const nextEnvScope = getEnvScope(nextConfig.executionMode, nextConfig);
     let peakSeededInRequest = false;
 
-    // Non-destructive Peak-Equity seeding: NEVER wipe drawdown memory on mode toggle unless explicitly requested via resetPeakEquity=true!
+    // [BUG-09] Non-destructive Peak-Equity seeding BEFORE committing AUTO_LIVE mode / saving overrides,
+    // so a concurrent reconciler tick never observes AUTO_LIVE with an unseeded peak!
     if (body.resetPeakEquity === true || nextMode !== current.executionMode) {
       if (nextMode === 'AUTO_LIVE') {
         const existingPeak = deps.store.getPeakEquityUsd('AUTO_LIVE', nextConfig.bybitEnvironment);
@@ -905,6 +941,31 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         }
       }
     }
+
+    deps.setConfig(nextConfig);
+    deps.store.saveRuntimeConfigOverrides({
+      executionMode: nextConfig.executionMode,
+      entryOrderType: nextConfig.entryOrderType,
+      ...(nextConfig.e1EntryOrderType !== undefined
+        ? { e1EntryOrderType: nextConfig.e1EntryOrderType }
+        : {}),
+      ...(nextConfig.s4bEntryOrderType !== undefined
+        ? { s4bEntryOrderType: nextConfig.s4bEntryOrderType }
+        : {}),
+      chandelierMode: nextConfig.chandelierMode,
+      breadthMode: nextConfig.breadthMode,
+      riskPct: nextConfig.riskPct,
+      s4bEnabled: nextConfig.s4bEnabled,
+      s4bAllowLong: nextConfig.s4bAllowLong,
+      e1MaxPitRank: nextConfig.e1MaxPitRank,
+      s4bRiskPct: nextConfig.s4bRiskPct,
+      inverseVolEnabled: nextConfig.inverseVolEnabled,
+      cppiMode: nextConfig.cppiMode,
+      e1AdverseFundingVetoBps: nextConfig.e1AdverseFundingVetoBps,
+      s4bMaxSlPct: nextConfig.s4bMaxSlPct,
+      htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
+      htfAdxThreshold: nextConfig.htfAdxThreshold,
+    });
 
     if (body.resetCircuitBreaker === true) {
       deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);
@@ -938,17 +999,19 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const config = deps.getConfig();
     const envScope = getEnvScope(config.executionMode, config);
     const current = deps.store.getKillSwitchState(config.executionMode, envScope);
+    const globalKs = deps.store.getKillSwitchState();
     const body = (req.body ?? {}) as {
       halted?: unknown;
       reason?: unknown;
       resetCircuitBreaker?: unknown;
       scope?: unknown;
     };
-    const isGlobalScope = body.scope === 'GLOBAL';
+    const nextHalted = typeof body.halted === 'boolean' ? body.halted : !current.halted;
+    // Unlocking when global kill-switch is halted must clear GLOBAL scope (unless explicitly scoped otherwise)
+    const isGlobalScope = body.scope === 'GLOBAL' || (!nextHalted && globalKs.halted && body.scope === undefined);
     const ksScope = isGlobalScope
       ? undefined
       : { mode: config.executionMode, bybitEnv: envScope };
-    const nextHalted = typeof body.halted === 'boolean' ? body.halted : !current.halted;
     const reason = nextHalted
       ? typeof body.reason === 'string' && body.reason.trim()
         ? body.reason.trim()

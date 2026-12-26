@@ -164,7 +164,7 @@ async function runPreflight(): Promise<void> {
   const checks: CheckItem[] = [];
 
   console.log('====================================================================');
-  console.log(' APEX v7.1 ZERO-UPSIE GATE 5 — LIVE BYBIT V5 PRE-FLIGHT PROBE');
+  console.log(' APEX v7.2 ZERO-UPSIE GATE 5 — LIVE BYBIT V5 PRE-FLIGHT PROBE');
   console.log('====================================================================');
 
   const bybitEnv = resolveBybitEnvironment(process.env);
@@ -220,6 +220,9 @@ async function runPreflight(): Promise<void> {
         ...dbHandle.store
           .getPendingOrders('AUTO_LIVE', bybitEnv)
           .map((o) => normalizeBybitSymbol(o.symbol)),
+        ...dbHandle.store
+          .getPlacementIntents('AUTO_LIVE', bybitEnv)
+          .map((i) => normalizeBybitSymbol(i.symbol)),
       ]);
     } catch (err) {
       checks.push({
@@ -253,7 +256,9 @@ async function runPreflight(): Promise<void> {
     !config.s4bEnabled && config.maxEquityDdPct <= 25.0 && config.riskPct >= 1.8;
   const riskBoundsOk = !dualSleeveRiskElevated && !soloRiskElevated;
 
-  const configSummary = `BYBIT_ENV=${bybitEnv}, mode=${config.executionMode}, entry=${config.entryOrderType}, chandelier=${config.chandelierMode}, riskPct=${config.riskPct}%, s4b=${config.s4bEnabled}, s4bRisk=${config.s4bRiskPct}%, s4bAllowLong=${config.s4bAllowLong}, e1MaxPitRank=${config.e1MaxPitRank}, invVol=${config.inverseVolEnabled}, cppi=${config.cppiMode}, guard2=(fund>=${config.e1AdverseFundingVetoBps}bp, s4bSL<=${config.s4bMaxSlPct}%)`;
+  const entryE1 = config.e1EntryOrderType ?? config.entryOrderType;
+  const entryS4b = config.s4bEntryOrderType ?? config.entryOrderType;
+  const configSummary = `BYBIT_ENV=${bybitEnv}, mode=${config.executionMode}, entry=(E1:${entryE1}/S4B:${entryS4b}), chandelier=${config.chandelierMode}, riskPct=${config.riskPct}%, s4b=${config.s4bEnabled}, s4bRisk=${config.s4bRiskPct}%, s4bAllowLong=${config.s4bAllowLong}, e1MaxPitRank=${config.e1MaxPitRank}, invVol=${config.inverseVolEnabled}, cppi=${config.cppiMode}, guard2=(fund>=${config.e1AdverseFundingVetoBps}bp, s4bSL<=${config.s4bMaxSlPct}%)`;
 
   checks.push({
     gate: 'ENV & Risk Bounds',
@@ -261,8 +266,8 @@ async function runPreflight(): Promise<void> {
     detail: riskBoundsOk
       ? configSummary
       : dualSleeveRiskElevated
-        ? `${configSummary} | WARN: Dual-Sleeve maxRisk=${maxSleeveRiskPct}% with cppi=${config.cppiMode} elevates 25% SAFE-04 kill-switch risk (recommended: 0.75% Balanced or CPPI=STD <= 1.5%)`
-        : `${configSummary} | WARN: Solo E1 riskPct=${config.riskPct}% risks tripping 25% SAFE-04 Kill-Switch (recommended: 0.75%..1.5%)`,
+        ? `${configSummary} | WARN: Dual-Sleeve maxRisk=${maxSleeveRiskPct}% with cppi=${config.cppiMode} elevates 25% SAFE-04 kill-switch risk (v7.2 H3 default: 0.50% / 0.50%, CPPI=OFF)`
+        : `${configSummary} | WARN: Solo E1 riskPct=${config.riskPct}% risks tripping 25% SAFE-04 Kill-Switch (v7.2 H3 default: 0.50%..1.0%)`,
     fatal: false,
   });
 
@@ -379,6 +384,38 @@ async function runPreflight(): Promise<void> {
         : microParts.join(' | '),
       fatal: nonTrading.length > 0,
     });
+
+    // 3b. [OPT-06A] 30d PIT-Rank Liquidity Quorum Probe (required for K=2 e1MaxPitRank)
+    if (config.e1MaxPitRank > 0) {
+      const todayOpenMs = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+      const winStartMs = todayOpenMs - 30 * 86_400_000;
+      let validPitCoins = 0;
+      const batchSize = 8;
+      for (let i = 0; i < APEX_V7_UNIVERSE.length; i += batchSize) {
+        const batch = APEX_V7_UNIVERSE.slice(i, i + batchSize);
+        const settled = await Promise.allSettled(
+          batch.map((sym) => client.getKlines(sym, 'D', 35))
+        );
+        for (const r of settled) {
+          if (r.status !== 'fulfilled') continue;
+          const closedTurnovers = r.value.filter(
+            (b) =>
+              b.open_time >= winStartMs &&
+              b.open_time < todayOpenMs &&
+              b.open_time + 86_400_000 <= Date.now() &&
+              Number.isFinite(b.turnover ?? 0) &&
+              (b.turnover ?? 0) > 0
+          );
+          if (closedTurnovers.length >= 20) validPitCoins++;
+        }
+      }
+      checks.push({
+        gate: 'K=2 PIT-Rank 30d Quorum (>=36/40)',
+        ok: validPitCoins >= 36,
+        detail: `${validPitCoins}/${APEX_V7_UNIVERSE.length} coins have >=20 closed 1D USDT turnover bars in last 30d (e1MaxPitRank=${config.e1MaxPitRank})`,
+        fatal: validPitCoins < 36 && (requireKeys || config.executionMode === 'AUTO_LIVE'),
+      });
+    }
   } catch (err) {
     checks.push({
       gate: `Bybit ${bybitEnv} Public API`,
@@ -401,7 +438,7 @@ async function runPreflight(): Promise<void> {
   } else {
     try {
       const [acctInfo, wallet, posMode, openOrders, livePositions] = await Promise.all([
-        client.getAccountInfo(),
+        client.getAccountInfo({ force: true }),
         client.getWalletBalance('USDT'),
         client.checkOneWayPositionMode('BTCUSDT', { force: true }),
         client.getOpenOrders(),
@@ -409,13 +446,15 @@ async function runPreflight(): Promise<void> {
       ]);
 
       if (wallet.totalEquityUsd > 0) {
-        probeEquityUsd = Math.min(700, wallet.totalEquityUsd);
+        probeEquityUsd = wallet.totalEquityUsd;
       }
 
       const marginMode = String(acctInfo.marginMode ?? '').trim().toUpperCase();
-      const isIsolated =
-        marginMode === 'ISOLATED_MARGIN' ||
-        (marginMode === '' && (acctInfo.unifiedMarginStatus ?? 0) < 3);
+      const classicIsolated =
+        marginMode === '' &&
+        (acctInfo.unifiedMarginStatus ?? 0) < 3 &&
+        (livePositions.length === 0 || livePositions.every((p) => p.tradeMode === 1));
+      const isIsolated = marginMode === 'ISOLATED_MARGIN' || classicIsolated;
       checks.push({
         gate: 'Account Isolated Margin',
         ok: isIsolated,
