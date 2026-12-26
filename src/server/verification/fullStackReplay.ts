@@ -53,6 +53,7 @@ export interface FullStackReplayOptions {
   delistingSlippageBps?: number;
   delistingFeeRate?: number;
   exitOnlyWick?: boolean;
+  intrabarMode?: 'OHLC_DEFAULT' | 'ADVERSE_FIRST' | 'FAVORABLE_FIRST';
   slippagePreset?: CostPresetId;
   instruments?: ReadonlyMap<string, BybitInstrumentSpec>;
   macroEvents?: readonly MacroEventEntry[];
@@ -357,12 +358,24 @@ export async function runFullStackReplay(
   ): Map<string, readonly OhlcvBar[]> => {
     const out = new Map<string, readonly OhlcvBar[]>();
     const curHourOpen = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+    const envScopeSlice = config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+    let oldestOpenAgeHours = 0;
+    for (const p of store.getOpenPositions(config.executionMode, envScopeSlice)) {
+      const ageH = Math.ceil(Math.max(0, nowMs - p.openedAtMs) / ONE_HOUR_MS);
+      if (ageH > oldestOpenAgeHours) oldestOpenAgeHours = ageH;
+    }
+    const maxHoldHours = Math.max(
+      config.timeStopHours ?? 140,
+      config.s4bTimeStopHours ?? 120,
+      oldestOpenAgeHours
+    );
+    const windowBars = Math.max(240, maxHoldHours + 24);
     for (const sym of activeSyms) {
       const all = sorted1hMap.get(sym);
       if (!all || all.length === 0) continue;
       const idx = binarySearchBarAtOrBefore(all, curHourOpen);
       if (idx < 0) continue;
-      const startIdx = Math.max(0, idx - 160);
+      const startIdx = Math.max(0, idx - windowBars);
       const slice = all.slice(startIdx, idx + 1).map((b) => {
         if (b.open_time === curHourOpen && formingStage === 'OPEN') {
           return {
@@ -674,10 +687,13 @@ export async function runFullStackReplay(
             if (delistedSet.has(sym)) continue;
             const curBar = barIndexMap1h.get(sym)?.get(hourOpenMs);
             if (curBar) {
+              // Note: in 1h replay, stepSymbolBar advances the full 1h OHLC across [XX:00..XX:35]
+              // before XX:46 TTL cancellation. Exact 45m intrabar gating requires sub-hourly (15m/5m) bars.
               twin.stepSymbolBar(sym, curBar, {
                 lastPriceWickBps,
                 endTimeMs: hourOpenMs + 35 * 60_000,
                 ...(exitOnlyWick !== undefined ? { exitOnlyWick } : {}),
+                ...(opts.intrabarMode !== undefined ? { intrabarMode: opts.intrabarMode } : {}),
               });
             }
           }

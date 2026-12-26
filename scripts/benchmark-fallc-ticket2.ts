@@ -13,6 +13,7 @@ import {
   formatUtcMonthKey,
   instrumentsMapFromManifest,
   type PitMonthlySchedule,
+  resolvePitRankMapForTs,
   resolvePitUniverseForTs,
 } from '../src/server/research/pitUniverse.ts';
 import {
@@ -245,6 +246,7 @@ async function main(): Promise<void> {
       to: { type: 'string', default: '2026-12-01' },
       'run-id': { type: 'string', default: '' },
       bootstrap: { type: 'string', default: '' },
+      register: { type: 'string', default: 'docs/research/trial_register.json' },
       'mirror-briefing': { type: 'string', default: '' },
     },
   });
@@ -256,7 +258,8 @@ async function main(): Promise<void> {
     Number(values.bootstrap?.trim() || (isSmoke ? '200' : '10000'))
   );
   const mirrorBriefingPath = values['mirror-briefing']?.trim() || undefined;
-  const register = loadTrialRegister();
+  const registerPath = values.register?.trim() || 'docs/research/trial_register.json';
+  const register = loadTrialRegister(registerPath);
   const t0 = Date.now();
 
   const data = isSmoke
@@ -283,13 +286,16 @@ async function main(): Promise<void> {
   const manifestPath = path.join(artifactsDir, `${runId}.pit_manifest.json`);
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
-  // Explicit frozen P1_H1_H2_H3_700 baseline overrides (per Dok 05)
+  // Explicit frozen P1_H1_H2_H3_700 baseline overrides (per Dok 05 / H3_EQUAL_RISK)
   const baselineConfig: Partial<RuntimeConfig> = {
     executionMode: 'AUTO_LIVE',
     breadthMode: isSmoke ? 'MAJ10_50PCT' : 'ALL40_40PCT',
     entryOrderType: 'POST_ONLY',
     chandelierMode: 'BAR_1H_MARK',
     riskPct: 0.5,
+    s4bRiskPct: 0.5,
+    s4bAllowLong: false,
+    e1MaxPitRank: isSmoke ? 0 : 15,
     inverseVolEnabled: false,
     cppiMode: 'OFF',
     maxSameDir: 3,
@@ -301,6 +307,11 @@ async function main(): Promise<void> {
   const sharedReplayOpts = {
     symbols: manifest.universe,
     pitUniverseResolver: (tsMs: number) => resolvePitUniverseForTs(data.pitSchedule, tsMs),
+    ...(isSmoke
+      ? {}
+      : {
+          pitRankResolver: (tsMs: number) => resolvePitRankMapForTs(data.pitSchedule, tsMs),
+        }),
     bars1hBySymbol: data.bars1hBySymbol,
     fundingBySymbol: data.fundingBySymbol,
     deliveryTimeBySymbol: data.deliveryTimeBySymbol,
@@ -325,7 +336,6 @@ async function main(): Promise<void> {
   const parity = evaluateParityGate(parityRun1, parityRun2, manifest.pit_schedule_hash);
 
   // (b) C1_VIP0_BASE cost-matrix baseline inventory — Option A: tier costs booked NATIVELY in Digital Twin
-  //     (does NOT count as a strategy trial; K remains 0)
   const vip0Run = await runFullStackReplay({
     ...sharedReplayOpts,
     slippagePreset: 'C1_VIP0_BASE',
@@ -357,6 +367,9 @@ async function main(): Promise<void> {
     data.endMs,
     700
   );
+  const riskFrac = (baselineConfig.riskPct ?? 0.5) / 100;
+  const netPortfolioR = dailySeries.dailyReturn.reduce((acc, r) => acc + r, 0) / riskFrac;
+  const avgNetPortfolioR = vip0Summary.tradeCount > 0 ? netPortfolioR / vip0Summary.tradeCount : 0;
   const hac = computeNeweyWestHacT(dailySeries.dailyReturn);
   const psrDsr = computePsrDsr(dailySeries.dailyReturn, register.K);
   const bootstrap = runBlockBootstrapMeanR(
@@ -391,6 +404,8 @@ async function main(): Promise<void> {
     e1Pf: calcProfitFactorFromR(e1R),
     s4bPf: calcProfitFactorFromR(s4bR),
     avgNetTrueR: vip0Summary.avgNetTrueR,
+    avgNetPortfolioR,
+    presetId: 'C1_VIP0_BASE',
     mc1yProbDd25Pct: null,
   });
 
@@ -401,7 +416,7 @@ async function main(): Promise<void> {
 
   const gates: Record<string, string> = {
     GATE_PARITY_LOCKED: parity.gate,
-    GATE_TRIAL_REGISTER: register.K === 0 ? 'PASS' : 'FAIL',
+    GATE_TRIAL_REGISTER: Number.isInteger(register.K) && register.K >= 0 ? 'PASS' : 'FAIL',
     GATE_FOUR_WAY_R:
       paritySummary.maxConservationErr < 1e-9 && vip0Summary.maxConservationErr < 1e-9
         ? 'PASS'

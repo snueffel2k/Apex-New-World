@@ -389,6 +389,15 @@ export class FormalInvariantOracle {
             `Wallet/SQLite PnL conservation violated! Twin wallet=$${twin.walletBalanceUsd.toFixed(4)} vs Expected=$${expectedWallet.toFixed(4)} (DB sum=$${dbSumPnl.toFixed(4)}, drift=$${drift.toFixed(4)})`
           );
         }
+        const dbSumFunding = closedDbPositions.reduce((acc, p) => acc + (p.fundingUsd ?? 0), 0);
+        const twinSumFunding = twin.fundingHistory.reduce((acc, f) => acc + f.funding, 0);
+        const fundingDrift = Math.abs(dbSumFunding - twinSumFunding);
+        if (fundingDrift > 0.05) {
+          push(
+            'INV_08_PNL_CONSERVATION_DRIFT',
+            `Funding conservation violated! Twin fundingHistory=$${twinSumFunding.toFixed(4)} vs DB sum=$${dbSumFunding.toFixed(4)} (drift=$${fundingDrift.toFixed(4)})`
+          );
+        }
       }
     }
 
