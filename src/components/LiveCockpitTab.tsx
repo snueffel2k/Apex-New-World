@@ -319,7 +319,7 @@ function SlotCard({
           <span className={position.hardwareStopVerified ? 'text-emerald-400' : 'text-amber-400'}>
             {position.hardwareStopVerified ? '✓ Hardware-Trail aktiv' : '⏳ Self-Heal ausstehend'}
           </span>
-          <span className="font-mono text-cyan-400/80 transition-colors group-hover:text-cyan-300">
+          <span className="font-mono text-cyan-400 transition-colors group-hover:text-cyan-300">
             Chart öffnen →
           </span>
         </div>
@@ -357,7 +357,9 @@ function SlotCard({
         </div>
       </div>
       <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
-        <span className="text-slate-400">PostOnly</span>
+        <span className="text-slate-400">
+          {order!.entryOrderType === 'IOC_LIMIT' ? 'IOC Limit' : 'PostOnly'}
+        </span>
         <span className="text-right text-slate-200">{formatPrice(order!.limitPrice)}</span>
         <span className="text-slate-400">{isS4b ? 'S4B SL' : 'Swing16 SL'}</span>
         <span className="text-right text-rose-300">{formatPrice(order!.slPrice)}</span>
@@ -367,7 +369,7 @@ function SlotCard({
         <span className="text-right text-slate-200">${order!.riskUsd.toFixed(2)}</span>
       </div>
       <div className="mt-2 flex items-center justify-end border-t border-slate-800/80 pt-1.5 text-[11px]">
-        <span className="font-mono text-amber-300/80 transition-colors group-hover:text-amber-200">
+        <span className="font-mono text-amber-300 transition-colors group-hover:text-amber-200">
           Chart öffnen →
         </span>
       </div>
@@ -388,7 +390,7 @@ export function LiveCockpitTab({
   if (!state) {
     return (
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-8 text-center text-sm text-slate-400">
-        Lade Apex v7.1 Echtzeit-Status...
+        Lade Apex v7.2 Echtzeit-Status...
       </div>
     );
   }

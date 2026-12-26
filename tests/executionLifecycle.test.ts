@@ -940,8 +940,8 @@ test('BBO Maker-Clamp improves entry without chasing, enforces Drift Guard, and 
     postOnlyVerifyDelayMs: 0,
   });
   assert.equal(outcome.placed, true);
-  assert.deepEqual(createPrices, ['92.96', '93.04']); // Attempt 0: ask 92.96; Attempt 1: ask 93.03 + 1 tick = 93.04
-  assert.equal(outcome.order?.limitPrice, 93.04);
+  assert.deepEqual(createPrices, ['92.96', '93.03']); // Attempt 0: ask 92.96; Attempt 1: ask 93.03 (extraMakerTicks=0 under OPT-05)
+  assert.equal(outcome.order?.limitPrice, 93.03);
 
   // Deduplication prevents re-placing the same signal even though retry used _r1 orderLinkId
   const dup = await engine.placeOneShotPostOnlyEntry({
@@ -1405,7 +1405,11 @@ test('P0-03 Regression: 50%/50% Partial ReduceOnly Close keeps SQLite OPEN, retr
         `${scenario}: expected ~50% residual open on Twin, got ${residualSize}/${initialSize}`
       );
       assert.equal(watchdog.getRuntimeDiagnostics().pendingExitAccountingCount, 1);
-      assert.equal(watchdog.getCachedLiveSnapshot(60_000, twin.nowMs)?.foreignBotDetected, false);
+      // Cache is intentionally invalidated after reduceOnly mutation (INV_02 fail-closed); verify via fresh snapshot!
+      assert.equal(
+        (await watchdog.refreshLiveSnapshot(true, twin.nowMs))?.foreignBotDetected,
+        false
+      );
       assert.deepEqual(
         oracle.assertPostReconcileInvariants({ twin, store, watchdog, config, initialEquityUsd: 10_000 }),
         []
@@ -1416,7 +1420,10 @@ test('P0-03 Regression: 50%/50% Partial ReduceOnly Close keeps SQLite OPEN, retr
       await watchdog.reconcileOnce({ nowMs: twin.nowMs, bars1hBySymbol: bars1hMap });
       assert.equal(store.getOpenPositions('AUTO_LIVE', 'DEMO').length, 1);
       assert.equal(watchdog.getRuntimeDiagnostics().pendingExitAccountingCount, 1);
-      assert.equal(watchdog.getCachedLiveSnapshot(60_000, twin.nowMs)?.foreignBotDetected, false);
+      assert.equal(
+        (await watchdog.refreshLiveSnapshot(false, twin.nowMs))?.foreignBotDetected,
+        false
+      );
 
       // Tick 3 (+15s since Attempt 1): Attempt 2 sends unique _a2 reduceOnly for remaining 50% -> flat & exact PnL!
       twin.nowMs += 11_000;

@@ -10,7 +10,11 @@ import type {
   RuntimeDiagnostics,
 } from '../../shared/types.ts';
 import { normalizeBybitSymbol } from '../../shared/universe.ts';
-import { clampHourlyScanDelaySec, DEFAULT_RUNTIME_CONFIG } from '../config/runtimeConfig.ts';
+import {
+  clampHourlyScanDelaySec,
+  DEFAULT_RUNTIME_CONFIG,
+  resolveSleeveEntryOrderType,
+} from '../config/runtimeConfig.ts';
 import { SqliteStoreV7 } from '../db/sqliteStoreV7.ts';
 import { computeStopSlippageBps, createMissedFillPhantomFromOrder } from '../quant/attributionEngine.ts';
 import { ONE_HOUR_MS } from '../quant/pureSensorV7.ts';
@@ -210,6 +214,8 @@ export interface ReconcileOnceOptions {
   instrumentOverrides?: ReadonlyMap<string, BybitInstrumentSpec>;
   ntfyTopic?: string;
   closedPnlGraceMs?: number;
+  markBarRollRetryDelayMs?: number;
+  closedPnlRetryDelayMs?: number;
 }
 
 export interface ReconcileCycleResult {
@@ -218,6 +224,7 @@ export interface ReconcileCycleResult {
   filledOrderIds: string[];
   hardwareStopsAttached: string[];
   hardwareStopsHealed: string[];
+  chandelierRatchetedIds: string[];
   closedPositionIds: string[];
   warnings: string[];
 }
@@ -225,6 +232,11 @@ export interface ReconcileCycleResult {
 const SELF_HEAL_ALERT_COOLDOWN_MS = 15 * 60_000;
 const DEFAULT_CLOSED_PNL_GRACE_MS = 65_000;
 const FORCED_EXIT_RETRY_COOLDOWN_MS = 15_000;
+const MAX_CLAIMED_CLOSED_PNL_IDS = 2_000;
+const MARK_BAR_ROLL_RETRY_MS = 1_500;
+const MARK_BAR_ROLL_MAX_RETRIES = 3;
+const MARK_BAR_ROLL_DEADLINE_OFFSET_MS = 15_000;
+const CLOSED_PNL_SINGLE_RETRY_MS = 400;
 
 interface ForcedExitAttemptState {
   reason: string;
@@ -232,6 +244,12 @@ interface ForcedExitAttemptState {
   sentAtMs: number;
   attempts: number;
   exchangeFlatConfirmed: boolean;
+  exitTriggerMarkPrice?: number | null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function resolveOrderLimitTtlMs(
@@ -284,6 +302,7 @@ export class ReconcilerWatchdog {
   private hourlyTimer: ReturnType<typeof setTimeout> | null = null;
   private reconcileInFlight = false;
   private reconcileInFlightPromise: Promise<ReconcileCycleResult> | null = null;
+  private reconcileInFlightStartedAtMs: number | null = null;
   private hourlyScanInFlightPromise: Promise<void> | null = null;
   private shuttingDown = false;
   private startedAtMs: number | null = null;
@@ -292,10 +311,11 @@ export class ReconcilerWatchdog {
   private consecutiveHourlyScanErrors = 0;
   private cachedLiveSnapshot: LiveAccountSnapshot | null = null;
   private refreshLiveSnapshotInFlight: Promise<LiveAccountSnapshot | null> | null = null;
-  private readonly liveSnapshotTtlMs = 15_000;
+  private readonly liveSnapshotTtlMs = 35_000;
 
   private readonly pendingExitSinceByPos = new Map<string, number>();
   private readonly forcedExitStateByPos = new Map<string, ForcedExitAttemptState>();
+  private forcedExitStateLoadedScope: string | null = null;
   private readonly selfHealAlertLastSentByPos = new Map<string, number>();
   private readonly safe04AlertLastSentByKey = new Map<string, number>();
   private readonly fallbackBars1hCache = new Map<string, { hourBucket: number; bars: OhlcvBar[] }>();
@@ -319,8 +339,86 @@ export class ReconcilerWatchdog {
     this.getConfig = deps.getConfig;
   }
 
+  public invalidateLiveSnapshot(): void {
+    this.cachedLiveSnapshot = null;
+  }
+
   public hasActiveForcedExit(positionId: string): boolean {
+    const config = this.getConfig();
+    this.ensureForcedExitStateLoaded(config.bybitEnvironment);
     return this.forcedExitStateByPos.has(positionId);
+  }
+
+  private forcedExitStateKvKey(envScope: BybitEnvironment): string {
+    return `forced_exit_state_v1:${envScope}`;
+  }
+
+  private ensureForcedExitStateLoaded(envScope: BybitEnvironment): void {
+    if (this.forcedExitStateLoadedScope === envScope) return;
+    this.forcedExitStateLoadedScope = envScope;
+    this.forcedExitStateByPos.clear();
+    const saved = this.store.getKv<Record<string, ForcedExitAttemptState>>(
+      this.forcedExitStateKvKey(envScope)
+    );
+    if (saved && typeof saved === 'object') {
+      for (const [posId, st] of Object.entries(saved)) {
+        if (st && typeof st.reason === 'string' && (st.prefix === 'ch' || st.prefix === 'ts')) {
+          this.forcedExitStateByPos.set(posId, {
+            reason: st.reason,
+            prefix: st.prefix,
+            sentAtMs: Number.isFinite(st.sentAtMs) ? st.sentAtMs : 0,
+            attempts: Number.isFinite(st.attempts) ? st.attempts : 0,
+            exchangeFlatConfirmed: Boolean(st.exchangeFlatConfirmed),
+            exitTriggerMarkPrice:
+              typeof st.exitTriggerMarkPrice === 'number' &&
+              Number.isFinite(st.exitTriggerMarkPrice) &&
+              st.exitTriggerMarkPrice > 0
+                ? st.exitTriggerMarkPrice
+                : null,
+          });
+        }
+      }
+    }
+  }
+
+  private setForcedExitState(
+    posId: string,
+    state: ForcedExitAttemptState,
+    envScope: BybitEnvironment,
+    nowMs = Date.now()
+  ): void {
+    this.ensureForcedExitStateLoaded(envScope);
+    this.forcedExitStateByPos.set(posId, state);
+    this.persistForcedExitState(envScope, nowMs);
+  }
+
+  private deleteForcedExitState(
+    posId: string,
+    envScope: BybitEnvironment,
+    nowMs = Date.now()
+  ): void {
+    this.ensureForcedExitStateLoaded(envScope);
+    if (this.forcedExitStateByPos.delete(posId)) {
+      this.persistForcedExitState(envScope, nowMs);
+    }
+  }
+
+  private persistForcedExitState(envScope: BybitEnvironment, nowMs = Date.now()): void {
+    const obj: Record<string, ForcedExitAttemptState> = {};
+    for (const [posId, st] of this.forcedExitStateByPos.entries()) {
+      obj[posId] = st;
+    }
+    this.store.setKv(this.forcedExitStateKvKey(envScope), obj, nowMs);
+  }
+
+  private recordAccountingOutcome(
+    kind: 'matched' | 'fallback',
+    envScope: BybitEnvironment,
+    nowMs = Date.now()
+  ): void {
+    const counts = this.store.incrementAccountingCount('AUTO_LIVE', envScope, kind, nowMs);
+    this.accountingMatchedCount = counts.matched;
+    this.accountingFallbackCount = counts.fallback;
   }
 
   /**
@@ -362,8 +460,14 @@ export class ReconcilerWatchdog {
     for (const id of orderIds) {
       if (id) this.claimedClosedPnlIds.add(`${envScope}:${id}`);
     }
-    const tail = Array.from(this.claimedClosedPnlIds).slice(-2_000);
-    this.store.setKv('claimed_closed_pnl_order_ids', tail);
+    if (this.claimedClosedPnlIds.size > MAX_CLAIMED_CLOSED_PNL_IDS) {
+      const tail = Array.from(this.claimedClosedPnlIds).slice(-MAX_CLAIMED_CLOSED_PNL_IDS);
+      this.claimedClosedPnlIds.clear();
+      for (const id of tail) this.claimedClosedPnlIds.add(id);
+      this.store.setKv('claimed_closed_pnl_order_ids', tail);
+      return;
+    }
+    this.store.setKv('claimed_closed_pnl_order_ids', Array.from(this.claimedClosedPnlIds));
   }
 
   public getRuntimeDiagnostics(): RuntimeDiagnostics {
@@ -373,6 +477,13 @@ export class ReconcilerWatchdog {
     const stats = this.store.getOrderOutcomesStats(config.executionMode, envScope);
     const denom = stats.filled + stats.expired;
     const fillRatePct = denom > 0 ? Number(((stats.filled / denom) * 100).toFixed(1)) : null;
+
+    const persistedCounts = this.store.getAccountingCounts(
+      config.executionMode,
+      envScope ?? config.bybitEnvironment
+    );
+    this.accountingMatchedCount = persistedCounts.matched;
+    this.accountingFallbackCount = persistedCounts.fallback;
 
     const sleeveStats = this.store.getSleevePerfStats(config.executionMode, envScope);
     const latestBreadth = this.store.getLatestBreadthSnapshot();
@@ -407,9 +518,9 @@ export class ReconcilerWatchdog {
       Math.max(config.riskPct, config.s4bRiskPct) >= 1.0 &&
       config.maxEquityDdPct <= 25.0
     ) {
-      riskVsKillSwitchWarning = `Dual-Sleeve Risiko (E1 ${config.riskPct.toFixed(2)}% / S4B ${config.s4bRiskPct.toFixed(2)}%) ohne CPPI hat erhöhtes 12M Monte-Carlo Kill-Switch-Risiko beim ${config.maxEquityDdPct.toFixed(0)}% SAFE-04 Limit (empfohlen: 0.75% Balanced oder CPPI=STD).`;
+      riskVsKillSwitchWarning = `Dual-Sleeve Risiko (E1 ${config.riskPct.toFixed(2)}% / S4B ${config.s4bRiskPct.toFixed(2)}%) liegt über dem v7.2 H3-Standard (0.50% / 0.50%, CPPI=OFF; CPPI=STD per ADR verworfen) und erhöht das 12M Kill-Switch-Risiko beim ${config.maxEquityDdPct.toFixed(0)}% SAFE-04 Limit.`;
     } else if (!config.s4bEnabled && config.riskPct >= 1.8 && config.maxEquityDdPct <= 25.0) {
-      riskVsKillSwitchWarning = `Risiko ${config.riskPct.toFixed(1)}%/Trade erzeugt historisch ~${(config.riskPct * 13.5).toFixed(0)}%–${(config.riskPct * 15).toFixed(0)}% MaxDD und kann den ${config.maxEquityDdPct.toFixed(0)}% SAFE-04 Kill-Switch auslösen (empfohlen: 0.75%–1.5%).`;
+      riskVsKillSwitchWarning = `Risiko ${config.riskPct.toFixed(1)}%/Trade erzeugt historisch ~${(config.riskPct * 13.5).toFixed(0)}%–${(config.riskPct * 15).toFixed(0)}% MaxDD und kann den ${config.maxEquityDdPct.toFixed(0)}% SAFE-04 Kill-Switch auslösen (v7.2 H3-Standard: 0.50%–1.0%).`;
     }
 
     return {
@@ -421,8 +532,8 @@ export class ReconcilerWatchdog {
         config.executionMode === 'SHADOW'
           ? true
           : (this.cachedLiveSnapshot?.oneWayModeVerified ?? true),
-      accountingMatchedCount: this.accountingMatchedCount,
-      accountingFallbackCount: this.accountingFallbackCount,
+      accountingMatchedCount: persistedCounts.matched,
+      accountingFallbackCount: persistedCounts.fallback,
       pendingExitAccountingCount: this.pendingExitSinceByPos.size,
       filledOrdersCount: stats.filled,
       expiredOrdersCount: stats.expired,
@@ -698,36 +809,62 @@ export class ReconcilerWatchdog {
   private async getMarkPriceBars1h(
     symbol: string,
     bars1hBySymbol?: ReadonlyMap<string, readonly OhlcvBar[]>,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    retryDelayMs = MARK_BAR_ROLL_RETRY_MS
   ): Promise<readonly OhlcvBar[]> {
     const norm = normalizeBybitSymbol(symbol);
     const provided = bars1hBySymbol?.get(norm);
-    if (provided) return provided;
-    const expectedLatestClosedOpen = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS - ONE_HOUR_MS;
+    if (provided) {
+      return provided.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs);
+    }
+    const currentHourBoundaryMs = Math.floor(nowMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+    const expectedLatestClosedOpen = currentHourBoundaryMs - ONE_HOUR_MS;
     const hourBucket = Math.floor(nowMs / ONE_HOUR_MS);
     const markCached = this.markPriceBars1hCache.get(norm);
     if (
       markCached &&
       markCached.hourBucket === hourBucket &&
       markCached.bars.length > 0 &&
-      markCached.bars[markCached.bars.length - 1].open_time >= expectedLatestClosedOpen
+      markCached.bars[markCached.bars.length - 1].open_time === expectedLatestClosedOpen
     ) {
       return markCached.bars;
     }
     if (typeof this.client.getMarkPriceKlines === 'function') {
-      try {
-        const bars = await this.client.getMarkPriceKlines(norm, '60', 200);
-        if (bars.length > 0) {
-          if (bars[bars.length - 1].open_time >= expectedLatestClosedOpen) {
-            this.markPriceBars1hCache.set(norm, { hourBucket, bars });
+      const deadlineMs = currentHourBoundaryMs + MARK_BAR_ROLL_DEADLINE_OFFSET_MS;
+      const maxAttempts = 1 + MARK_BAR_ROLL_MAX_RETRIES;
+      let latestClosedBars: OhlcvBar[] = [];
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const rawBars = await this.client.getMarkPriceKlines(norm, '60', 200);
+          const closedBars = rawBars
+            .filter((b) => b.open_time + ONE_HOUR_MS <= nowMs)
+            .sort((a, b) => a.open_time - b.open_time);
+          if (closedBars.length > 0) {
+            latestClosedBars = closedBars;
+            const lastClosed = closedBars[closedBars.length - 1];
+            if (lastClosed.open_time + ONE_HOUR_MS === currentHourBoundaryMs) {
+              this.markPriceBars1hCache.set(norm, { hourBucket, bars: closedBars });
+              return closedBars;
+            }
           }
-          return bars;
+        } catch {
+          // Retry within roll window; never fall back to LastPrice klines in BAR_1H_MARK mode.
         }
-      } catch {
-        // fall through to standard closed-bar cache fallback
+        if (attempt >= maxAttempts) break;
+        if (retryDelayMs > 0) {
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) break;
+          await sleepMs(Math.min(retryDelayMs, remainingMs));
+        } else {
+          break;
+        }
+      }
+      if (latestClosedBars.length > 0) {
+        return latestClosedBars;
       }
     }
-    return this.getBars1h(norm, undefined, nowMs);
+    // Fail-closed in BAR_1H_MARK mode: return prior mark-price cache (if any) or empty, NEVER LastPrice bars!
+    return markCached?.bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs) ?? [];
   }
 
   private computeClosed1hExtremeSinceEntry(
@@ -765,6 +902,7 @@ export class ReconcilerWatchdog {
     nowMs: number;
     fallbackExitPrice: number;
     envScope: BybitEnvironment;
+    closedPnlRetryDelayMs?: number;
   }): Promise<{
     exitPrice: number;
     realisedPnlUsd: number;
@@ -777,7 +915,7 @@ export class ReconcilerWatchdog {
     isSettleExit?: boolean;
     claimedOrderIds: string[];
   }> {
-    const { pos, nowMs, fallbackExitPrice, envScope } = params;
+    const { pos, nowMs, fallbackExitPrice, envScope, closedPnlRetryDelayMs = CLOSED_PNL_SINGLE_RETRY_MS } = params;
     const origOrder = this.store.getOrderByLinkId(pos.orderLinkId);
     const minCausalMs = Math.max(
       0,
@@ -785,30 +923,43 @@ export class ReconcilerWatchdog {
     );
     const expectedCloseSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
 
-    let closedRecords: BybitClosedPnlItem[] = [];
-    let closedPnlFetchFailed = false;
-    try {
-      closedRecords = await this.client.getClosedPnl(pos.symbol, minCausalMs, nowMs + 60_000, 50);
-    } catch {
-      closedPnlFetchFailed = true;
-      closedRecords = [];
-    }
+    const queryClosedPnl = async (): Promise<{
+      records: BybitClosedPnlItem[];
+      matching: BybitClosedPnlItem[];
+      failed: boolean;
+    }> => {
+      try {
+        const records = await this.client.getClosedPnl(pos.symbol, minCausalMs, nowMs + 60_000, 50);
+        const matching = records
+          .filter((c) => {
+            const ts = c.updatedTime || c.createdTime;
+            if (ts < minCausalMs) return false;
+            if (c.side && c.side !== expectedCloseSide) return false;
+            if (c.orderId && this.isClosedPnlClaimed(c.orderId, envScope)) return false;
+            return c.closedSize > 0 || c.avgExitPrice > 0;
+          })
+          .sort((a, b) => (a.updatedTime || a.createdTime) - (b.updatedTime || b.createdTime));
+        return { records, matching, failed: false };
+      } catch {
+        return { records: [], matching: [], failed: true };
+      }
+    };
 
-    const matching = closedRecords
-      .filter((c) => {
-        const ts = c.updatedTime || c.createdTime;
-        if (ts < minCausalMs) return false;
-        if (c.side && c.side !== expectedCloseSide) return false;
-        if (c.orderId && this.isClosedPnlClaimed(c.orderId, envScope)) return false;
-        return c.closedSize > 0 || c.avgExitPrice > 0;
-      })
-      .sort((a, b) => (a.updatedTime || a.createdTime) - (b.updatedTime || b.createdTime));
+    let closedResult = await queryClosedPnl();
+    if (!closedResult.failed && closedResult.matching.length === 0 && closedPnlRetryDelayMs >= 0) {
+      if (closedPnlRetryDelayMs > 0) {
+        await sleepMs(closedPnlRetryDelayMs);
+        closedResult = await queryClosedPnl();
+      }
+    }
+    const closedPnlFetchFailed = closedResult.failed;
+    const matching = closedResult.matching;
 
     let fundingUsd = 0;
     try {
       const settlements = await this.client.getFundingSettlements(
         pos.symbol,
-        minCausalMs,
+        pos.openedAtMs,
         nowMs
       );
       for (const s of settlements) {
@@ -906,7 +1057,9 @@ export class ReconcilerWatchdog {
   private async cancelStalePendingOrders(
     nowMs: number,
     config: RuntimeConfig,
-    result: ReconcileCycleResult
+    result: ReconcileCycleResult,
+    options?: ReconcileOnceOptions,
+    stopOrders: readonly BybitOpenOrderItem[] = []
   ): Promise<void> {
     const envScope = config.bybitEnvironment;
     const staleShadow = this.store
@@ -990,6 +1143,7 @@ export class ReconcilerWatchdog {
                   orderLinkId: order.orderLinkId,
                   orderId: order.bybitOrderId ?? remoteOrder.orderId,
                 });
+                this.invalidateLiveSnapshot();
               } catch (err) {
                 result.warnings.push(
                   `Cancel remainder for partially filled ${order.orderLinkId} failed: ${err instanceof Error ? err.message : String(err)}`
@@ -997,22 +1151,31 @@ export class ReconcilerWatchdog {
                 return;
               }
             }
-            const refreshedPos =
-              livePos ??
-              (await this.client.getPositions(order.symbol)).find(
+            // [BUG-11] ALWAYS re-fetch fresh position after partial cancel (size may have grown during cancel race!)
+            let refreshedPos: BybitPositionItem | undefined;
+            try {
+              const freshPositions = await this.client.getPositions(order.symbol);
+              refreshedPos = freshPositions.find(
                 (p) =>
                   normalizeBybitSymbol(p.symbol) === order.symbol &&
                   p.side === expectedSide &&
                   p.size > 0
               );
+            } catch (err) {
+              result.warnings.push(
+                `Post-cancel position refresh failed for partially filled ${order.orderLinkId}: ${err instanceof Error ? err.message : String(err)}`
+              );
+              refreshedPos = livePos;
+            }
             if (refreshedPos) {
               const adopted = await this.adoptFilledLiveOrder(
                 order,
                 refreshedPos,
                 nowMs,
                 config,
-                undefined,
-                result
+                options,
+                result,
+                stopOrders
               );
               if (adopted) return;
             }
@@ -1037,6 +1200,13 @@ export class ReconcilerWatchdog {
               if (histMatch && (histMatch.cumExecQty > 0 || histMatch.orderStatus === 'Filled')) {
                 return;
               }
+              if (
+                !histMatch ||
+                (histMatch.orderStatus !== 'Cancelled' && histMatch.orderStatus !== 'Rejected')
+              ) {
+                // [BUG-03] Keep PENDING_LIMIT until reconcileAutoLive confirms terminal history past graceMs
+                return;
+              }
             } catch {
               return;
             }
@@ -1046,6 +1216,7 @@ export class ReconcilerWatchdog {
               updatedAtMs: nowMs,
               cancelReason: 'LIMIT_TTL_ALREADY_CLOSED_ON_EXCHANGE',
             });
+            this.invalidateLiveSnapshot();
             return;
           }
 
@@ -1055,6 +1226,7 @@ export class ReconcilerWatchdog {
               orderLinkId: order.orderLinkId,
               orderId: order.bybitOrderId ?? remoteOrder.orderId,
             });
+            this.invalidateLiveSnapshot();
           } catch (err) {
             result.warnings.push(
               `Cancel stale order ${order.orderLinkId} failed (kept PENDING_LIMIT for retry): ${err instanceof Error ? err.message : String(err)}`
@@ -1071,7 +1243,15 @@ export class ReconcilerWatchdog {
                 p.size > 0
             );
             if (racePos) {
-              await this.adoptFilledLiveOrder(order, racePos, nowMs, config, undefined, result);
+              await this.adoptFilledLiveOrder(
+                order,
+                racePos,
+                nowMs,
+                config,
+                options,
+                result,
+                stopOrders
+              );
               return;
             }
           } catch {
@@ -1086,6 +1266,7 @@ export class ReconcilerWatchdog {
             updatedAtMs: nowMs,
             cancelReason,
           });
+          this.invalidateLiveSnapshot();
           try {
             const phantom = createMissedFillPhantomFromOrder({
               order,
@@ -1174,6 +1355,7 @@ export class ReconcilerWatchdog {
       bybitOrderId: order.bybitOrderId,
       position: pos,
     });
+    this.invalidateLiveSnapshot();
     result.filledOrderIds.push(order.orderLinkId);
 
     const spec = await this.engine.resolveInstrumentSpec(
@@ -1237,8 +1419,11 @@ export class ReconcilerWatchdog {
 
     if (attach.ok) {
       this.store.markHardwareStopVerified(pos.id, true);
-      this.store.updatePositionSlPrice(pos.id, attach.stopLoss);
+      if (config.chandelierMode !== 'BAR_1H_MARK') {
+        this.store.updatePositionSlPrice(pos.id, attach.stopLoss);
+      }
       this.store.updatePositionLastActiveStop(pos.id, attach.stopLoss);
+      this.invalidateLiveSnapshot();
       result.hardwareStopsAttached.push(pos.id);
     } else {
       const warnMsg = `Initial hardware chandelier failed for ${pos.symbol} (${pos.id}), will self-heal: ${attach.error ?? attach.retMsg ?? 'unknown'}`;
@@ -1262,11 +1447,13 @@ export class ReconcilerWatchdog {
     result: ReconcileCycleResult
   ): Promise<void> {
     const pendingShadow = this.store.getPendingOrders('SHADOW');
-    const isIocMode = config.entryOrderType === 'IOC_LIMIT';
     // Realistic 2 bps passive queue-cross requirement for SHADOW PostOnly (prevents 100% open-touch mirage)
     const postOnlyCrossFrac = 0.0002;
 
     for (const order of pendingShadow) {
+      const sleeve = order.sleeve ?? 'E1_PURE';
+      const orderEntryType = order.entryOrderType ?? resolveSleeveEntryOrderType(sleeve, config);
+      const isIocMode = orderEntryType === 'IOC_LIMIT';
       const bars = await this.getBars1h(order.symbol, options.bars1hBySymbol, nowMs);
       const orderLimitTtlMs = resolveOrderLimitTtlMs(order, config);
       const eligibleBars = bars.filter(
@@ -1306,7 +1493,6 @@ export class ReconcilerWatchdog {
           ? Math.max(order.createdAtMs, fillBarCloseMs)
           : Math.max(order.createdAtMs, nowMs === fillBar.open_time ? fillBar.open_time + 1 : nowMs);
 
-      const sleeve = order.sleeve ?? 'E1_PURE';
       const pos: PositionRecord = {
         id: `pos_${order.orderLinkId}`,
         orderLinkId: order.orderLinkId,
@@ -1444,7 +1630,10 @@ export class ReconcilerWatchdog {
       }
 
       if (exitPrice !== null && closeReason !== null) {
-        const entryFeeRate = isIocMode ? 0.00055 : 0.0002;
+        const origOrder = this.store.getOrderByLinkId(pos.orderLinkId);
+        const posEntryType =
+          origOrder?.entryOrderType ?? resolveSleeveEntryOrderType(pos.sleeve ?? 'E1_PURE', config);
+        const entryFeeRate = posEntryType === 'IOC_LIMIT' ? 0.00055 : 0.0002;
         const grossPnl =
           pos.side === 'LONG'
             ? (exitPrice - pos.entryPrice) * pos.qty
@@ -1481,12 +1670,33 @@ export class ReconcilerWatchdog {
     nowMs: number;
     graceMs: number;
     envScope: BybitEnvironment;
+    closedPnlRetryDelayMs?: number;
     result: ReconcileCycleResult;
   }): Promise<void> {
-    const { pos, livePos, spec, prefix, closeReason, nowMs, graceMs, envScope, result } = params;
+    const {
+      pos,
+      livePos,
+      spec,
+      prefix,
+      closeReason,
+      nowMs,
+      graceMs,
+      envScope,
+      closedPnlRetryDelayMs,
+      result,
+    } = params;
+    this.ensureForcedExitStateLoaded(envScope);
     const closeSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
     const expectedSide = pos.side === 'LONG' ? 'Buy' : 'Sell';
     const existingState = this.forcedExitStateByPos.get(pos.id);
+    const frozenTriggerMarkPrice =
+      existingState?.exitTriggerMarkPrice && existingState.exitTriggerMarkPrice > 0
+        ? existingState.exitTriggerMarkPrice
+        : livePos.markPrice > 0
+          ? livePos.markPrice
+          : pos.exitTriggerMarkPrice && pos.exitTriggerMarkPrice > 0
+            ? pos.exitTriggerMarkPrice
+            : null;
     const shouldSendAttempt =
       !existingState ||
       (!existingState.exchangeFlatConfirmed &&
@@ -1505,23 +1715,41 @@ export class ReconcilerWatchdog {
           orderLinkId: attemptLinkId,
           positionIdx: livePos.positionIdx,
         });
-        this.forcedExitStateByPos.set(pos.id, {
-          reason: closeReason,
-          prefix,
-          sentAtMs: nowMs,
-          attempts: nextAttempt,
-          exchangeFlatConfirmed: false,
-        });
-      } catch (err) {
-        // 110017: Hardware SL/Chandelier closed the position milliseconds before our reduceOnly order arrived!
-        if (err instanceof BybitApiError && err.retCode === 110017) {
-          this.forcedExitStateByPos.set(pos.id, {
+        this.invalidateLiveSnapshot();
+        if (frozenTriggerMarkPrice !== null && !existingState?.exitTriggerMarkPrice) {
+          this.store.updatePositionExitTriggerMarkPrice(pos.id, frozenTriggerMarkPrice);
+          pos.exitTriggerMarkPrice = frozenTriggerMarkPrice;
+        }
+        this.setForcedExitState(
+          pos.id,
+          {
             reason: closeReason,
             prefix,
             sentAtMs: nowMs,
             attempts: nextAttempt,
-            exchangeFlatConfirmed: true,
-          });
+            exchangeFlatConfirmed: false,
+            exitTriggerMarkPrice: frozenTriggerMarkPrice,
+          },
+          envScope,
+          nowMs
+        );
+      } catch (err) {
+        // 110017: Hardware SL/Chandelier closed the position milliseconds before our reduceOnly order arrived!
+        if (err instanceof BybitApiError && err.retCode === 110017) {
+          this.invalidateLiveSnapshot();
+          this.setForcedExitState(
+            pos.id,
+            {
+              reason: closeReason,
+              prefix,
+              sentAtMs: nowMs,
+              attempts: nextAttempt,
+              exchangeFlatConfirmed: true,
+              exitTriggerMarkPrice: frozenTriggerMarkPrice,
+            },
+            envScope,
+            nowMs
+          );
         } else {
           throw err;
         }
@@ -1547,7 +1775,9 @@ export class ReconcilerWatchdog {
     );
     if (residualPos) {
       const cur = this.forcedExitStateByPos.get(pos.id);
-      if (cur) cur.exchangeFlatConfirmed = false;
+      if (cur && cur.exchangeFlatConfirmed) {
+        this.setForcedExitState(pos.id, { ...cur, exchangeFlatConfirmed: false }, envScope, nowMs);
+      }
       if (!this.pendingExitSinceByPos.has(pos.id)) {
         this.pendingExitSinceByPos.set(pos.id, nowMs);
       }
@@ -1558,7 +1788,20 @@ export class ReconcilerWatchdog {
     }
 
     const curAfterFlat = this.forcedExitStateByPos.get(pos.id);
-    if (curAfterFlat) curAfterFlat.exchangeFlatConfirmed = true;
+    const wasNotFlatConfirmed = curAfterFlat ? !curAfterFlat.exchangeFlatConfirmed : false;
+    if (curAfterFlat && !curAfterFlat.exchangeFlatConfirmed) {
+      this.setForcedExitState(
+        pos.id,
+        { ...curAfterFlat, exchangeFlatConfirmed: true },
+        envScope,
+        nowMs
+      );
+    }
+    if (wasNotFlatConfirmed) {
+      // [BUG-10] Reset residual-size grace timer once exchange actually confirms flat so closed-pnl gets a full grace window!
+      this.pendingExitSinceByPos.delete(pos.id);
+      this.invalidateLiveSnapshot();
+    }
 
     const fallbackExitPrice = livePos.markPrice > 0 ? livePos.markPrice : pos.entryPrice;
     const acct = await this.fetchRealizedExitAccounting({
@@ -1566,6 +1809,7 @@ export class ReconcilerWatchdog {
       nowMs,
       fallbackExitPrice,
       envScope,
+      closedPnlRetryDelayMs,
     });
     if (acct.closedPnlFetchFailed) {
       result.warnings.push(
@@ -1584,27 +1828,190 @@ export class ReconcilerWatchdog {
       }
     }
 
-    if (acct.claimedOrderIds.length > 0) {
-      this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
-    }
-    this.pendingExitSinceByPos.delete(pos.id);
-    this.forcedExitStateByPos.delete(pos.id);
-    if (acct.matchedExchange) this.accountingMatchedCount++;
-    else this.accountingFallbackCount++;
+    const forcedTriggerMark =
+      this.forcedExitStateByPos.get(pos.id)?.exitTriggerMarkPrice ??
+      frozenTriggerMarkPrice ??
+      pos.exitTriggerMarkPrice ??
+      null;
+    const triggerStopRef =
+      prefix === 'ch' && forcedTriggerMark !== null && forcedTriggerMark > 0
+        ? forcedTriggerMark
+        : (pos.lastActiveStopPrice ?? pos.slPrice);
 
-    const triggerStopRef = pos.lastActiveStopPrice ?? pos.slPrice;
-    this.store.closePosition({
-      id: pos.id,
-      closedAtMs: nowMs,
-      exitPrice: acct.exitPrice,
-      realisedPnlUsd: acct.realisedPnlUsd,
-      feesUsd: acct.feesUsd,
-      fundingUsd: acct.fundingUsd,
-      trueR: acct.trueR,
-      closeReason,
-      stopSlippageBps: computeStopSlippageBps(pos.side, triggerStopRef, acct.exitPrice, closeReason),
+    // [BUG-10] Atomically claim closed-pnl IDs, close position, and persist Gate #4 accounting count
+    this.store.runInTransaction(() => {
+      if (acct.claimedOrderIds.length > 0) {
+        this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
+      }
+      this.store.closePosition({
+        id: pos.id,
+        closedAtMs: nowMs,
+        exitPrice: acct.exitPrice,
+        realisedPnlUsd: acct.realisedPnlUsd,
+        feesUsd: acct.feesUsd,
+        fundingUsd: acct.fundingUsd,
+        trueR: acct.trueR,
+        closeReason,
+        stopSlippageBps: computeStopSlippageBps(pos.side, triggerStopRef, acct.exitPrice, closeReason),
+        exitTriggerMarkPrice: forcedTriggerMark,
+      });
+      this.recordAccountingOutcome(acct.matchedExchange ? 'matched' : 'fallback', envScope, nowMs);
     });
+    this.pendingExitSinceByPos.delete(pos.id);
+    this.selfHealAlertLastSentByPos.delete(pos.id);
+    this.deleteForcedExitState(pos.id, envScope, nowMs);
+    this.invalidateLiveSnapshot();
     result.closedPositionIds.push(pos.id);
+  }
+
+  /**
+   * [BUG-01] Reconciles durable pre-submit `placement_intents` left behind by crashes, timeouts, or 110072 races.
+   * Recovers live exchange orders/positions into SQLite `orders` or clears stale intents only after confirming absent past TTL.
+   */
+  private async reconcilePlacementIntents(
+    nowMs: number,
+    config: RuntimeConfig,
+    result: ReconcileCycleResult
+  ): Promise<void> {
+    const envScope = config.bybitEnvironment;
+    const intents = this.store.getPlacementIntents('AUTO_LIVE', envScope);
+    if (intents.length === 0) return;
+
+    for (const intent of intents) {
+      try {
+        await this.engine.getSymbolMutex().withLock(intent.symbol, async () => {
+          const existingOrder = this.store.getOrderByLinkId(intent.orderLinkId);
+          if (existingOrder) {
+            this.store.deletePlacementIntent(intent.symbol, 'AUTO_LIVE', envScope);
+            return;
+          }
+
+          let activeMatch: BybitOpenOrderItem | undefined;
+          let histMatch: BybitOpenOrderItem | undefined;
+          let livePos: BybitPositionItem | undefined;
+          try {
+            const [activeList, histList, posList] = await Promise.all([
+              this.client.getOpenOrders(intent.symbol, {
+                openOnly: 0,
+                orderLinkId: intent.orderLinkId,
+              }),
+              this.client.getOpenOrders(intent.symbol, {
+                openOnly: 1,
+                orderLinkId: intent.orderLinkId,
+              }),
+              this.client.getPositions(intent.symbol),
+            ]);
+            activeMatch = activeList.find((o) => o.orderLinkId === intent.orderLinkId);
+            histMatch = histList.find((o) => o.orderLinkId === intent.orderLinkId);
+            const matchedOrderSide = (activeMatch ?? histMatch)?.side;
+            livePos = posList.find(
+              (p) =>
+                normalizeBybitSymbol(p.symbol) === intent.symbol &&
+                p.size > 0 &&
+                (!matchedOrderSide || p.side === matchedOrderSide)
+            );
+          } catch (err) {
+            result.warnings.push(
+              `Placement intent recovery probe failed for ${intent.orderLinkId} (${intent.symbol}), keeping intent: ${err instanceof Error ? err.message : String(err)}`
+            );
+            return;
+          }
+
+          const foundOrder = activeMatch ?? histMatch;
+          const sleeve = /s4b/i.test(intent.orderLinkId) ? 'S4B_XSEC' : 'E1_PURE';
+          const orderEntryType = resolveSleeveEntryOrderType(sleeve, config);
+          if (foundOrder || livePos) {
+            const exchangeSide = foundOrder?.side ?? livePos?.side ?? 'Buy';
+            const side = exchangeSide === 'Sell' ? 'SHORT' : 'LONG';
+            const qty =
+              (foundOrder && foundOrder.qty > 0 ? foundOrder.qty : 0) ||
+              (livePos && livePos.size > 0 ? livePos.size : 0);
+            const limitPrice =
+              (foundOrder && foundOrder.price > 0 ? foundOrder.price : 0) ||
+              (foundOrder && foundOrder.avgPrice > 0 ? foundOrder.avgPrice : 0) ||
+              (livePos && livePos.avgPrice > 0 ? livePos.avgPrice : 0);
+            if (qty <= 0 || limitPrice <= 0) {
+              result.warnings.push(
+                `Placement intent ${intent.orderLinkId} (${intent.symbol}) found on exchange with non-positive qty/price; keeping intent for manual review`
+              );
+              return;
+            }
+            const exchangeSl = livePos && livePos.stopLoss > 0 ? livePos.stopLoss : 0;
+            const slPrice =
+              exchangeSl > 0
+                ? exchangeSl
+                : Number((limitPrice * (side === 'LONG' ? 0.96 : 1.04)).toFixed(8));
+            const fallbackSlDist = Math.abs(limitPrice - slPrice);
+            const slDistPct = fallbackSlDist / limitPrice;
+            const riskUsd = Math.max(0.01, Number((qty * fallbackSlDist).toFixed(4)));
+            const trailR = sleeve === 'S4B_XSEC' ? config.s4bTrailR : config.trailR;
+            const activationR =
+              sleeve === 'S4B_XSEC' ? config.s4bActivationR : config.activationR;
+            const limitTtlMs =
+              sleeve === 'S4B_XSEC' ? config.s4bLimitTtlMs : config.limitTtlMs;
+            const timeStopHours =
+              sleeve === 'S4B_XSEC' ? config.s4bTimeStopHours : config.timeStopHours;
+
+            this.store.runInTransaction(() => {
+              this.store.insertOrder({
+                id: intent.orderLinkId,
+                orderLinkId: intent.orderLinkId,
+                bybitOrderId: foundOrder?.orderId ?? null,
+                signalId: intent.orderLinkId,
+                sleeve,
+                symbol: intent.symbol,
+                side,
+                qty,
+                limitPrice,
+                slPrice,
+                trailingStopDist: fallbackSlDist * trailR,
+                activationPrice:
+                  side === 'LONG'
+                    ? limitPrice + fallbackSlDist * activationR
+                    : limitPrice - fallbackSlDist * activationR,
+                trailR,
+                activationR,
+                limitTtlMs,
+                timeStopHours,
+                riskUsd,
+                slDistPct,
+                mode: 'AUTO_LIVE',
+                bybitEnv: envScope,
+                status: 'PENDING_LIMIT',
+                entryOrderType: orderEntryType,
+                createdAtMs: intent.createdAtMs,
+                updatedAtMs: nowMs,
+                filledAtMs: null,
+                fillPrice: null,
+                cancelReason: null,
+              });
+              this.store.deletePlacementIntent(intent.symbol, 'AUTO_LIVE', envScope);
+            });
+            this.invalidateLiveSnapshot();
+            result.warnings.push(
+              `Recovered orphan placement intent ${intent.orderLinkId} (${intent.symbol}) into PENDING_LIMIT for reconciliation${exchangeSl <= 0 ? ' (fallback 4% SL placeholder — verify exchange SL!)' : ''}`
+            );
+            return;
+          }
+
+          const intentTtlMs = Math.max(
+            2 * 60_000,
+            sleeve === 'S4B_XSEC' ? config.s4bLimitTtlMs : config.limitTtlMs
+          );
+          if (nowMs - intent.createdAtMs >= intentTtlMs) {
+            this.store.deletePlacementIntent(intent.symbol, 'AUTO_LIVE', envScope);
+            this.invalidateLiveSnapshot();
+            result.warnings.push(
+              `Cleared expired placement intent ${intent.orderLinkId} (${intent.symbol}): confirmed absent on Bybit`
+            );
+          }
+        });
+      } catch (err) {
+        result.warnings.push(
+          `Placement intent recovery error on ${intent.symbol}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
   }
 
   private async reconcileAutoLive(
@@ -1612,9 +2019,19 @@ export class ReconcilerWatchdog {
     config: RuntimeConfig,
     options: ReconcileOnceOptions,
     result: ReconcileCycleResult
-  ): Promise<void> {
+  ): Promise<BybitOpenOrderItem[]> {
     const envScope = config.bybitEnvironment;
     const graceMs = options.closedPnlGraceMs ?? DEFAULT_CLOSED_PNL_GRACE_MS;
+    const closedPnlRetryDelayMs =
+      options.closedPnlRetryDelayMs ??
+      (options.nowMs !== undefined ? 0 : CLOSED_PNL_SINGLE_RETRY_MS);
+    const markBarRollRetryDelayMs =
+      options.markBarRollRetryDelayMs ??
+      (options.nowMs !== undefined ? 0 : MARK_BAR_ROLL_RETRY_MS);
+    this.ensureForcedExitStateLoaded(envScope);
+
+    // [BUG-01] Recover durable pre-submit placement intents before taking exchange snapshots
+    await this.reconcilePlacementIntents(nowMs, config, result);
 
     // P0-01: Read pendingLive & placement intents BEFORE exchange snapshots so concurrent placements
     // during Promise.all are never evaluated against a stale pre-placement snapshot!
@@ -1777,9 +2194,57 @@ export class ReconcilerWatchdog {
                 currentTrailingStop: livePos.trailingStop > 0 ? livePos.trailingStop : null,
                 positionIdx: livePos.positionIdx,
               });
-              // Bybit 110059/110060 forbids modifying TP/SL while a partially filled order with attached SL is open;
-              // if order/create already set livePos.stopLoss > 0, the partial fill is already hardware-protected!
-              if (!attachRes.ok && livePos.stopLoss <= 0) {
+              if (attachRes.ok) {
+                this.invalidateLiveSnapshot();
+              } else if (livePos.stopLoss <= 0) {
+                // [BUG-11] Naked partial fill whose initial SL is already breached -> cancel remainder & force reduceOnly close!
+                const slBreached =
+                  livePos.markPrice > 0 &&
+                  order.slPrice > 0 &&
+                  (order.side === 'LONG'
+                    ? livePos.markPrice <= order.slPrice + 3 * tickSize
+                    : livePos.markPrice >= order.slPrice - 3 * tickSize);
+                if (slBreached) {
+                  try {
+                    await this.client.cancelOrder({
+                      symbol: order.symbol,
+                      orderLinkId: order.orderLinkId,
+                      orderId: order.bybitOrderId ?? remoteOrder.orderId,
+                    });
+                    this.invalidateLiveSnapshot();
+                  } catch {
+                    // Best-effort cancel before adopting & closing
+                  }
+                  const adoptedPosId = await this.adoptFilledLiveOrder(
+                    order,
+                    livePos,
+                    nowMs,
+                    config,
+                    options,
+                    result,
+                    stopOrders
+                  );
+                  if (adoptedPosId) {
+                    const adoptedPos = this.store
+                      .getOpenPositions('AUTO_LIVE', envScope)
+                      .find((p) => p.id === adoptedPosId);
+                    if (adoptedPos) {
+                      await this.executeForcedReduceOnlyExit({
+                        pos: adoptedPos,
+                        livePos,
+                        spec,
+                        prefix: 'ch',
+                        closeReason: 'INITIAL_SL_BREACH',
+                        nowMs,
+                        graceMs,
+                        envScope,
+                        closedPnlRetryDelayMs,
+                        result,
+                      });
+                    }
+                  }
+                  return;
+                }
                 result.warnings.push(
                   `Partial-fill SL attach warning on ${order.symbol}: ${attachRes.error ?? attachRes.retMsg ?? 'unknown'}`
                 );
@@ -1799,9 +2264,38 @@ export class ReconcilerWatchdog {
                 orderId: order.bybitOrderId ?? remoteOrder.orderId,
               });
               cancelledOrphanPartial = true;
+              this.invalidateLiveSnapshot();
             } catch (err) {
               result.warnings.push(
                 `Failed to cancel orphan partial remainder ${order.orderLinkId}: ${err instanceof Error ? err.message : String(err)}`
+              );
+              return;
+            }
+            // [BUG-02] ALWAYS re-check live position after cancel — remainder may have filled during the cancel race!
+            try {
+              const postCancelPosList = await this.client.getPositions(order.symbol);
+              const racedPos = postCancelPosList.find(
+                (p) =>
+                  normalizeBybitSymbol(p.symbol) === order.symbol &&
+                  p.side === expectedSide &&
+                  p.size > 0
+              );
+              if (racedPos) {
+                const adoptedPosId = await this.adoptFilledLiveOrder(
+                  order,
+                  racedPos,
+                  nowMs,
+                  config,
+                  options,
+                  result,
+                  stopOrders
+                );
+                if (adoptedPosId) newlyFilledPositionIds.add(adoptedPosId);
+                return;
+              }
+            } catch (err) {
+              result.warnings.push(
+                `Post-cancel position check failed for orphan partial ${order.orderLinkId}, keeping PENDING_LIMIT: ${err instanceof Error ? err.message : String(err)}`
               );
               return;
             }
@@ -1898,9 +2392,38 @@ export class ReconcilerWatchdog {
                     orderId: order.bybitOrderId ?? activeMatch.orderId,
                   });
                   cancelledOrphanPartial = true;
+                  this.invalidateLiveSnapshot();
                 } catch (err) {
                   result.warnings.push(
                     `Failed to cancel orphan active partial ${order.orderLinkId}: ${err instanceof Error ? err.message : String(err)}`
+                  );
+                  return;
+                }
+                // [BUG-02] ALWAYS re-check live position after cancel!
+                try {
+                  const postCancelPosList = await this.client.getPositions(order.symbol);
+                  const racedPos = postCancelPosList.find(
+                    (p) =>
+                      normalizeBybitSymbol(p.symbol) === order.symbol &&
+                      p.side === expectedSide &&
+                      p.size > 0
+                  );
+                  if (racedPos) {
+                    const adoptedPosId = await this.adoptFilledLiveOrder(
+                      order,
+                      racedPos,
+                      nowMs,
+                      config,
+                      options,
+                      result,
+                      stopOrders
+                    );
+                    if (adoptedPosId) newlyFilledPositionIds.add(adoptedPosId);
+                    return;
+                  }
+                } catch (err) {
+                  result.warnings.push(
+                    `Post-cancel position check failed for active orphan partial ${order.orderLinkId}, keeping PENDING_LIMIT: ${err instanceof Error ? err.message : String(err)}`
                   );
                   return;
                 }
@@ -1990,12 +2513,14 @@ export class ReconcilerWatchdog {
             const cancelReason = histMatch.rejectReason
               ? `BYBIT_REJECT:${histMatch.rejectReason}`
               : 'ZERO_FILL_CANCELLED';
+            this.pendingExitSinceByPos.delete(order.orderLinkId);
             this.store.updateOrderStatus({
               orderLinkId: order.orderLinkId,
               status: 'CANCELLED',
               updatedAtMs: nowMs,
               cancelReason,
             });
+            this.invalidateLiveSnapshot();
             return;
           }
 
@@ -2031,10 +2556,6 @@ export class ReconcilerWatchdog {
             .sort((a, b) => (a.updatedTime || a.createdTime) - (b.updatedTime || b.createdTime));
 
           if (matchingClosedList.length > 0) {
-            const claimedIds = matchingClosedList.map((c) => c.orderId).filter(Boolean);
-            this.markClosedPnlClaimed(claimedIds, envScope);
-            this.pendingExitSinceByPos.delete(order.orderLinkId);
-
             let totalSize = 0;
             let weightedEntry = 0;
             let weightedExit = 0;
@@ -2101,16 +2622,8 @@ export class ReconcilerWatchdog {
               closeReason: null,
               hardwareStopVerified: true,
             };
-            this.store.fillOrderAndInsertPosition({
-              orderLinkId: order.orderLinkId,
-              updatedAtMs: nowMs,
-              filledAtMs: order.createdAtMs,
-              fillPrice,
-              bybitOrderId: order.bybitOrderId,
-              position: pos,
-            });
-            result.filledOrderIds.push(order.orderLinkId);
 
+            // [BUG-10] Await funding BEFORE opening atomic SQLite transaction
             let fundingUsd = 0;
             try {
               const settlements = await this.client.getFundingSettlements(
@@ -2131,23 +2644,41 @@ export class ReconcilerWatchdog {
             const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
             const isSettleExit = matchingClosedList.some((c) => c.execType === 'Settle');
             const fastCloseReason = isSettleExit ? 'CONTRACT_DELISTED' : 'BYBIT_HARDWARE_EXIT';
-            this.store.closePosition({
-              id: posId,
-              closedAtMs: lastUpdated,
-              exitPrice,
-              realisedPnlUsd,
-              feesUsd,
-              fundingUsd,
-              trueR,
-              closeReason: fastCloseReason,
-              stopSlippageBps: computeStopSlippageBps(
-                pos.side,
-                order.slPrice,
+            const claimedIds = matchingClosedList.map((c) => c.orderId).filter(Boolean);
+
+            this.store.runInTransaction(() => {
+              if (claimedIds.length > 0) {
+                this.markClosedPnlClaimed(claimedIds, envScope);
+              }
+              this.store.fillOrderAndInsertPosition({
+                orderLinkId: order.orderLinkId,
+                updatedAtMs: nowMs,
+                filledAtMs: order.createdAtMs,
+                fillPrice,
+                bybitOrderId: order.bybitOrderId,
+                position: pos,
+              });
+              this.store.closePosition({
+                id: posId,
+                closedAtMs: lastUpdated,
                 exitPrice,
-                fastCloseReason
-              ),
+                realisedPnlUsd,
+                feesUsd,
+                fundingUsd,
+                trueR,
+                closeReason: fastCloseReason,
+                stopSlippageBps: computeStopSlippageBps(
+                  pos.side,
+                  order.slPrice,
+                  exitPrice,
+                  fastCloseReason
+                ),
+              });
+              this.recordAccountingOutcome('matched', envScope, nowMs);
             });
-            this.accountingMatchedCount++;
+            this.pendingExitSinceByPos.delete(order.orderLinkId);
+            this.invalidateLiveSnapshot();
+            result.filledOrderIds.push(order.orderLinkId);
             result.closedPositionIds.push(posId);
             return;
           }
@@ -2165,7 +2696,6 @@ export class ReconcilerWatchdog {
               if (nowMs - firstWait < graceMs) {
                 return;
               }
-              this.pendingExitSinceByPos.delete(order.orderLinkId);
             }
 
             const actualQty = executedQty > 0 ? Number(executedQty.toFixed(10)) : order.qty;
@@ -2224,15 +2754,6 @@ export class ReconcilerWatchdog {
               closeReason: null,
               hardwareStopVerified: true,
             };
-            this.store.fillOrderAndInsertPosition({
-              orderLinkId: order.orderLinkId,
-              updatedAtMs: nowMs,
-              filledAtMs: order.createdAtMs,
-              fillPrice,
-              bybitOrderId: order.bybitOrderId,
-              position: pos,
-            });
-            result.filledOrderIds.push(order.orderLinkId);
 
             let fundingUsd = 0;
             try {
@@ -2257,23 +2778,36 @@ export class ReconcilerWatchdog {
             const realisedPnlUsd = Number((grossPnl - feesUsd + fundingUsd).toFixed(4));
             const trueR = computeTrueR(realisedPnlUsd, pos.riskUsd);
 
-            this.store.closePosition({
-              id: posId,
-              closedAtMs: nowMs,
-              exitPrice: fallbackExitPrice,
-              realisedPnlUsd,
-              feesUsd,
-              fundingUsd,
-              trueR,
-              closeReason: 'BYBIT_HARDWARE_EXIT_FALLBACK',
-              stopSlippageBps: computeStopSlippageBps(
-                pos.side,
-                order.slPrice,
-                fallbackExitPrice,
-                'BYBIT_HARDWARE_EXIT_FALLBACK'
-              ),
+            this.store.runInTransaction(() => {
+              this.store.fillOrderAndInsertPosition({
+                orderLinkId: order.orderLinkId,
+                updatedAtMs: nowMs,
+                filledAtMs: order.createdAtMs,
+                fillPrice,
+                bybitOrderId: order.bybitOrderId,
+                position: pos,
+              });
+              this.store.closePosition({
+                id: posId,
+                closedAtMs: nowMs,
+                exitPrice: fallbackExitPrice,
+                realisedPnlUsd,
+                feesUsd,
+                fundingUsd,
+                trueR,
+                closeReason: 'BYBIT_HARDWARE_EXIT_FALLBACK',
+                stopSlippageBps: computeStopSlippageBps(
+                  pos.side,
+                  order.slPrice,
+                  fallbackExitPrice,
+                  'BYBIT_HARDWARE_EXIT_FALLBACK'
+                ),
+              });
+              this.recordAccountingOutcome('fallback', envScope, nowMs);
             });
-            this.accountingFallbackCount++;
+            this.pendingExitSinceByPos.delete(order.orderLinkId);
+            this.invalidateLiveSnapshot();
+            result.filledOrderIds.push(order.orderLinkId);
             result.closedPositionIds.push(posId);
 
             const warnMsg = `Fallback accounting booked for executed+closed order ${order.orderLinkId} (${order.symbol}): closed-pnl exceeded ${Math.round(graceMs / 1000)}s grace (qty=${actualQty}, entry=${fillPrice}, fallbackExit=${fallbackExitPrice}, trueR=${trueR}R)`;
@@ -2288,6 +2822,23 @@ export class ReconcilerWatchdog {
             return;
           }
 
+          // [BUG-03] When histMatch is undefined (Bybit indexing lag / transient empty history),
+          // NEVER drop the order on zero grace — wait at least graceMs before marking EXTERNAL_CANCEL_OR_REJECT!
+          if (!histMatch && graceMs > 0) {
+            const firstMissingMs = this.pendingExitSinceByPos.get(order.orderLinkId);
+            if (firstMissingMs === undefined) {
+              this.pendingExitSinceByPos.set(order.orderLinkId, nowMs);
+              result.warnings.push(
+                `Order ${order.orderLinkId} (${order.symbol}) missing from active & history without closed-pnl; waiting ${Math.round(graceMs / 1000)}s grace before cancelling`
+              );
+              return;
+            }
+            if (nowMs - firstMissingMs < graceMs) {
+              return;
+            }
+          }
+          this.pendingExitSinceByPos.delete(order.orderLinkId);
+
           const cancelReason = histMatch?.rejectReason
             ? `BYBIT_REJECT:${histMatch.rejectReason}`
             : 'EXTERNAL_CANCEL_OR_REJECT';
@@ -2298,6 +2849,7 @@ export class ReconcilerWatchdog {
             updatedAtMs: nowMs,
             cancelReason,
           });
+          this.invalidateLiveSnapshot();
         });
       } catch (err) {
         result.warnings.push(
@@ -2330,6 +2882,7 @@ export class ReconcilerWatchdog {
               nowMs,
               fallbackExitPrice,
               envScope,
+              closedPnlRetryDelayMs,
             });
             if (acct.closedPnlFetchFailed) {
               result.warnings.push(
@@ -2349,37 +2902,69 @@ export class ReconcilerWatchdog {
               }
             }
 
-            if (acct.claimedOrderIds.length > 0) {
-              this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
-            }
             const forcedState = this.forcedExitStateByPos.get(pos.id);
-            this.pendingExitSinceByPos.delete(pos.id);
-            this.forcedExitStateByPos.delete(pos.id);
-            if (acct.matchedExchange) this.accountingMatchedCount++;
-            else this.accountingFallbackCount++;
-
             const closeReason = acct.isSettleExit
               ? 'CONTRACT_DELISTED'
               : (forcedState?.reason ?? 'BYBIT_HARDWARE_EXIT');
-            const triggerStopRef = pos.lastActiveStopPrice ?? pos.slPrice;
-            this.store.closePosition({
-              id: pos.id,
-              closedAtMs: nowMs,
-              exitPrice: acct.exitPrice,
-              realisedPnlUsd: acct.realisedPnlUsd,
-              feesUsd: acct.feesUsd,
-              fundingUsd: acct.fundingUsd,
-              trueR: acct.trueR,
-              closeReason,
-              stopSlippageBps: computeStopSlippageBps(
-                pos.side,
-                triggerStopRef,
-                acct.exitPrice,
-                closeReason
-              ),
+            const forcedTriggerMark =
+              forcedState?.exitTriggerMarkPrice ?? pos.exitTriggerMarkPrice ?? null;
+            const triggerStopRef =
+              forcedState?.prefix === 'ch' && forcedTriggerMark !== null && forcedTriggerMark > 0
+                ? forcedTriggerMark
+                : (pos.lastActiveStopPrice ?? pos.slPrice);
+
+            this.store.runInTransaction(() => {
+              if (acct.claimedOrderIds.length > 0) {
+                this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
+              }
+              this.store.closePosition({
+                id: pos.id,
+                closedAtMs: nowMs,
+                exitPrice: acct.exitPrice,
+                realisedPnlUsd: acct.realisedPnlUsd,
+                feesUsd: acct.feesUsd,
+                fundingUsd: acct.fundingUsd,
+                trueR: acct.trueR,
+                closeReason,
+                stopSlippageBps: computeStopSlippageBps(
+                  pos.side,
+                  triggerStopRef,
+                  acct.exitPrice,
+                  closeReason
+                ),
+                exitTriggerMarkPrice: forcedTriggerMark,
+              });
+              this.recordAccountingOutcome(
+                acct.matchedExchange ? 'matched' : 'fallback',
+                envScope,
+                nowMs
+              );
             });
+            this.pendingExitSinceByPos.delete(pos.id);
+            this.selfHealAlertLastSentByPos.delete(pos.id);
+            this.deleteForcedExitState(pos.id, envScope, nowMs);
+            this.invalidateLiveSnapshot();
             result.closedPositionIds.push(pos.id);
             return;
+          }
+
+          // [NEW-07] Persist max intrabar unrealized R telemetry for exit research
+          if (livePos.markPrice > 0 && pos.entryPrice > 0 && pos.slPrice > 0) {
+            const slDist = Math.abs(pos.entryPrice - pos.slPrice);
+            if (slDist > 0) {
+              const unrealizedR =
+                pos.side === 'LONG'
+                  ? (livePos.markPrice - pos.entryPrice) / slDist
+                  : (pos.entryPrice - livePos.markPrice) / slDist;
+              if (
+                Number.isFinite(unrealizedR) &&
+                (pos.maxIntrabarUnrealizedR == null || unrealizedR > pos.maxIntrabarUnrealizedR + 0.01)
+              ) {
+                const roundedR = Number(unrealizedR.toFixed(4));
+                this.store.updatePositionMaxIntrabarUnrealizedR(pos.id, roundedR);
+                pos.maxIntrabarUnrealizedR = roundedR;
+              }
+            }
           }
 
           // Position is still alive on exchange -> clear transient missing-position grace state
@@ -2449,7 +3034,12 @@ export class ReconcilerWatchdog {
             const isBar1hMode = config.chandelierMode === 'BAR_1H_MARK';
             let closed1hExtreme = pos.entryPrice;
             if (isBar1hMode) {
-              const bars1h = await this.getMarkPriceBars1h(pos.symbol, options.bars1hBySymbol, nowMs);
+              const bars1h = await this.getMarkPriceBars1h(
+                pos.symbol,
+                options.bars1hBySymbol,
+                nowMs,
+                markBarRollRetryDelayMs
+              );
               closed1hExtreme = this.computeClosed1hExtremeSinceEntry(
                 bars1h,
                 pos.side,
@@ -2494,12 +3084,20 @@ export class ReconcilerWatchdog {
                   : roundedCandidateSl <= refExistingSl - bar1hTickSize * 0.5);
             }
 
+            const effectiveSlTighterThanExchange =
+              effectiveCurrentSl !== null &&
+              (livePos.stopLoss <= 0 ||
+                (pos.side === 'LONG'
+                  ? effectiveCurrentSl > livePos.stopLoss + 1e-9
+                  : effectiveCurrentSl < livePos.stopLoss - 1e-9));
+
             const needsBar1hSync =
               isBar1hMode &&
               (activeForcedChandelier ||
                 !pos.hardwareStopVerified ||
                 livePos.stopLoss <= 0 ||
                 hasExchangeTrail ||
+                effectiveSlTighterThanExchange ||
                 bar1hRatchetAdvancesSl);
 
             if (needsTickHeal || needsBar1hSync) {
@@ -2520,12 +3118,6 @@ export class ReconcilerWatchdog {
                     ? Math.max(...targetSlCandidates)
                     : Math.min(...targetSlCandidates)
                   : null;
-              const effectiveSlTighterThanExchange =
-                effectiveCurrentSl !== null &&
-                (livePos.stopLoss <= 0 ||
-                  (pos.side === 'LONG'
-                    ? effectiveCurrentSl > livePos.stopLoss + 1e-9
-                    : effectiveCurrentSl < livePos.stopLoss - 1e-9));
 
               // CRITICAL: If a 1h candle pumped past activation and pulled back, OR a migrated TrailingStop
               // sits above/below current markPrice, execute immediate reduceOnly Market close instead of INV-02 throw!
@@ -2550,6 +3142,7 @@ export class ReconcilerWatchdog {
                   nowMs,
                   graceMs,
                   envScope,
+                  closedPnlRetryDelayMs,
                   result,
                 });
                 return;
@@ -2592,6 +3185,7 @@ export class ReconcilerWatchdog {
                         symbol: pos.symbol,
                         orderId: tpOrder.orderId,
                       });
+                      this.invalidateLiveSnapshot();
                     } catch (err) {
                       result.warnings.push(
                         `TrailingProfit cancel fallback failed for ${pos.symbol} (${tpOrder.orderId}): ${err instanceof Error ? err.message : String(err)}`
@@ -2600,7 +3194,10 @@ export class ReconcilerWatchdog {
                   }
                 }
                 this.store.markHardwareStopVerified(pos.id, true);
-                this.store.updatePositionSlPrice(pos.id, heal.stopLoss);
+                // [M-10] Keep initial 1R sl_price intact in BAR_1H_MARK mode; track active ratcheted stop in last_active_stop_price!
+                if (!isBar1hMode) {
+                  this.store.updatePositionSlPrice(pos.id, heal.stopLoss);
+                }
                 const curActive = pos.lastActiveStopPrice ?? pos.slPrice;
                 const healTighter =
                   pos.side === 'LONG'
@@ -2611,7 +3208,19 @@ export class ReconcilerWatchdog {
                   pos.lastActiveStopPrice = heal.stopLoss;
                 }
                 if (!heal.skippedUnchanged) {
-                  result.hardwareStopsHealed.push(pos.id);
+                  this.invalidateLiveSnapshot();
+                  // [NEW-08] Route pure profit-side BAR_1H_MARK ratchets separately from real self-heal repairs
+                  const isPureProfitRatchet =
+                    isBar1hMode &&
+                    bar1hRatchetAdvancesSl &&
+                    pos.hardwareStopVerified &&
+                    livePos.stopLoss > 0 &&
+                    !hasExchangeTrail;
+                  if (isPureProfitRatchet) {
+                    result.chandelierRatchetedIds.push(pos.id);
+                  } else {
+                    result.hardwareStopsHealed.push(pos.id);
+                  }
                 }
               } else {
                 if (
@@ -2637,6 +3246,7 @@ export class ReconcilerWatchdog {
                       nowMs,
                       graceMs,
                       envScope,
+                      closedPnlRetryDelayMs,
                       result,
                     });
                     return;
@@ -2677,6 +3287,7 @@ export class ReconcilerWatchdog {
               nowMs,
               graceMs,
               envScope,
+              closedPnlRetryDelayMs,
               result,
             });
           }
@@ -2687,6 +3298,8 @@ export class ReconcilerWatchdog {
         );
       }
     }
+
+    return stopOrders;
   }
 
   public async reconcileOnce(options: ReconcileOnceOptions = {}): Promise<ReconcileCycleResult> {
@@ -2697,25 +3310,32 @@ export class ReconcilerWatchdog {
         filledOrderIds: [],
         hardwareStopsAttached: [],
         hardwareStopsHealed: [],
+        chandelierRatchetedIds: [],
         closedPositionIds: [],
         warnings: ['Reconcile skipped: server shutting down'],
       };
     }
-    if (this.reconcileInFlight) {
-      return {
-        timestampMs: options.nowMs ?? Date.now(),
-        expiredOrderIds: [],
-        filledOrderIds: [],
-        hardwareStopsAttached: [],
-        hardwareStopsHealed: [],
-        closedPositionIds: [],
-        warnings: ['Reconcile skipped: previous cycle still in flight'],
-      };
+
+    // [OPT-01] Coalesce concurrent callers onto the in-flight promise.
+    // If the in-flight cycle started BEFORE the caller's hourOpenMs boundary, await it and immediately run a fresh cycle!
+    if (this.reconcileInFlight && this.reconcileInFlightPromise) {
+      const callerNowMs = options.nowMs ?? Date.now();
+      const callerHourBoundaryMs = Math.floor(callerNowMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+      const startedBeforeBoundary =
+        this.reconcileInFlightStartedAtMs !== null &&
+        this.reconcileInFlightStartedAtMs < callerHourBoundaryMs;
+      const inFlightRes = await this.reconcileInFlightPromise;
+      if (!startedBeforeBoundary || this.shuttingDown) {
+        return inFlightRes;
+      }
+      return this.reconcileOnce(options);
     }
 
     this.reconcileInFlight = true;
+    const cycleStartedAtMs = options.nowMs ?? Date.now();
+    this.reconcileInFlightStartedAtMs = cycleStartedAtMs;
     const work = (async (): Promise<ReconcileCycleResult> => {
-      const nowMs = options.nowMs ?? Date.now();
+      const nowMs = cycleStartedAtMs;
       const config = this.getConfig();
       const envScope = config.bybitEnvironment;
       const result: ReconcileCycleResult = {
@@ -2724,6 +3344,7 @@ export class ReconcilerWatchdog {
         filledOrderIds: [],
         hardwareStopsAttached: [],
         hardwareStopsHealed: [],
+        chandelierRatchetedIds: [],
         closedPositionIds: [],
         warnings: [],
       };
@@ -2731,23 +3352,27 @@ export class ReconcilerWatchdog {
       const hasLiveWork =
         config.executionMode === 'AUTO_LIVE' ||
         this.store.getOpenPositions('AUTO_LIVE', envScope).length > 0 ||
-        this.store.getPendingOrders('AUTO_LIVE', envScope).length > 0;
+        this.store.getPendingOrders('AUTO_LIVE', envScope).length > 0 ||
+        this.store.getPlacementIntents('AUTO_LIVE', envScope).length > 0;
 
+      let liveStopOrders: BybitOpenOrderItem[] = [];
       if (hasLiveWork) {
-        await this.reconcileAutoLive(nowMs, config, options, result);
+        liveStopOrders = await this.reconcileAutoLive(nowMs, config, options, result);
       }
 
       await this.reconcileShadow(nowMs, config, options, result);
-      await this.cancelStalePendingOrders(nowMs, config, result);
+      await this.cancelStalePendingOrders(nowMs, config, result, options, liveStopOrders);
 
       if (
         result.filledOrderIds.length > 0 ||
         result.closedPositionIds.length > 0 ||
-        result.hardwareStopsHealed.length > 0
+        result.hardwareStopsHealed.length > 0 ||
+        result.chandelierRatchetedIds.length > 0
       ) {
         const summary = [
           result.filledOrderIds.length ? `Filled: ${result.filledOrderIds.length}` : '',
           result.hardwareStopsAttached.length ? `Chandelier: ${result.hardwareStopsAttached.length}` : '',
+          result.chandelierRatchetedIds.length ? `Trail-Ratchet: ${result.chandelierRatchetedIds.length}` : '',
           result.hardwareStopsHealed.length ? `Self-Healed: ${result.hardwareStopsHealed.length}` : '',
           result.closedPositionIds.length ? `Closed: ${result.closedPositionIds.length}` : '',
         ]
@@ -2755,7 +3380,7 @@ export class ReconcilerWatchdog {
           .join(' · ');
         void sendNtfyNotification({
           topic: options.ntfyTopic,
-          title: `Apex v7 (${config.executionMode})`,
+          title: `Apex v7.2 (${config.executionMode})`,
           message: summary,
           priority: 'default',
           tags: ['chart_with_upwards_trend'],
@@ -2771,6 +3396,7 @@ export class ReconcilerWatchdog {
       return await work;
     } finally {
       this.reconcileInFlight = false;
+      this.reconcileInFlightStartedAtMs = null;
       if (this.reconcileInFlightPromise === work) {
         this.reconcileInFlightPromise = null;
       }

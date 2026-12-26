@@ -6,7 +6,23 @@ import type {
   EntryOrderType,
   ExecutionMode,
   RuntimeConfig,
+  SleeveId,
 } from '../../shared/types.ts';
+
+/**
+ * Resolves the effective EntryOrderType for a sleeve.
+ * Explicit per-sleeve overrides (`e1EntryOrderType`, `s4bEntryOrderType`) take precedence;
+ * otherwise falls back to legacy global `config.entryOrderType` so existing configs/tests stay intact.
+ */
+export function resolveSleeveEntryOrderType(
+  sleeve: SleeveId | undefined,
+  config: Pick<RuntimeConfig, 'entryOrderType' | 'e1EntryOrderType' | 's4bEntryOrderType'>
+): EntryOrderType {
+  if (sleeve === 'S4B_XSEC') {
+    return config.s4bEntryOrderType ?? config.entryOrderType;
+  }
+  return config.e1EntryOrderType ?? config.entryOrderType;
+}
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   executionMode: 'SHADOW',
@@ -138,6 +154,16 @@ export function mergeRuntimeConfigOverrides(
       saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY'
         ? saved.entryOrderType
         : base.entryOrderType,
+    ...(saved.e1EntryOrderType === 'IOC_LIMIT' || saved.e1EntryOrderType === 'POST_ONLY'
+      ? { e1EntryOrderType: saved.e1EntryOrderType }
+      : saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY'
+        ? { e1EntryOrderType: undefined }
+        : {}),
+    ...(saved.s4bEntryOrderType === 'IOC_LIMIT' || saved.s4bEntryOrderType === 'POST_ONLY'
+      ? { s4bEntryOrderType: saved.s4bEntryOrderType }
+      : saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY'
+        ? { s4bEntryOrderType: undefined }
+        : {}),
     chandelierMode:
       saved.chandelierMode === 'BAR_1H_MARK' || saved.chandelierMode === 'BYBIT_LASTPRICE_TICK'
         ? saved.chandelierMode
@@ -236,6 +262,16 @@ export function loadRuntimeConfigFromEnv(
   const rawEntryOrderType = env.ENTRY_ORDER_TYPE?.trim().toUpperCase();
   const entryOrderType: EntryOrderType =
     rawEntryOrderType === 'IOC_LIMIT' ? 'IOC_LIMIT' : 'POST_ONLY';
+  const rawE1EntryOrderType = env.E1_ENTRY_ORDER_TYPE?.trim().toUpperCase();
+  const e1EntryOrderType: EntryOrderType | undefined =
+    rawE1EntryOrderType === 'IOC_LIMIT' || rawE1EntryOrderType === 'POST_ONLY'
+      ? rawE1EntryOrderType
+      : undefined;
+  const rawS4bEntryOrderType = env.S4B_ENTRY_ORDER_TYPE?.trim().toUpperCase();
+  const s4bEntryOrderType: EntryOrderType | undefined =
+    rawS4bEntryOrderType === 'IOC_LIMIT' || rawS4bEntryOrderType === 'POST_ONLY'
+      ? rawS4bEntryOrderType
+      : undefined;
 
   const maxEntrySlippageBps = Math.max(
     1,
@@ -300,6 +336,8 @@ export function loadRuntimeConfigFromEnv(
     allowDevLiveTrading,
     liveExecutionPermitted,
     entryOrderType,
+    ...(e1EntryOrderType !== undefined ? { e1EntryOrderType } : {}),
+    ...(s4bEntryOrderType !== undefined ? { s4bEntryOrderType } : {}),
     maxEntrySlippageBps,
     chandelierMode,
     riskPct,

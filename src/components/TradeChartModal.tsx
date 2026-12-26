@@ -287,7 +287,7 @@ export function TradeChartModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-1.5 backdrop-blur-sm sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-1.5 backdrop-blur-sm sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={`Trade-Chart ${item.symbol}`}
@@ -331,7 +331,7 @@ export function TradeChartModal({
               </span>
             ) : (
               <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
-                POST-ONLY
+                {trade.order.entryOrderType === 'IOC_LIMIT' ? 'IOC-LIMIT' : 'POST-ONLY'}
               </span>
             )}
             <span className="hidden items-center gap-1 font-mono text-[11px] text-slate-400 sm:inline-flex">

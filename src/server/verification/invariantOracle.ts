@@ -123,18 +123,22 @@ export class FormalInvariantOracle {
           );
         }
         if (exPos.stopLoss > 0) {
+          const dbExpectedSl =
+            config.chandelierMode === 'BAR_1H_MARK'
+              ? (trackedOpenPos.lastActiveStopPrice ?? trackedOpenPos.slPrice)
+              : trackedOpenPos.slPrice;
           const slWiderThanDb =
             exPos.side === 'Buy'
-              ? exPos.stopLoss < trackedOpenPos.slPrice - slParityTol
-              : exPos.stopLoss > trackedOpenPos.slPrice + slParityTol;
+              ? exPos.stopLoss < dbExpectedSl - slParityTol
+              : exPos.stopLoss > dbExpectedSl + slParityTol;
           if (
             slWiderThanDb ||
             (trackedOpenPos.hardwareStopVerified &&
-              Math.abs(exPos.stopLoss - trackedOpenPos.slPrice) > slParityTol)
+              Math.abs(exPos.stopLoss - dbExpectedSl) > slParityTol)
           ) {
             push(
               'INV_01_NAKED_EXCHANGE_POSITION',
-              `SL parity mismatch on ${sym}: Bybit stopLoss=${exPos.stopLoss} vs SQLite slPrice=${trackedOpenPos.slPrice}!`
+              `SL parity mismatch on ${sym}: Bybit stopLoss=${exPos.stopLoss} vs SQLite activeStop=${dbExpectedSl}!`
             );
           }
         }

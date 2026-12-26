@@ -813,6 +813,7 @@ export class BearPennantRadarService {
   private dailyCacheFetchedAtMs = 0;
   private last4hScanBucket = -1;
   private scanInFlight = false;
+  private scanInFlightPromise: Promise<unknown> | null = null;
 
   constructor(deps: BearPennantRadarServiceDeps) {
     this.store = deps.store;
@@ -821,6 +822,24 @@ export class BearPennantRadarService {
     this.env = deps.env ?? process.env;
     this.nowFn = deps.nowFn ?? (() => Date.now());
     this.onAlert = deps.onAlert ?? sendNtfyNotification;
+  }
+
+  public async waitForIdle(timeoutMs = 10_000): Promise<boolean> {
+    if (!this.scanInFlightPromise) return true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        this.scanInFlightPromise.then(
+          () => true,
+          () => true
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   public getLastScanAtMs(): number | null {
@@ -924,6 +943,29 @@ export class BearPennantRadarService {
     }
 
     this.scanInFlight = true;
+    const work = this.runScanCycleInner(options);
+    this.scanInFlightPromise = work;
+    try {
+      return await work;
+    } finally {
+      this.scanInFlight = false;
+      if (this.scanInFlightPromise === work) {
+        this.scanInFlightPromise = null;
+      }
+    }
+  }
+
+  private async runScanCycleInner(options: {
+    force4hScan?: boolean;
+    lookbackDays?: number;
+    notifyFresh?: boolean;
+  }): Promise<{
+    scannedSymbols: number;
+    newSetups: RadarSetupRecord[];
+    updatedLifecycleCount: number;
+    btcMacroBear: boolean | null;
+    warnings: string[];
+  }> {
     const nowMs = this.nowFn();
     const warnings: string[] = [];
     const newSetups: RadarSetupRecord[] = [];

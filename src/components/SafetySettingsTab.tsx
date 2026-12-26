@@ -32,6 +32,8 @@ export function SafetySettingsTab({
 }: SafetySettingsTabProps) {
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('SHADOW');
   const [entryOrderType, setEntryOrderType] = useState<EntryOrderType>('POST_ONLY');
+  const [e1EntryOrderType, setE1EntryOrderType] = useState<EntryOrderType>('POST_ONLY');
+  const [s4bEntryOrderType, setS4bEntryOrderType] = useState<EntryOrderType>('POST_ONLY');
   const [chandelierMode, setChandelierMode] = useState<ChandelierMode>('BAR_1H_MARK');
   const [breadthMode, setBreadthMode] = useState<BreadthMode>('ALL40_40PCT');
   const [riskPct, setRiskPct] = useState<string>('0.5');
@@ -54,6 +56,8 @@ export function SafetySettingsTab({
     if (!initialized || !isDirty) {
       setExecutionMode(state.config.executionMode);
       setEntryOrderType(state.config.entryOrderType);
+      setE1EntryOrderType(state.config.e1EntryOrderType ?? state.config.entryOrderType);
+      setS4bEntryOrderType(state.config.s4bEntryOrderType ?? state.config.entryOrderType);
       setChandelierMode(state.config.chandelierMode);
       setBreadthMode(state.config.breadthMode);
       setRiskPct(String(state.config.riskPct));
@@ -72,6 +76,8 @@ export function SafetySettingsTab({
     state,
     state?.config.executionMode,
     state?.config.entryOrderType,
+    state?.config.e1EntryOrderType,
+    state?.config.s4bEntryOrderType,
     state?.config.chandelierMode,
     state?.config.breadthMode,
     state?.config.riskPct,
@@ -137,6 +143,8 @@ export function SafetySettingsTab({
     const err = await onSaveConfig({
       executionMode,
       entryOrderType,
+      e1EntryOrderType,
+      s4bEntryOrderType,
       chandelierMode,
       breadthMode,
       riskPct: clampedRisk,
@@ -337,34 +345,56 @@ export function SafetySettingsTab({
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
-              <span>Entry-Physik</span>
-              <InfoTip text="Empfohlen: POST_ONLY (Maker, 2 bps Gebühr) mit BBO-Clamp. IOC_LIMIT nutzt aggressivere Market-Fills bis max. Slippage." />
+              <span>Entry-Physik (Default / je Sleeve)</span>
+              <InfoTip text="Empfohlen: POST_ONLY (Maker, 2 bps Gebühr) mit BBO-Clamp. Per-Sleeve-Toggles erlauben getrennte Tests für E1_PURE und S4B_XSEC." />
             </label>
-            <div className="grid grid-cols-2 gap-2">
-              {(['POST_ONLY', 'IOC_LIMIT'] as const).map((et) => (
-                <button
-                  key={et}
-                  type="button"
-                  onClick={() => {
-                    setEntryOrderType(et);
-                    setIsDirty(true);
-                  }}
-                  className={`rounded-lg border px-2.5 py-2 font-mono text-xs font-semibold transition ${
-                    entryOrderType === et
-                      ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200'
-                      : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
-                  }`}
-                >
-                  {et === 'POST_ONLY' ? 'POST_ONLY (Maker)' : `IOC_LIMIT (≤${config.maxEntrySlippageBps}bps)`}
-                </button>
-              ))}
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-2">
+                {(['POST_ONLY', 'IOC_LIMIT'] as const).map((et) => (
+                  <button
+                    key={`e1-${et}`}
+                    type="button"
+                    onClick={() => {
+                      setE1EntryOrderType(et);
+                      setEntryOrderType(et);
+                      setIsDirty(true);
+                    }}
+                    className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] font-semibold transition ${
+                      e1EntryOrderType === et
+                        ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200'
+                        : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
+                    }`}
+                  >
+                    {et === 'POST_ONLY' ? 'E1: POST_ONLY' : 'E1: IOC_LIMIT'}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(['POST_ONLY', 'IOC_LIMIT'] as const).map((et) => (
+                  <button
+                    key={`s4b-${et}`}
+                    type="button"
+                    onClick={() => {
+                      setS4bEntryOrderType(et);
+                      setIsDirty(true);
+                    }}
+                    className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] font-semibold transition ${
+                      s4bEntryOrderType === et
+                        ? 'border-violet-500 bg-violet-500/20 text-violet-200'
+                        : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-600'
+                    }`}
+                  >
+                    {et === 'POST_ONLY' ? 'S4B: POST_ONLY' : `S4B: IOC (≤${config.maxEntrySlippageBps}bp)`}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
               <span>Chandelier-Physik</span>
-              <InfoTip text="E1 nutzt 1.4R Hardware-Trailing-Stop (ab +0.4R), S4B nutzt 1.6R (ab +0.6R) direkt auf Bybit per Tick." />
+              <InfoTip text="v7.2 H3-Default: BAR_1H_MARK (geschlossene 1h-MarkPrice-Kerzen, E1 1.4R ab +0.4R, S4B 1.6R ab +0.6R). Alternativ: Bybit Tick-Trail." />
             </label>
             <div className="grid grid-cols-2 gap-2">
               {(['BYBIT_LASTPRICE_TICK', 'BAR_1H_MARK'] as const).map((cm) => (
@@ -388,7 +418,7 @@ export function SafetySettingsTab({
           </div>
         </div>
 
-        {/* v7.1 Dual-Sleeve & Risk-Scaling Controls */}
+        {/* v7.2 H3 Dual-Sleeve & Risk-Scaling Controls */}
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
@@ -450,7 +480,7 @@ export function SafetySettingsTab({
         <div>
           <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
             <span>CPPI Drawdown-Bremse</span>
-            <InfoTip text="OFF = konstantes Risiko (Balanced). STD = Fortress-Schutz (drosselt Risiko bei 10% DD auf 0.60× und ab 15% DD auf 0.35×)." />
+            <InfoTip text="OFF = v7.2 H3-Standard (konstantes Risiko; STD wurde im 22,6M Full-Stack ADR verworfen). STD drosselt optional bei 10% DD auf 0.60× und ab 15% DD auf 0.35×." />
           </label>
           <div className="grid gap-2 sm:grid-cols-2">
             {(['OFF', 'STD'] as const).map((cm) => (

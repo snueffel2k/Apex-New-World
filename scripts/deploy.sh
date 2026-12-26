@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Zero-Upsie VPS Deployment Script for Apex v7.1 Pure Quant
+# Zero-Upsie VPS Deployment Script for Apex v7.2 Pure Quant
 # 1. Fails closed if working tree has uncommitted local changes
 # 2. Creates a WAL-safe pre-deploy SQLite snapshot via node:sqlite VACUUM INTO (keeps last 20)
 # 3. Records current HEAD, fast-forward pulls origin/main, rebuilds Docker container
@@ -51,13 +51,14 @@ if [[ -f "$DB_FILE" ]]; then
     docker compose exec -T "$SERVICE_NAME" node --no-warnings -e "
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync('/app/data/apex_v7.sqlite', { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 5000;');
       db.exec(\"VACUUM INTO '/app/data/.predeploy_${BACKUP_NAME}';\");
       db.close();
     "
-    mv "$TMP_IN_DATA" "$BACKUP_PATH"
+    mv "$TMP_IN_DATA" "$BACKUP_PATH" 2>/dev/null || { cp -f "$TMP_IN_DATA" "$BACKUP_PATH" && rm -f "$TMP_IN_DATA"; }
     echo "[deploy] Saved WAL-safe SQLite VACUUM INTO backup: ${BACKUP_PATH}"
   elif command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 "$DB_FILE" ".backup '${BACKUP_PATH}'"
+    sqlite3 -cmd ".timeout 5000" "$DB_FILE" ".backup '${BACKUP_PATH}'"
     echo "[deploy] Saved sqlite3 .backup snapshot: ${BACKUP_PATH}"
   else
     cp -p "$DB_FILE" "$BACKUP_PATH"

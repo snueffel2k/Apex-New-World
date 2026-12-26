@@ -1281,6 +1281,10 @@ export class BybitV5DigitalTwin {
       status: s!.contractStatus ?? 'Trading',
       fundingInterval: s!.fundingIntervalMin ?? 480,
       isPreListing: Boolean(s!.isPreListing),
+      deliveryTime:
+        typeof s!.deliveryTimeMs === 'number' && Number.isFinite(s!.deliveryTimeMs) && s!.deliveryTimeMs > 0
+          ? String(s!.deliveryTimeMs)
+          : '0',
       lotSizeFilter: {
         minOrderQty: String(s!.minQty),
         qtyStep: String(s!.qtyStep),

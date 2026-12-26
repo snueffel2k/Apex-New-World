@@ -116,7 +116,10 @@ export class SqliteStoreV7 {
         updated_at_ms INTEGER NOT NULL,
         filled_at_ms INTEGER,
         fill_price REAL,
-        cancel_reason TEXT
+        cancel_reason TEXT,
+        entry_order_type TEXT,
+        entry_spread_bps REAL,
+        fill_delay_ms INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
       CREATE INDEX IF NOT EXISTS idx_orders_symbol ON orders(symbol);
@@ -154,7 +157,11 @@ export class SqliteStoreV7 {
         close_reason TEXT,
         hardware_stop_verified INTEGER NOT NULL DEFAULT 0,
         last_active_stop_price REAL,
-        stop_slippage_bps REAL
+        stop_slippage_bps REAL,
+        exit_trigger_mark_price REAL,
+        entry_spread_bps REAL,
+        fill_delay_ms INTEGER,
+        max_intrabar_unrealized_r REAL
       );
       CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
       CREATE INDEX IF NOT EXISTS idx_positions_closed_at ON positions(closed_at_ms DESC);
@@ -278,6 +285,9 @@ export class SqliteStoreV7 {
     this.ensureColumnExists('orders', 'time_stop_hours', 'INTEGER NOT NULL DEFAULT 140');
     this.ensureColumnExists('orders', 'trail_r', 'REAL NOT NULL DEFAULT 1.4');
     this.ensureColumnExists('orders', 'activation_r', 'REAL NOT NULL DEFAULT 0.4');
+    this.ensureColumnExists('orders', 'entry_order_type', 'TEXT');
+    this.ensureColumnExists('orders', 'entry_spread_bps', 'REAL');
+    this.ensureColumnExists('orders', 'fill_delay_ms', 'INTEGER');
 
     this.ensureColumnExists('positions', 'sleeve', "TEXT NOT NULL DEFAULT 'E1_PURE'");
     this.ensureColumnExists('positions', 'time_stop_hours', 'INTEGER NOT NULL DEFAULT 140');
@@ -285,6 +295,10 @@ export class SqliteStoreV7 {
     this.ensureColumnExists('positions', 'activation_r', 'REAL NOT NULL DEFAULT 0.4');
     this.ensureColumnExists('positions', 'last_active_stop_price', 'REAL');
     this.ensureColumnExists('positions', 'stop_slippage_bps', 'REAL');
+    this.ensureColumnExists('positions', 'exit_trigger_mark_price', 'REAL');
+    this.ensureColumnExists('positions', 'entry_spread_bps', 'REAL');
+    this.ensureColumnExists('positions', 'fill_delay_ms', 'INTEGER');
+    this.ensureColumnExists('positions', 'max_intrabar_unrealized_r', 'REAL');
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_orders_mode_env_status ON orders(mode, bybit_env, status);
@@ -345,15 +359,27 @@ export class SqliteStoreV7 {
     };
   }
 
+  private txDepth = 0;
+
   public runInTransaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE;');
+    const isTopLevel = this.txDepth === 0;
+    const spName = `sp_apex_${this.txDepth}`;
+    this.db.exec(isTopLevel ? 'BEGIN IMMEDIATE;' : `SAVEPOINT ${spName};`);
+    this.txDepth++;
     try {
       const result = fn();
-      this.db.exec('COMMIT;');
+      this.txDepth--;
+      this.db.exec(isTopLevel ? 'COMMIT;' : `RELEASE SAVEPOINT ${spName};`);
       return result;
     } catch (err) {
+      this.txDepth--;
       try {
-        this.db.exec('ROLLBACK;');
+        if (isTopLevel) {
+          this.db.exec('ROLLBACK;');
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${spName};`);
+          this.db.exec(`RELEASE SAVEPOINT ${spName};`);
+        }
       } catch {
         // Ignore rollback failure
       }
@@ -455,14 +481,28 @@ export class SqliteStoreV7 {
         ? order.activationR
         : 0.4;
 
+    const entryOrderType =
+      order.entryOrderType === 'IOC_LIMIT' || order.entryOrderType === 'POST_ONLY'
+        ? order.entryOrderType
+        : null;
+    const entrySpreadBps =
+      typeof order.entrySpreadBps === 'number' && Number.isFinite(order.entrySpreadBps)
+        ? order.entrySpreadBps
+        : null;
+    const fillDelayMs =
+      typeof order.fillDelayMs === 'number' && Number.isFinite(order.fillDelayMs)
+        ? Math.max(0, Math.round(order.fillDelayMs))
+        : null;
+
     const stmt = this.db.prepare(`
       INSERT INTO orders (
         id, order_link_id, bybit_order_id, signal_id, sleeve, symbol, side,
         qty, limit_price, sl_price, trailing_stop_dist, activation_price,
         trail_r, activation_r, limit_ttl_ms, time_stop_hours,
         risk_usd, sl_dist_pct, mode, bybit_env, status, created_at_ms, updated_at_ms,
-        filled_at_ms, fill_price, cancel_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        filled_at_ms, fill_price, cancel_reason,
+        entry_order_type, entry_spread_bps, fill_delay_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       order.id,
@@ -490,7 +530,10 @@ export class SqliteStoreV7 {
       order.updatedAtMs,
       order.filledAtMs,
       order.fillPrice,
-      order.cancelReason
+      order.cancelReason,
+      entryOrderType,
+      entrySpreadBps,
+      fillDelayMs
     );
   }
 
@@ -501,7 +544,10 @@ export class SqliteStoreV7 {
     orderLinkId: string;
     createdAtMs: number;
   }): void {
-    const envCol = intent.mode === 'SHADOW' ? 'ALL' : (intent.bybitEnv ?? 'ALL');
+    const envCol =
+      intent.mode === 'SHADOW'
+        ? 'ALL'
+        : this.assertValidAutoLiveEnv(intent.bybitEnv, `upsertPlacementIntent(${intent.symbol})`);
     const sym = intent.symbol.trim().toUpperCase();
     this.db
       .prepare(`
@@ -519,7 +565,10 @@ export class SqliteStoreV7 {
     mode: ExecutionMode,
     bybitEnv?: BybitEnvironment | 'ALL'
   ): void {
-    const envCol = mode === 'SHADOW' ? 'ALL' : (bybitEnv ?? 'ALL');
+    const envCol =
+      mode === 'SHADOW'
+        ? 'ALL'
+        : this.assertValidAutoLiveEnv(bybitEnv, `deletePlacementIntent(${symbol})`);
     const sym = symbol.trim().toUpperCase();
     this.db
       .prepare('DELETE FROM placement_intents WHERE symbol = ? AND mode = ? AND bybit_env = ?')
@@ -585,7 +634,12 @@ export class SqliteStoreV7 {
     filledAtMs?: number | null;
     fillPrice?: number | null;
     cancelReason?: string | null;
+    fillDelayMs?: number | null;
   }): void {
+    const fillDelayMs =
+      typeof params.fillDelayMs === 'number' && Number.isFinite(params.fillDelayMs)
+        ? Math.max(0, Math.round(params.fillDelayMs))
+        : null;
     const stmt = this.db.prepare(`
       UPDATE orders
       SET status = ?,
@@ -593,7 +647,8 @@ export class SqliteStoreV7 {
           bybit_order_id = COALESCE(?, bybit_order_id),
           filled_at_ms = COALESCE(?, filled_at_ms),
           fill_price = COALESCE(?, fill_price),
-          cancel_reason = COALESCE(?, cancel_reason)
+          cancel_reason = COALESCE(?, cancel_reason),
+          fill_delay_ms = COALESCE(?, fill_delay_ms)
       WHERE order_link_id = ?
     `);
     stmt.run(
@@ -603,6 +658,7 @@ export class SqliteStoreV7 {
       params.filledAtMs ?? null,
       params.fillPrice ?? null,
       params.cancelReason ?? null,
+      fillDelayMs,
       params.orderLinkId
     );
   }
@@ -613,10 +669,17 @@ export class SqliteStoreV7 {
     filledAtMs: number;
     fillPrice: number;
     bybitOrderId?: string | null;
+    fillDelayMs?: number | null;
     position: PositionRecord;
   }): void {
     this.runInTransaction(() => {
       const parentOrder = this.getOrderByLinkId(params.orderLinkId);
+      const computedFillDelayMs =
+        typeof params.fillDelayMs === 'number' && Number.isFinite(params.fillDelayMs)
+          ? Math.max(0, Math.round(params.fillDelayMs))
+          : parentOrder
+            ? Math.max(0, Math.round(params.filledAtMs - parentOrder.createdAtMs))
+            : null;
       this.updateOrderStatus({
         orderLinkId: params.orderLinkId,
         status: 'FILLED',
@@ -624,6 +687,7 @@ export class SqliteStoreV7 {
         bybitOrderId: params.bybitOrderId,
         filledAtMs: params.filledAtMs,
         fillPrice: params.fillPrice,
+        fillDelayMs: computedFillDelayMs,
       });
       const enrichedPosition: PositionRecord = {
         ...params.position,
@@ -631,6 +695,8 @@ export class SqliteStoreV7 {
         timeStopHours: params.position.timeStopHours ?? parentOrder?.timeStopHours ?? 140,
         trailR: params.position.trailR ?? parentOrder?.trailR ?? 1.4,
         activationR: params.position.activationR ?? parentOrder?.activationR ?? 0.4,
+        entrySpreadBps: params.position.entrySpreadBps ?? parentOrder?.entrySpreadBps ?? null,
+        fillDelayMs: params.position.fillDelayMs ?? computedFillDelayMs,
       };
       this.insertPosition(enrichedPosition);
     });
@@ -649,6 +715,11 @@ export class SqliteStoreV7 {
       row.time_stop_hours !== null && row.time_stop_hours !== undefined
         ? Number(row.time_stop_hours)
         : Number.NaN;
+    const rawEntryOrderType = row.entry_order_type;
+    const entryOrderType: OrderRecord['entryOrderType'] =
+      rawEntryOrderType === 'IOC_LIMIT' || rawEntryOrderType === 'POST_ONLY'
+        ? rawEntryOrderType
+        : null;
     return {
       id: String(row.id),
       orderLinkId: String(row.order_link_id),
@@ -677,6 +748,15 @@ export class SqliteStoreV7 {
       filledAtMs: row.filled_at_ms === null ? null : Number(row.filled_at_ms),
       fillPrice: row.fill_price === null ? null : Number(row.fill_price),
       cancelReason: row.cancel_reason === null ? null : String(row.cancel_reason),
+      entryOrderType,
+      entrySpreadBps:
+        row.entry_spread_bps === null || row.entry_spread_bps === undefined
+          ? null
+          : Number(row.entry_spread_bps),
+      fillDelayMs:
+        row.fill_delay_ms === null || row.fill_delay_ms === undefined
+          ? null
+          : Number(row.fill_delay_ms),
     };
   }
 
@@ -808,6 +888,26 @@ export class SqliteStoreV7 {
         ? position.stopSlippageBps
         : null;
 
+    const exitTriggerMarkPrice =
+      typeof position.exitTriggerMarkPrice === 'number' &&
+      Number.isFinite(position.exitTriggerMarkPrice) &&
+      position.exitTriggerMarkPrice > 0
+        ? position.exitTriggerMarkPrice
+        : null;
+    const entrySpreadBps =
+      typeof position.entrySpreadBps === 'number' && Number.isFinite(position.entrySpreadBps)
+        ? position.entrySpreadBps
+        : null;
+    const fillDelayMs =
+      typeof position.fillDelayMs === 'number' && Number.isFinite(position.fillDelayMs)
+        ? Math.max(0, Math.round(position.fillDelayMs))
+        : null;
+    const maxIntrabarUnrealizedR =
+      typeof position.maxIntrabarUnrealizedR === 'number' &&
+      Number.isFinite(position.maxIntrabarUnrealizedR)
+        ? position.maxIntrabarUnrealizedR
+        : null;
+
     const stmt = this.db.prepare(`
       INSERT INTO positions (
         id, order_link_id, signal_id, sleeve, symbol, side, qty, entry_price, sl_price,
@@ -815,8 +915,9 @@ export class SqliteStoreV7 {
         risk_usd, sl_dist_pct, leverage,
         margin_mode, mode, bybit_env, status, opened_at_ms, closed_at_ms, exit_price,
         realised_pnl_usd, fees_usd, funding_usd, true_r, close_reason,
-        hardware_stop_verified, last_active_stop_price, stop_slippage_bps
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        hardware_stop_verified, last_active_stop_price, stop_slippage_bps,
+        exit_trigger_mark_price, entry_spread_bps, fill_delay_ms, max_intrabar_unrealized_r
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       position.id,
@@ -850,7 +951,11 @@ export class SqliteStoreV7 {
       position.closeReason,
       position.hardwareStopVerified ? 1 : 0,
       lastActiveStop,
-      stopSlippageBps
+      stopSlippageBps,
+      exitTriggerMarkPrice,
+      entrySpreadBps,
+      fillDelayMs,
+      maxIntrabarUnrealizedR
     );
   }
 
@@ -874,6 +979,24 @@ export class SqliteStoreV7 {
       .run(activeStopPrice, positionId);
   }
 
+  public updatePositionExitTriggerMarkPrice(positionId: string, markPrice: number): void {
+    if (!Number.isFinite(markPrice) || markPrice <= 0) return;
+    this.db
+      .prepare(
+        'UPDATE positions SET exit_trigger_mark_price = COALESCE(exit_trigger_mark_price, ?) WHERE id = ?'
+      )
+      .run(markPrice, positionId);
+  }
+
+  public updatePositionMaxIntrabarUnrealizedR(positionId: string, unrealizedR: number): void {
+    if (!Number.isFinite(unrealizedR)) return;
+    this.db
+      .prepare(
+        'UPDATE positions SET max_intrabar_unrealized_r = CASE WHEN max_intrabar_unrealized_r IS NULL OR ? > max_intrabar_unrealized_r THEN ? ELSE max_intrabar_unrealized_r END WHERE id = ?'
+      )
+      .run(unrealizedR, unrealizedR, positionId);
+  }
+
   public closePosition(params: {
     id: string;
     closedAtMs: number;
@@ -884,6 +1007,7 @@ export class SqliteStoreV7 {
     trueR: number;
     closeReason: string;
     stopSlippageBps?: number | null;
+    exitTriggerMarkPrice?: number | null;
   }): void {
     if (!Number.isFinite(params.trueR)) {
       throw new Error(`closePosition ${params.id} rejected: trueR must be finite`);
@@ -891,6 +1015,12 @@ export class SqliteStoreV7 {
     const stopSlippage =
       typeof params.stopSlippageBps === 'number' && Number.isFinite(params.stopSlippageBps)
         ? params.stopSlippageBps
+        : null;
+    const exitTriggerMarkPrice =
+      typeof params.exitTriggerMarkPrice === 'number' &&
+      Number.isFinite(params.exitTriggerMarkPrice) &&
+      params.exitTriggerMarkPrice > 0
+        ? params.exitTriggerMarkPrice
         : null;
     const stmt = this.db.prepare(`
       UPDATE positions
@@ -902,7 +1032,8 @@ export class SqliteStoreV7 {
           funding_usd = ?,
           true_r = ?,
           close_reason = ?,
-          stop_slippage_bps = ?
+          stop_slippage_bps = ?,
+          exit_trigger_mark_price = COALESCE(?, exit_trigger_mark_price)
       WHERE id = ?
     `);
     stmt.run(
@@ -914,6 +1045,7 @@ export class SqliteStoreV7 {
       params.trueR,
       params.closeReason,
       stopSlippage,
+      exitTriggerMarkPrice,
       params.id
     );
   }
@@ -969,6 +1101,22 @@ export class SqliteStoreV7 {
         row.stop_slippage_bps === null || row.stop_slippage_bps === undefined
           ? null
           : Number(row.stop_slippage_bps),
+      exitTriggerMarkPrice:
+        row.exit_trigger_mark_price === null || row.exit_trigger_mark_price === undefined
+          ? null
+          : Number(row.exit_trigger_mark_price),
+      entrySpreadBps:
+        row.entry_spread_bps === null || row.entry_spread_bps === undefined
+          ? null
+          : Number(row.entry_spread_bps),
+      fillDelayMs:
+        row.fill_delay_ms === null || row.fill_delay_ms === undefined
+          ? null
+          : Number(row.fill_delay_ms),
+      maxIntrabarUnrealizedR:
+        row.max_intrabar_unrealized_r === null || row.max_intrabar_unrealized_r === undefined
+          ? null
+          : Number(row.max_intrabar_unrealized_r),
     };
   }
 
@@ -1117,6 +1265,50 @@ export class SqliteStoreV7 {
   public getKv<T>(key: string): T | null {
     const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as { value: string } | undefined;
     return row ? (JSON.parse(row.value) as T) : null;
+  }
+
+  private accountingCountsKey(mode: ExecutionMode, bybitEnv?: BybitEnvironment): string {
+    if (mode === 'AUTO_LIVE') {
+      const env = this.assertValidAutoLiveEnv(bybitEnv, 'accountingCountsKey');
+      return `accounting_counts_v1:AUTO_LIVE:${env}`;
+    }
+    return 'accounting_counts_v1:SHADOW';
+  }
+
+  public getAccountingCounts(
+    mode: ExecutionMode,
+    bybitEnv?: BybitEnvironment
+  ): { matched: number; fallback: number } {
+    const key = this.accountingCountsKey(mode, bybitEnv);
+    const saved = this.getKv<{ matched?: number; fallback?: number }>(key);
+    return {
+      matched:
+        typeof saved?.matched === 'number' && Number.isFinite(saved.matched) && saved.matched >= 0
+          ? Math.floor(saved.matched)
+          : 0,
+      fallback:
+        typeof saved?.fallback === 'number' && Number.isFinite(saved.fallback) && saved.fallback >= 0
+          ? Math.floor(saved.fallback)
+          : 0,
+    };
+  }
+
+  public incrementAccountingCount(
+    mode: ExecutionMode,
+    bybitEnv: BybitEnvironment | undefined,
+    kind: 'matched' | 'fallback',
+    updatedAtMs = Date.now()
+  ): { matched: number; fallback: number } {
+    return this.runInTransaction(() => {
+      const key = this.accountingCountsKey(mode, bybitEnv);
+      const cur = this.getAccountingCounts(mode, bybitEnv);
+      const next = {
+        matched: cur.matched + (kind === 'matched' ? 1 : 0),
+        fallback: cur.fallback + (kind === 'fallback' ? 1 : 0),
+      };
+      this.setKv(key, next, updatedAtMs);
+      return next;
+    });
   }
 
   private peakEquityKey(mode?: ExecutionMode, bybitEnv?: BybitEnvironment): string {
