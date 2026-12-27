@@ -1273,11 +1273,24 @@ export class ExecutionEngineV7 {
 
   private resolveShadowEquityUsd(config: RuntimeConfig): number {
     const stored = this.store.getKv<number>('shadow_equity_usd');
-    if (typeof stored === 'number' && Number.isFinite(stored) && stored > 0) {
-      return stored;
+    const equity =
+      typeof stored === 'number' && Number.isFinite(stored) && stored > 0
+        ? stored
+        : config.shadowEquityUsd;
+    if (!(typeof stored === 'number' && Number.isFinite(stored) && stored > 0)) {
+      this.store.setKv('shadow_equity_usd', equity);
     }
-    this.store.setKv('shadow_equity_usd', config.shadowEquityUsd);
-    return config.shadowEquityUsd;
+    const shadowPeak = this.store.getPeakEquityUsd('SHADOW');
+    if (
+      shadowPeak === null ||
+      (shadowPeak > equity &&
+        this.store.getOpenPositions('SHADOW').length === 0 &&
+        this.store.getClosedPositions(1, 'SHADOW').length === 0)
+    ) {
+      // Zero SHADOW trades exist -> a higher peak_equity_usd_shadow is stale (e.g. post-reset $10k -> $700)
+      this.store.resetPeakEquityUsd(equity, 'SHADOW');
+    }
+    return equity;
   }
 
   /**

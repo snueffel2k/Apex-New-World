@@ -237,6 +237,9 @@ const MARK_BAR_ROLL_RETRY_MS = 1_500;
 const MARK_BAR_ROLL_MAX_RETRIES = 3;
 const MARK_BAR_ROLL_DEADLINE_OFFSET_MS = 15_000;
 const CLOSED_PNL_SINGLE_RETRY_MS = 400;
+const FALLBACK_BACKFILL_WINDOW_MS = 7 * 24 * ONE_HOUR_MS;
+const FALLBACK_BACKFILL_MIN_AGE_MS = 5_000;
+const FALLBACK_BACKFILL_RETRY_INTERVAL_MS = 15_000;
 
 interface ForcedExitAttemptState {
   reason: string;
@@ -314,6 +317,7 @@ export class ReconcilerWatchdog {
   private readonly liveSnapshotTtlMs = 35_000;
 
   private readonly pendingExitSinceByPos = new Map<string, number>();
+  private readonly lastFallbackBackfillAttemptByPos = new Map<string, number>();
   private readonly forcedExitStateByPos = new Map<string, ForcedExitAttemptState>();
   private forcedExitStateLoadedScope: string | null = null;
   private readonly selfHealAlertLastSentByPos = new Map<string, number>();
@@ -418,6 +422,12 @@ export class ReconcilerWatchdog {
     nowMs = Date.now()
   ): void {
     const counts = this.store.incrementAccountingCount('AUTO_LIVE', envScope, kind, nowMs);
+    this.accountingMatchedCount = counts.matched;
+    this.accountingFallbackCount = counts.fallback;
+  }
+
+  private recordFallbackReconciled(envScope: BybitEnvironment, nowMs = Date.now()): void {
+    const counts = this.store.promoteFallbackAccountingToMatched('AUTO_LIVE', envScope, nowMs);
     this.accountingMatchedCount = counts.matched;
     this.accountingFallbackCount = counts.fallback;
   }
@@ -932,6 +942,7 @@ export class ReconcilerWatchdog {
     fallbackExitPrice: number;
     envScope: BybitEnvironment;
     closedPnlRetryDelayMs?: number;
+    maxCloseTsMs?: number;
   }): Promise<{
     exitPrice: number;
     realisedPnlUsd: number;
@@ -945,12 +956,23 @@ export class ReconcilerWatchdog {
     claimedOrderIds: string[];
     claimedFundingIds: string[];
   }> {
-    const { pos, nowMs, fallbackExitPrice, envScope, closedPnlRetryDelayMs = CLOSED_PNL_SINGLE_RETRY_MS } = params;
+    const {
+      pos,
+      nowMs,
+      fallbackExitPrice,
+      envScope,
+      closedPnlRetryDelayMs = CLOSED_PNL_SINGLE_RETRY_MS,
+      maxCloseTsMs,
+    } = params;
     const origOrder = this.store.getOrderByLinkId(pos.orderLinkId);
     const minCausalMs = Math.max(
       0,
       Math.min(pos.openedAtMs, origOrder?.createdAtMs ?? pos.openedAtMs)
     );
+    const queryEndMs =
+      typeof maxCloseTsMs === 'number' && Number.isFinite(maxCloseTsMs)
+        ? maxCloseTsMs
+        : nowMs + 60_000;
     const expectedCloseSide = pos.side === 'LONG' ? 'Sell' : 'Buy';
 
     const queryClosedPnl = async (): Promise<{
@@ -959,11 +981,14 @@ export class ReconcilerWatchdog {
       failed: boolean;
     }> => {
       try {
-        const records = await this.client.getClosedPnl(pos.symbol, minCausalMs, nowMs + 60_000, 50);
+        const records = await this.client.getClosedPnl(pos.symbol, minCausalMs, queryEndMs, 50);
         const matching = records
           .filter((c) => {
             const ts = c.updatedTime || c.createdTime;
             if (ts < minCausalMs) return false;
+            if (typeof maxCloseTsMs === 'number' && Number.isFinite(maxCloseTsMs) && ts > maxCloseTsMs) {
+              return false;
+            }
             if (c.side && c.side !== expectedCloseSide) return false;
             if (c.orderId && this.isClosedPnlClaimed(c.orderId, envScope)) return false;
             return c.closedSize > 0 || c.avgExitPrice > 0;
@@ -1879,6 +1904,8 @@ export class ReconcilerWatchdog {
         ? forcedTriggerMark
         : (pos.lastActiveStopPrice ?? pos.slPrice);
 
+    const effectiveCloseReason = acct.matchedExchange ? closeReason : `${closeReason}_FALLBACK`;
+
     // [BUG-10] Atomically claim closed-pnl IDs, close position, and persist Gate #4 accounting count
     this.store.runInTransaction(() => {
       if (acct.claimedOrderIds.length > 0) {
@@ -1895,8 +1922,13 @@ export class ReconcilerWatchdog {
         feesUsd: acct.feesUsd,
         fundingUsd: acct.fundingUsd,
         trueR: acct.trueR,
-        closeReason,
-        stopSlippageBps: computeStopSlippageBps(pos.side, triggerStopRef, acct.exitPrice, closeReason),
+        closeReason: effectiveCloseReason,
+        stopSlippageBps: computeStopSlippageBps(
+          pos.side,
+          triggerStopRef,
+          acct.exitPrice,
+          effectiveCloseReason
+        ),
         exitTriggerMarkPrice: forcedTriggerMark,
       });
       this.recordAccountingOutcome(acct.matchedExchange ? 'matched' : 'fallback', envScope, nowMs);
@@ -1986,7 +2018,7 @@ export class ReconcilerWatchdog {
                 ? exchangeSl
                 : Number((limitPrice * (side === 'LONG' ? 0.96 : 1.04)).toFixed(8));
             const fallbackSlDist = Math.abs(limitPrice - slPrice);
-            const slDistPct = fallbackSlDist / limitPrice;
+            const slDistPct = (fallbackSlDist / limitPrice) * 100;
             const riskUsd = Math.max(0.01, Number((qty * fallbackSlDist).toFixed(4)));
             const trailR = sleeve === 'S4B_XSEC' ? config.s4bTrailR : config.trailR;
             const activationR =
@@ -2932,10 +2964,25 @@ export class ReconcilerWatchdog {
           );
 
           if (!livePos) {
-            const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol, nowMs);
-            const closedBars = bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs);
-            const fallbackExitPrice =
-              closedBars.length > 0 ? closedBars[closedBars.length - 1].close : pos.slPrice;
+            const forcedState = this.forcedExitStateByPos.get(pos.id);
+            const forcedTriggerMark =
+              forcedState?.exitTriggerMarkPrice ?? pos.exitTriggerMarkPrice ?? null;
+            const activeStopPrice =
+              typeof pos.lastActiveStopPrice === 'number' &&
+              Number.isFinite(pos.lastActiveStopPrice) &&
+              pos.lastActiveStopPrice > 0
+                ? pos.lastActiveStopPrice
+                : pos.slPrice;
+            let fallbackExitPrice =
+              forcedState && forcedTriggerMark !== null && forcedTriggerMark > 0
+                ? forcedTriggerMark
+                : activeStopPrice;
+            if (!Number.isFinite(fallbackExitPrice) || fallbackExitPrice <= 0) {
+              const bars = await this.getBars1h(pos.symbol, options.bars1hBySymbol, nowMs);
+              const closedBars = bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs);
+              fallbackExitPrice =
+                closedBars.length > 0 ? closedBars[closedBars.length - 1].close : pos.entryPrice;
+            }
 
             const acct = await this.fetchRealizedExitAccounting({
               pos,
@@ -2962,12 +3009,12 @@ export class ReconcilerWatchdog {
               }
             }
 
-            const forcedState = this.forcedExitStateByPos.get(pos.id);
-            const closeReason = acct.isSettleExit
+            const baseCloseReason = acct.isSettleExit
               ? 'CONTRACT_DELISTED'
               : (forcedState?.reason ?? 'BYBIT_HARDWARE_EXIT');
-            const forcedTriggerMark =
-              forcedState?.exitTriggerMarkPrice ?? pos.exitTriggerMarkPrice ?? null;
+            const closeReason = acct.matchedExchange
+              ? baseCloseReason
+              : `${baseCloseReason}_FALLBACK`;
             const triggerStopRef =
               forcedState?.prefix === 'ch' && forcedTriggerMark !== null && forcedTriggerMark > 0
                 ? forcedTriggerMark
@@ -3011,14 +3058,20 @@ export class ReconcilerWatchdog {
             return;
           }
 
-          // [NEW-07] Persist max intrabar unrealized R telemetry for exit research
-          if (livePos.markPrice > 0 && pos.entryPrice > 0 && pos.slPrice > 0) {
-            const slDist = Math.abs(pos.entryPrice - pos.slPrice);
-            if (slDist > 0) {
+          // [NEW-07] Persist max intrabar unrealized R telemetry using invariant initial 1R distance
+          // (immune to pre-PR1A mutated pos.slPrice after Chandelier ratchets!)
+          if (livePos.markPrice > 0 && pos.entryPrice > 0) {
+            const initialSlDist =
+              pos.qty > 0 && Number.isFinite(pos.riskUsd) && pos.riskUsd > 0
+                ? pos.riskUsd / pos.qty
+                : pos.entryPrice > 0 && Number.isFinite(pos.slDistPct) && pos.slDistPct > 0
+                  ? pos.entryPrice * (pos.slDistPct / 100)
+                  : Math.abs(pos.entryPrice - pos.slPrice);
+            if (Number.isFinite(initialSlDist) && initialSlDist > 0) {
               const unrealizedR =
                 pos.side === 'LONG'
-                  ? (livePos.markPrice - pos.entryPrice) / slDist
-                  : (pos.entryPrice - livePos.markPrice) / slDist;
+                  ? (livePos.markPrice - pos.entryPrice) / initialSlDist
+                  : (pos.entryPrice - livePos.markPrice) / initialSlDist;
               if (
                 Number.isFinite(unrealizedR) &&
                 (pos.maxIntrabarUnrealizedR == null || unrealizedR > pos.maxIntrabarUnrealizedR + 0.01)
@@ -3362,7 +3415,110 @@ export class ReconcilerWatchdog {
       }
     }
 
+    await this.backfillFallbackClosedPositions(nowMs, envScope, result);
+
     return stopOrders;
+  }
+
+  /**
+   * Automatically self-heals closed AUTO_LIVE positions booked under `*_FALLBACK` accounting
+   * once Bybit V5 finishes indexing `/v5/position/closed-pnl` (e.g. 90s-110s lag on DEMO).
+   * Eliminates permanent PnL drift, restores accurate Gate #2 stop_slippage_bps and SAFE-04 24h R.
+   */
+  private async backfillFallbackClosedPositions(
+    nowMs: number,
+    envScope: BybitEnvironment,
+    result: ReconcileCycleResult
+  ): Promise<void> {
+    const fallbackPositions = this.store.getFallbackClosedPositions(
+      envScope,
+      nowMs - FALLBACK_BACKFILL_WINDOW_MS
+    );
+    if (fallbackPositions.length === 0) return;
+
+    for (const pos of fallbackPositions) {
+      if (pos.closedAtMs !== null && nowMs - pos.closedAtMs < FALLBACK_BACKFILL_MIN_AGE_MS) {
+        continue;
+      }
+      const lastAttemptMs = this.lastFallbackBackfillAttemptByPos.get(pos.id);
+      if (
+        lastAttemptMs !== undefined &&
+        nowMs - lastAttemptMs < FALLBACK_BACKFILL_RETRY_INTERVAL_MS
+      ) {
+        continue;
+      }
+      this.lastFallbackBackfillAttemptByPos.set(pos.id, nowMs);
+
+      try {
+        await this.engine.getSymbolMutex().withLock(pos.symbol, async () => {
+          const fallbackRefPrice =
+            pos.exitPrice && pos.exitPrice > 0
+              ? pos.exitPrice
+              : (pos.lastActiveStopPrice ?? pos.slPrice);
+          const maxCloseTsMs =
+            pos.closedAtMs !== null ? pos.closedAtMs + 5 * 60_000 : nowMs + 60_000;
+          const acct = await this.fetchRealizedExitAccounting({
+            pos,
+            nowMs,
+            fallbackExitPrice: fallbackRefPrice,
+            envScope,
+            closedPnlRetryDelayMs: 0,
+            maxCloseTsMs,
+          });
+          if (acct.closedPnlFetchFailed || !acct.matchedExchange || acct.partialSettlementPending) {
+            return;
+          }
+
+          const strippedReason = (pos.closeReason ?? 'BYBIT_HARDWARE_EXIT_FALLBACK').replace(
+            /_FALLBACK$/i,
+            ''
+          );
+          const healedCloseReason = acct.isSettleExit
+            ? 'CONTRACT_DELISTED'
+            : strippedReason || 'BYBIT_HARDWARE_EXIT';
+          const triggerStopRef =
+            healedCloseReason.startsWith('CHANDELIER') &&
+            typeof pos.exitTriggerMarkPrice === 'number' &&
+            Number.isFinite(pos.exitTriggerMarkPrice) &&
+            pos.exitTriggerMarkPrice > 0
+              ? pos.exitTriggerMarkPrice
+              : (pos.lastActiveStopPrice ?? pos.slPrice);
+          const totalFundingUsd = Number(((pos.fundingUsd ?? 0) + acct.fundingUsd).toFixed(4));
+
+          this.store.runInTransaction(() => {
+            if (acct.claimedOrderIds.length > 0) {
+              this.markClosedPnlClaimed(acct.claimedOrderIds, envScope);
+            }
+            if (acct.claimedFundingIds.length > 0) {
+              this.markFundingIdsClaimed(acct.claimedFundingIds, envScope);
+            }
+            const updated = this.store.reconcileFallbackClosedPosition({
+              id: pos.id,
+              exitPrice: acct.exitPrice,
+              realisedPnlUsd: acct.realisedPnlUsd,
+              feesUsd: acct.feesUsd,
+              fundingUsd: totalFundingUsd,
+              trueR: acct.trueR,
+              closeReason: healedCloseReason,
+              stopSlippageBps: computeStopSlippageBps(
+                pos.side,
+                triggerStopRef,
+                acct.exitPrice,
+                healedCloseReason
+              ),
+            });
+            if (updated) {
+              this.recordFallbackReconciled(envScope, nowMs);
+            }
+          });
+          this.lastFallbackBackfillAttemptByPos.delete(pos.id);
+        });
+      } catch (err) {
+        result.warnings.push(
+          `Fallback closed-pnl backfill error on ${pos.symbol} (${pos.id}): ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
   }
 
   public async reconcileOnce(options: ReconcileOnceOptions = {}): Promise<ReconcileCycleResult> {
@@ -3416,7 +3572,8 @@ export class ReconcilerWatchdog {
         config.executionMode === 'AUTO_LIVE' ||
         this.store.getOpenPositions('AUTO_LIVE', envScope).length > 0 ||
         this.store.getPendingOrders('AUTO_LIVE', envScope).length > 0 ||
-        this.store.getPlacementIntents('AUTO_LIVE', envScope).length > 0;
+        this.store.getPlacementIntents('AUTO_LIVE', envScope).length > 0 ||
+        this.store.getFallbackClosedPositions(envScope, nowMs - FALLBACK_BACKFILL_WINDOW_MS).length > 0;
 
       let liveStopOrders: BybitOpenOrderItem[] = [];
       if (hasLiveWork) {

@@ -245,8 +245,8 @@ export function computeOneShotSizing(params: {
 
   const slDistPct = (slAbsDist / entryPrice) * 100;
   const leverage = computeZeroLiqLeverage(slDistPct, instrument.maxLeverage ?? 10);
-  // Conservative isolated margin buffer including 0.15% round-trip fee buffer
-  const requiredMarginUsd = Number(((notionalUsd / leverage) * 1.005).toFixed(4));
+  // Conservative isolated margin buffer: initial margin + 0.15% notional round-trip taker fee reserve
+  const requiredMarginUsd = Number((notionalUsd / leverage + notionalUsd * 0.0015).toFixed(4));
   if (
     typeof params.availableBalanceUsd === 'number' &&
     Number.isFinite(params.availableBalanceUsd) &&

@@ -273,7 +273,11 @@ export function computeStopSlippageBps(
 ): number | null {
   if (closeReason) {
     const upper = closeReason.toUpperCase();
-    if (upper.startsWith('TIME_STOP') || upper === 'CONTRACT_DELISTED') {
+    if (
+      upper.startsWith('TIME_STOP') ||
+      upper === 'CONTRACT_DELISTED' ||
+      upper.endsWith('_FALLBACK')
+    ) {
       return null;
     }
   }
