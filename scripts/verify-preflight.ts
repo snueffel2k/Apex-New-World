@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import 'dotenv/config';
@@ -11,8 +10,15 @@ import {
 } from '../src/server/config/runtimeConfig.ts';
 export { mergeRuntimeConfigOverrides };
 import { APEX_V7_UNIVERSE, normalizeBybitSymbol } from '../src/shared/universe.ts';
-import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
+import { openSqliteDbReadOnly, type ReadOnlyDbHandle } from '../src/server/db/readOnlySqlite.ts';
+export const openPreflightDbReadOnly = openSqliteDbReadOnly;
+export type { ReadOnlyDbHandle };
 import { BybitV5Client, type BybitTickerBbo } from '../src/server/execution/bybitV5Client.ts';
+import {
+  isTotpSecretMalformed,
+  isValidOwnerPinConfig,
+  isValidVaultSecretConfig,
+} from '../src/server/execution/ownerPinAuth.ts';
 import {
   checkForeignBotCollision,
   computeOneShotSizing,
@@ -25,71 +31,6 @@ interface CheckItem {
   ok: boolean;
   detail: string;
   fatal: boolean;
-}
-
-export interface ReadOnlyDbHandle {
-  store: SqliteStoreV7;
-  mode: 'readOnly' | 'immutable' | 'tempSnapshot';
-  cleanup: () => void;
-}
-
-/**
- * [P1-GAP-06] Opens a live SQLite WAL database strictly read-only without ever writing to the live directory:
- * 1. Direct `{ readOnly: true }` (zero-copy; reads live WAL frames when -shm exists or reader can map it).
- * 2. If SQLite cannot create `-shm` on a read-only mount/dir:
- *    - When `-wal` is absent or empty, opens with URI `?mode=ro&immutable=1`.
- *    - When `-wal` is non-empty, copies `db`, `-wal`, `-shm` into an isolated temp dir so live WAL frames
- *      are read accurately without mutating the live directory!
- */
-export function openPreflightDbReadOnly(dbPath: string): ReadOnlyDbHandle {
-  const absPath = path.resolve(dbPath);
-  try {
-    const store = new SqliteStoreV7(absPath, { readOnly: true });
-    // Probe a lightweight read to confirm WAL/SHM access succeeds
-    store.db.prepare('SELECT 1').get();
-    return {
-      store,
-      mode: 'readOnly',
-      cleanup: () => store.close(),
-    };
-  } catch {
-    const walPath = `${absPath}-wal`;
-    const shmPath = `${absPath}-shm`;
-    const hasNonEmptyWal = fs.existsSync(walPath) && fs.statSync(walPath).size > 0;
-
-    if (!hasNonEmptyWal) {
-      const uri = `file:${encodeURI(absPath)}?mode=ro&immutable=1`;
-      const store = new SqliteStoreV7(uri, { readOnly: true });
-      return {
-        store,
-        mode: 'immutable',
-        cleanup: () => store.close(),
-      };
-    }
-
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-preflight-ro-'));
-    const tmpDb = path.join(tmpDir, path.basename(absPath));
-    try {
-      fs.copyFileSync(absPath, tmpDb);
-      if (fs.existsSync(walPath)) fs.copyFileSync(walPath, `${tmpDb}-wal`);
-      if (fs.existsSync(shmPath)) fs.copyFileSync(shmPath, `${tmpDb}-shm`);
-      const store = new SqliteStoreV7(tmpDb, { readOnly: true });
-      return {
-        store,
-        mode: 'tempSnapshot',
-        cleanup: () => {
-          try {
-            store.close();
-          } finally {
-            fs.rmSync(tmpDir, { recursive: true, force: true });
-          }
-        },
-      };
-    } catch (err) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-      throw err;
-    }
-  }
 }
 
 export function evaluateSizingFeasibility(params: {
@@ -306,21 +247,22 @@ async function runPreflight(): Promise<void> {
     fatal: Boolean(macro.scheduleExpired),
   });
 
-  // 2. Owner Auth Secrets Check (required if AUTO_LIVE)
+  // 2. Owner Auth Secrets Check (required if AUTO_LIVE; malformed TOTP is always fatal fail-closed!)
   const pin = process.env.OWNER_PIN ?? '';
   const vaultSecret = process.env.APEX_VAULT_SECRET ?? '';
+  const totpSecret = process.env.OWNER_TOTP_SECRET ?? '';
+  const totpMalformed = isTotpSecretMalformed(totpSecret);
   const authReady =
-    pin.trim().length >= 6 &&
-    pin !== 'REPLACE_WITH_CUSTOM_PIN' &&
-    vaultSecret.trim().length >= 16 &&
-    vaultSecret !== 'REPLACE_WITH_STRONG_HMAC_SECRET';
+    isValidOwnerPinConfig(pin) && isValidVaultSecretConfig(vaultSecret) && !totpMalformed;
   checks.push({
     gate: 'Owner Auth & Vault Secret',
-    ok: authReady || config.executionMode === 'SHADOW',
-    detail: authReady
-      ? 'OWNER_PIN and APEX_VAULT_SECRET configured'
-      : 'Placeholder/short OWNER_PIN or APEX_VAULT_SECRET (required before AUTO_LIVE)',
-    fatal: config.executionMode === 'AUTO_LIVE' && !authReady,
+    ok: !totpMalformed && (authReady || config.executionMode === 'SHADOW'),
+    detail: totpMalformed
+      ? 'MALFORMED OWNER_TOTP_SECRET (invalid Base32 or < 80 bits — login blocked fail-closed!)'
+      : authReady
+        ? 'OWNER_PIN and APEX_VAULT_SECRET configured'
+        : 'Placeholder/short OWNER_PIN or APEX_VAULT_SECRET (required before AUTO_LIVE)',
+    fatal: totpMalformed || (config.executionMode === 'AUTO_LIVE' && !authReady),
   });
 
   if (config.executionMode === 'AUTO_LIVE' && !livePermitted) {

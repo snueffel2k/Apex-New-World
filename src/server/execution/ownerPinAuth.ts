@@ -3,6 +3,32 @@ import type { Request, Response, NextFunction } from 'express';
 
 export const OWNER_COOKIE_NAME = 'apex_v7_owner';
 export const DEFAULT_TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12h
+export const MIN_OWNER_PIN_LENGTH = 6;
+export const MIN_VAULT_SECRET_LENGTH = 16;
+
+const PLACEHOLDER_SECRET_RE =
+  /^(?:replace[-_]?with[-_].*|change[-_]?me.*|your[-_].*|dein[-_].*|dummy[-_].*|example[-_].*|<[^>]+>|xxx+)$/i;
+
+export function isPlaceholderAuthSecret(value: string | undefined): boolean {
+  if (!value) return true;
+  const trimmed = value.trim();
+  if (trimmed === '') return true;
+  return PLACEHOLDER_SECRET_RE.test(trimmed);
+}
+
+export function isValidOwnerPinConfig(configuredPin: string | undefined): boolean {
+  if (!configuredPin || isPlaceholderAuthSecret(configuredPin)) {
+    return false;
+  }
+  return configuredPin.trim().length >= MIN_OWNER_PIN_LENGTH;
+}
+
+export function isValidVaultSecretConfig(vaultSecret: string | undefined): boolean {
+  if (!vaultSecret || isPlaceholderAuthSecret(vaultSecret)) {
+    return false;
+  }
+  return vaultSecret.trim().length >= MIN_VAULT_SECRET_LENGTH;
+}
 
 function sha256Buffer(value: string): Buffer {
   return crypto.createHash('sha256').update(value, 'utf8').digest();
@@ -15,7 +41,7 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
 }
 
 export function verifyPinConstantTime(inputPin: string, configuredPin: string | undefined): boolean {
-  if (!configuredPin || configuredPin.trim() === '' || configuredPin === 'REPLACE_WITH_CUSTOM_PIN') {
+  if (!isValidOwnerPinConfig(configuredPin) || !configuredPin) {
     return false;
   }
   if (typeof inputPin !== 'string' || inputPin.length === 0) {
@@ -80,11 +106,24 @@ export function buildOtpAuthUri(params: {
 }
 
 export function isTotpSecretConfigured(secret: string | undefined): boolean {
-  if (!secret || secret.trim() === '' || secret === 'REPLACE_WITH_TOTP_SECRET') {
+  if (!secret || isPlaceholderAuthSecret(secret)) {
     return false;
   }
   const decoded = base32Decode(secret);
   return decoded !== null && decoded.length >= 10;
+}
+
+/**
+ * Fail-closed 2FA guard: returns true when `OWNER_TOTP_SECRET` is explicitly set (non-empty,
+ * non-placeholder) yet fails Base32 decoding or is shorter than 80 bits (10 bytes).
+ * Callers MUST block login with HTTP 503 instead of silently downgrading to PIN-only!
+ */
+export function isTotpSecretMalformed(secret: string | undefined): boolean {
+  if (!secret || isPlaceholderAuthSecret(secret)) {
+    return false;
+  }
+  const decoded = base32Decode(secret);
+  return decoded === null || decoded.length < 10;
 }
 
 export function computeTotpCode(secretBase32: string, counter: number): string {
@@ -156,11 +195,12 @@ export function issueOwnerToken(
   ttlMs = DEFAULT_TOKEN_TTL_MS,
   nowMs = Date.now()
 ): string {
-  if (!vaultSecret || vaultSecret === 'REPLACE_WITH_STRONG_HMAC_SECRET') {
-    throw new Error('APEX_VAULT_SECRET must be configured with a strong secret');
+  if (!isValidVaultSecretConfig(vaultSecret)) {
+    throw new Error('APEX_VAULT_SECRET must be configured with a strong secret (>= 16 chars)');
   }
-  const expiresAtMs = nowMs + ttlMs;
-  const payload = `v1.${expiresAtMs}`;
+  const issuedAtMs = Math.floor(nowMs);
+  const expiresAtMs = issuedAtMs + ttlMs;
+  const payload = `v2.${issuedAtMs}.${expiresAtMs}`;
   const sigHex = crypto.createHmac('sha256', vaultSecret).update(payload).digest('hex');
   return `${payload}.${sigHex}`;
 }
@@ -168,26 +208,51 @@ export function issueOwnerToken(
 export function verifyOwnerToken(
   token: string | undefined | null,
   vaultSecret: string | undefined,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  revokedBeforeMs?: number | null
 ): boolean {
-  if (!token || !vaultSecret || vaultSecret === 'REPLACE_WITH_STRONG_HMAC_SECRET') {
+  if (!token || !isValidVaultSecretConfig(vaultSecret) || !vaultSecret) {
     return false;
   }
   const parts = token.split('.');
-  if (parts.length !== 3 || parts[0] !== 'v1') {
+  let payload: string;
+  let expiresAtMs: number;
+  let providedSig: string;
+  let issuedAtMs: number | null = null;
+
+  if (parts.length === 4 && parts[0] === 'v2') {
+    issuedAtMs = Number(parts[1]);
+    expiresAtMs = Number(parts[2]);
+    providedSig = parts[3];
+    if (!Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
+      return false;
+    }
+    payload = `v2.${parts[1]}.${parts[2]}`;
+  } else if (parts.length === 3 && parts[0] === 'v1') {
+    expiresAtMs = Number(parts[1]);
+    providedSig = parts[2];
+    payload = `v1.${parts[1]}`;
+  } else {
     return false;
   }
-  const expiresAtMs = Number(parts[1]);
-  const providedSig = parts[2];
+
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
     return false;
   }
   if (!/^[0-9a-f]{64}$/i.test(providedSig)) {
     return false;
   }
-  const payload = `v1.${parts[1]}`;
   const expectedSig = crypto.createHmac('sha256', vaultSecret).update(payload).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(providedSig, 'hex'), Buffer.from(expectedSig, 'hex'));
+  if (!crypto.timingSafeEqual(Buffer.from(providedSig, 'hex'), Buffer.from(expectedSig, 'hex'))) {
+    return false;
+  }
+
+  if (typeof revokedBeforeMs === 'number' && Number.isFinite(revokedBeforeMs) && revokedBeforeMs > 0) {
+    if (issuedAtMs === null || issuedAtMs <= revokedBeforeMs) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export interface RateLimitCheckResult {
@@ -200,6 +265,7 @@ export class DualPinRateLimiter {
   private readonly perIpMax: number;
   private readonly globalMax: number;
   private readonly windowMs: number;
+  private readonly maxTrackedIps: number;
   private readonly nowFn: () => number;
   private readonly ipBuckets = new Map<string, number[]>();
   private globalBucket: number[] = [];
@@ -208,16 +274,38 @@ export class DualPinRateLimiter {
     perIpMax?: number;
     globalMax?: number;
     windowMs?: number;
+    maxTrackedIps?: number;
     nowFn?: () => number;
   }) {
     this.perIpMax = options?.perIpMax ?? 5;
     this.globalMax = options?.globalMax ?? 20;
     this.windowMs = options?.windowMs ?? 15 * 60 * 1000;
+    this.maxTrackedIps = Math.max(10, options?.maxTrackedIps ?? 1_000);
     this.nowFn = options?.nowFn ?? (() => Date.now());
   }
 
   private prune(timestamps: number[], cutoffMs: number): number[] {
     return timestamps.filter((ts) => ts > cutoffMs);
+  }
+
+  private pruneStaleIpBuckets(cutoffMs: number): void {
+    for (const [ip, hits] of this.ipBuckets.entries()) {
+      const fresh = this.prune(hits, cutoffMs);
+      if (fresh.length === 0) {
+        this.ipBuckets.delete(ip);
+      } else if (fresh.length !== hits.length) {
+        this.ipBuckets.set(ip, fresh);
+      }
+    }
+    while (this.ipBuckets.size >= this.maxTrackedIps) {
+      const oldestKey = this.ipBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.ipBuckets.delete(oldestKey);
+    }
+  }
+
+  public getTrackedIpCount(): number {
+    return this.ipBuckets.size;
   }
 
   public checkAndConsume(clientIp: string): RateLimitCheckResult {
@@ -246,6 +334,9 @@ export class DualPinRateLimiter {
       };
     }
 
+    if (!this.ipBuckets.has(normalizedIp) && this.ipBuckets.size >= this.maxTrackedIps) {
+      this.pruneStaleIpBuckets(cutoff);
+    }
     existingIp.push(now);
     this.ipBuckets.set(normalizedIp, existingIp);
     this.globalBucket.push(now);
@@ -284,13 +375,28 @@ export function parseCookieValue(cookieHeader: string | undefined, name = OWNER_
   return null;
 }
 
+function normalizeHostWithDefaultPort(rawHost: string, protocol: 'http:' | 'https:'): string {
+  const lower = rawHost.trim().toLowerCase();
+  if (protocol === 'https:' && lower.endsWith(':443')) {
+    return lower.slice(0, -4);
+  }
+  if (protocol === 'http:' && lower.endsWith(':80')) {
+    return lower.slice(0, -3);
+  }
+  return lower;
+}
+
 export function isSameOriginForCookieMutation(headers: {
   origin?: string;
   referer?: string;
   host?: string;
   'x-forwarded-host'?: string;
+  expectedProto?: string;
+  trustForwardedHost?: boolean;
 }): boolean {
-  const hostHeader = (headers['x-forwarded-host'] || headers.host || '').split(',')[0]?.trim().toLowerCase();
+  const rawForwardedHost =
+    headers.trustForwardedHost === false ? undefined : headers['x-forwarded-host'];
+  const hostHeader = (rawForwardedHost || headers.host || '').split(',')[0]?.trim().toLowerCase();
   if (!hostHeader) return false;
 
   const candidate = headers.origin || headers.referer;
@@ -298,7 +404,21 @@ export function isSameOriginForCookieMutation(headers: {
 
   try {
     const parsed = new URL(candidate);
-    return parsed.host.toLowerCase() === hostHeader;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (headers.expectedProto) {
+      const normExpected = headers.expectedProto.trim().toLowerCase().replace(/:$/, '');
+      if (
+        (normExpected === 'http' || normExpected === 'https') &&
+        parsed.protocol !== `${normExpected}:`
+      ) {
+        return false;
+      }
+    }
+    const normOriginHost = normalizeHostWithDefaultPort(parsed.host, parsed.protocol);
+    const normTargetHost = normalizeHostWithDefaultPort(hostHeader, parsed.protocol);
+    return normOriginHost === normTargetHost;
   } catch {
     return false;
   }
@@ -337,34 +457,39 @@ export function extractBearerToken(authHeader: string | undefined): string | nul
 
 export function createOwnerAuthMiddleware(options: {
   getVaultSecret: () => string | undefined;
+  getRevokedBeforeMs?: () => number | null;
   nowFn?: () => number;
 }) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const nowMs = options.nowFn ? options.nowFn() : Date.now();
     const vaultSecret = options.getVaultSecret();
+    const revokedBeforeMs = options.getRevokedBeforeMs ? options.getRevokedBeforeMs() : null;
 
     const bearer = extractBearerToken(req.headers.authorization);
-    if (bearer && verifyOwnerToken(bearer, vaultSecret, nowMs)) {
+    if (bearer && verifyOwnerToken(bearer, vaultSecret, nowMs, revokedBeforeMs)) {
       next();
       return;
     }
 
     const cookieToken = parseCookieValue(req.headers.cookie);
-    if (!cookieToken || !verifyOwnerToken(cookieToken, vaultSecret, nowMs)) {
+    if (!cookieToken || !verifyOwnerToken(cookieToken, vaultSecret, nowMs, revokedBeforeMs)) {
       res.status(401).json({ ok: false, error: 'Owner PIN authentication required' });
       return;
     }
 
     const method = req.method.toUpperCase();
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      const trustForwardedHost = Boolean(req.app?.get?.('trust proxy'));
       const sameOrigin = isSameOriginForCookieMutation({
         origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
         referer: typeof req.headers.referer === 'string' ? req.headers.referer : undefined,
         host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
         'x-forwarded-host':
-          typeof req.headers['x-forwarded-host'] === 'string'
+          trustForwardedHost && typeof req.headers['x-forwarded-host'] === 'string'
             ? req.headers['x-forwarded-host']
             : undefined,
+        expectedProto: req.protocol,
+        trustForwardedHost,
       });
       if (!sameOrigin) {
         res.status(403).json({ ok: false, error: 'CSRF origin check failed' });
