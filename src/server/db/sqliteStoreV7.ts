@@ -87,7 +87,6 @@ export class SqliteStoreV7 {
         payload_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_signals_entry_ts ON signals(entry_ts_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_signals_symbol_ts ON signals(symbol, entry_ts_ms DESC);
 
       CREATE TABLE IF NOT EXISTS orders (
@@ -123,7 +122,6 @@ export class SqliteStoreV7 {
       );
       CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
       CREATE INDEX IF NOT EXISTS idx_orders_symbol ON orders(symbol);
-      CREATE INDEX IF NOT EXISTS idx_orders_mode_status ON orders(mode, status);
 
       CREATE TABLE IF NOT EXISTS positions (
         id TEXT PRIMARY KEY,
@@ -165,7 +163,6 @@ export class SqliteStoreV7 {
       );
       CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
       CREATE INDEX IF NOT EXISTS idx_positions_closed_at ON positions(closed_at_ms DESC);
-      CREATE INDEX IF NOT EXISTS idx_positions_mode_status ON positions(mode, status);
 
       CREATE TABLE IF NOT EXISTS breadth (
         timestamp_ms INTEGER PRIMARY KEY,
@@ -216,6 +213,7 @@ export class SqliteStoreV7 {
       CREATE TABLE IF NOT EXISTS phantom_gate_rollups (
         mode TEXT NOT NULL CHECK (mode IN ('SHADOW', 'AUTO_LIVE')),
         bybit_env TEXT NOT NULL DEFAULT 'ALL',
+        sleeve TEXT NOT NULL DEFAULT 'E1_PURE',
         gate_key TEXT NOT NULL,
         total_intercepted INTEGER NOT NULL DEFAULT 0,
         expired_count INTEGER NOT NULL DEFAULT 0,
@@ -225,7 +223,7 @@ export class SqliteStoreV7 {
         pos_r REAL NOT NULL DEFAULT 0,
         neg_r REAL NOT NULL DEFAULT 0,
         updated_at_ms INTEGER NOT NULL,
-        PRIMARY KEY (mode, bybit_env, gate_key)
+        PRIMARY KEY (mode, bybit_env, sleeve, gate_key)
       );
 
       CREATE TABLE IF NOT EXISTS radar_setups (
@@ -300,18 +298,69 @@ export class SqliteStoreV7 {
     this.ensureColumnExists('positions', 'fill_delay_ms', 'INTEGER');
     this.ensureColumnExists('positions', 'max_intrabar_unrealized_r', 'REAL');
 
+    // Idempotent migration: upgrade legacy phantom_gate_rollups (PK without sleeve) to preserve per-sleeve rollups
+    const rollupCols = this.db.prepare('PRAGMA table_info(phantom_gate_rollups);').all() as Array<{
+      name: string;
+    }>;
+    if (!rollupCols.some((c) => c.name === 'sleeve')) {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE phantom_gate_rollups_v2 (
+          mode TEXT NOT NULL CHECK (mode IN ('SHADOW', 'AUTO_LIVE')),
+          bybit_env TEXT NOT NULL DEFAULT 'ALL',
+          sleeve TEXT NOT NULL DEFAULT 'E1_PURE',
+          gate_key TEXT NOT NULL,
+          total_intercepted INTEGER NOT NULL DEFAULT 0,
+          expired_count INTEGER NOT NULL DEFAULT 0,
+          closed_count INTEGER NOT NULL DEFAULT 0,
+          win_count INTEGER NOT NULL DEFAULT 0,
+          sum_true_r REAL NOT NULL DEFAULT 0,
+          pos_r REAL NOT NULL DEFAULT 0,
+          neg_r REAL NOT NULL DEFAULT 0,
+          updated_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (mode, bybit_env, sleeve, gate_key)
+        );
+        INSERT INTO phantom_gate_rollups_v2 (
+          mode, bybit_env, sleeve, gate_key, total_intercepted, expired_count, closed_count,
+          win_count, sum_true_r, pos_r, neg_r, updated_at_ms
+        )
+        SELECT
+          mode,
+          bybit_env,
+          CASE WHEN gate_key LIKE 'S4B_%' THEN 'S4B_XSEC' ELSE 'E1_PURE' END,
+          gate_key,
+          total_intercepted,
+          expired_count,
+          closed_count,
+          win_count,
+          sum_true_r,
+          pos_r,
+          neg_r,
+          updated_at_ms
+        FROM phantom_gate_rollups;
+        DROP TABLE phantom_gate_rollups;
+        ALTER TABLE phantom_gate_rollups_v2 RENAME TO phantom_gate_rollups;
+        COMMIT;
+      `);
+    }
+
     this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_orders_mode_env_status ON orders(mode, bybit_env, status);
-      CREATE INDEX IF NOT EXISTS idx_positions_mode_env_status ON positions(mode, bybit_env, status);
+      -- Drop redundant legacy prefix/mode-only indexes covered by composite (mode, bybit_env, ...) indexes
+      DROP INDEX IF EXISTS idx_signals_entry_ts;
+      DROP INDEX IF EXISTS idx_orders_mode_status;
+      DROP INDEX IF EXISTS idx_orders_mode_env_status;
+      DROP INDEX IF EXISTS idx_positions_mode_status;
+      DROP INDEX IF EXISTS idx_positions_mode_env_status;
+      DROP INDEX IF EXISTS idx_phantom_mode_env_status;
+
       CREATE INDEX IF NOT EXISTS idx_orders_mode_env_sleeve_status ON orders(mode, bybit_env, sleeve, status);
       CREATE INDEX IF NOT EXISTS idx_positions_mode_env_sleeve_status ON positions(mode, bybit_env, sleeve, status);
-      CREATE INDEX IF NOT EXISTS idx_phantom_mode_env_status ON phantom_trades(mode, bybit_env, status);
       CREATE INDEX IF NOT EXISTS idx_phantom_signal_ts ON phantom_trades(signal_ts_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_phantom_closed_at ON phantom_trades(closed_at_ms);
       CREATE INDEX IF NOT EXISTS idx_radar_signal_ts ON radar_setups(signal_ts_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_radar_status ON radar_setups(status);
 
-      -- Composite indexes eliminating USE TEMP B-TREE on hot queries ([P1-EL-04])
+      -- Composite & partial indexes eliminating USE TEMP B-TREE and full scans on 1-GB VPS
       CREATE INDEX IF NOT EXISTS idx_signals_passes_entry_created ON signals(passes_e1_pure, entry_ts_ms DESC, created_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_signals_entry_created ON signals(entry_ts_ms DESC, created_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_orders_signal_mode_env_created ON orders(signal_id, mode, bybit_env, created_at_ms DESC);
@@ -322,6 +371,8 @@ export class SqliteStoreV7 {
       CREATE INDEX IF NOT EXISTS idx_positions_mode_env_status_closed ON positions(mode, bybit_env, status, closed_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_phantom_mode_env_signal_ts ON phantom_trades(mode, bybit_env, signal_ts_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_phantom_mode_env_status_signal_ts ON phantom_trades(mode, bybit_env, status, signal_ts_ms ASC);
+      CREATE INDEX IF NOT EXISTS idx_phantom_active_mode_env_signal_ts ON phantom_trades(mode, bybit_env, signal_ts_ms ASC) WHERE status IN ('PENDING', 'OPEN');
+      CREATE INDEX IF NOT EXISTS idx_phantom_settled_prune ON phantom_trades(closed_at_ms, updated_at_ms) WHERE status IN ('CLOSED', 'EXPIRED');
     `);
   }
 
@@ -339,7 +390,8 @@ export class SqliteStoreV7 {
   }
 
   private normalizeEnvScope(mode?: ExecutionMode, bybitEnv?: BybitEnvironment): string | undefined {
-    if (mode === 'SHADOW') return undefined;
+    // SHADOW rows always persist bybit_env = 'ALL'; binding 'ALL' lets SQLite use all composite (mode, bybit_env, ...) indexes!
+    if (mode === 'SHADOW') return 'ALL';
     if (bybitEnv !== undefined) {
       return this.assertValidAutoLiveEnv(bybitEnv, 'SqliteStoreV7.normalizeEnvScope');
     }
@@ -1966,7 +2018,7 @@ export class SqliteStoreV7 {
 
   /**
    * 1-GB-VPS protection: atomically folds settled phantom rows older than `cutoffMs` into
-   * `phantom_gate_rollups` and deletes the raw rows so SQLite disk/RAM stay bounded forever.
+   * `phantom_gate_rollups` (per sleeve) and deletes the raw rows so SQLite disk/RAM stay bounded forever.
    */
   public pruneOldPhantomTrades(cutoffMs: number, nowMs = Date.now()): number {
     let pruned = 0;
@@ -1977,6 +2029,7 @@ export class SqliteStoreV7 {
           SELECT
             mode,
             bybit_env,
+            COALESCE(sleeve, 'E1_PURE') AS sleeve,
             gate_key,
             COUNT(*) AS total_intercepted,
             SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired_count,
@@ -1987,7 +2040,7 @@ export class SqliteStoreV7 {
             SUM(CASE WHEN status = 'CLOSED' AND COALESCE(true_r, 0) < 0 THEN ABS(COALESCE(true_r, 0)) ELSE 0 END) AS neg_r
           FROM phantom_trades
           WHERE status IN ('CLOSED', 'EXPIRED') AND COALESCE(closed_at_ms, updated_at_ms) < ?
-          GROUP BY mode, bybit_env, gate_key
+          GROUP BY mode, bybit_env, COALESCE(sleeve, 'E1_PURE'), gate_key
           `
         )
         .all(cutoffMs) as Array<Record<string, unknown>>;
@@ -1996,10 +2049,10 @@ export class SqliteStoreV7 {
 
       const upsertRollup = this.db.prepare(`
         INSERT INTO phantom_gate_rollups (
-          mode, bybit_env, gate_key, total_intercepted, expired_count, closed_count,
+          mode, bybit_env, sleeve, gate_key, total_intercepted, expired_count, closed_count,
           win_count, sum_true_r, pos_r, neg_r, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(mode, bybit_env, gate_key) DO UPDATE SET
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(mode, bybit_env, sleeve, gate_key) DO UPDATE SET
           total_intercepted = phantom_gate_rollups.total_intercepted + excluded.total_intercepted,
           expired_count = phantom_gate_rollups.expired_count + excluded.expired_count,
           closed_count = phantom_gate_rollups.closed_count + excluded.closed_count,
@@ -2014,6 +2067,7 @@ export class SqliteStoreV7 {
         upsertRollup.run(
           String(g.mode),
           String(g.bybit_env),
+          this.normalizeSleeve(g.sleeve),
           String(g.gate_key),
           Number(g.total_intercepted ?? 0),
           Number(g.expired_count ?? 0),
@@ -2069,13 +2123,35 @@ export class SqliteStoreV7 {
               .prepare(`${baseSelect} GROUP BY COALESCE(sleeve, 'E1_PURE')`)
               .all() as Array<Record<string, unknown>>);
 
-    for (const r of rows) {
+    const rollupBaseSelect = `SELECT
+        COALESCE(sleeve, 'E1_PURE') AS sleeve,
+        COALESCE(SUM(closed_count), 0) AS closed_count,
+        COALESCE(SUM(win_count), 0) AS win_count,
+        COALESCE(SUM(sum_true_r), 0) AS sum_true_r
+      FROM phantom_gate_rollups
+      WHERE gate_key IN ('EXEC_POSTONLY_EXPIRED', 'EXEC_POSTONLY_REJECTED')`;
+    const rollupRows =
+      mode && envScope
+        ? (this.db
+            .prepare(`${rollupBaseSelect} AND mode = ? AND bybit_env = ? GROUP BY COALESCE(sleeve, 'E1_PURE')`)
+            .all(mode, envScope) as Array<Record<string, unknown>>)
+        : mode
+          ? (this.db
+              .prepare(
+                `${rollupBaseSelect} AND mode = ? ${this.modeOnlyEnvFilterSql(mode)} GROUP BY COALESCE(sleeve, 'E1_PURE')`
+              )
+              .all(mode) as Array<Record<string, unknown>>)
+          : (this.db
+              .prepare(`${rollupBaseSelect} GROUP BY COALESCE(sleeve, 'E1_PURE')`)
+              .all() as Array<Record<string, unknown>>);
+
+    for (const r of [...rollupRows, ...rows]) {
       const sleeve = String(r.sleeve ?? 'E1_PURE');
       if (sleeve !== 'E1_PURE' && sleeve !== 'S4B_XSEC') continue;
       out[sleeve] = {
-        closedCount: Number(r.closed_count ?? 0),
-        winCount: Number(r.win_count ?? 0),
-        sumTrueR: Number(r.sum_true_r ?? 0),
+        closedCount: out[sleeve].closedCount + Number(r.closed_count ?? 0),
+        winCount: out[sleeve].winCount + Number(r.win_count ?? 0),
+        sumTrueR: out[sleeve].sumTrueR + Number(r.sum_true_r ?? 0),
       };
     }
     return out;
@@ -2153,6 +2229,43 @@ export class SqliteStoreV7 {
   }
 
   /**
+   * 1-GB-VPS protection: compact historical breadth snapshots older than keepFullSinceMs by
+   * stripping the per-symbol breakdown array (`symbols: []`) while preserving all aggregate
+   * breadth/vol metrics and keeping the latest snapshot (and recent 48h window) intact.
+   */
+  public compactHistoricalBreadthSnapshots(keepFullSinceMs: number): number {
+    let compacted = 0;
+    this.runInTransaction(() => {
+      const candidates = this.db
+        .prepare(
+          `SELECT timestamp_ms, snapshot_json
+           FROM breadth
+           WHERE timestamp_ms < ?
+             AND timestamp_ms < COALESCE((SELECT MAX(timestamp_ms) FROM breadth), 0)
+             AND snapshot_json NOT LIKE '%"symbols":[]%'`
+        )
+        .all(keepFullSinceMs) as Array<{ timestamp_ms: number; snapshot_json: string }>;
+
+      if (candidates.length === 0) return;
+      const updateStmt = this.db.prepare('UPDATE breadth SET snapshot_json = ? WHERE timestamp_ms = ?');
+
+      for (const row of candidates) {
+        try {
+          const parsed = JSON.parse(String(row.snapshot_json)) as Record<string, unknown>;
+          if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.symbols)) continue;
+          if (parsed.symbols.length === 0) continue;
+          parsed.symbols = [];
+          updateStmt.run(JSON.stringify(parsed), Number(row.timestamp_ms));
+          compacted += 1;
+        } catch {
+          // Skip malformed historical payloads without aborting compaction
+        }
+      }
+    });
+    return compacted;
+  }
+
+  /**
    * 1-GB-VPS protection ([P1-EL-04]): prune historical signals older than cutoffMs.
    */
   public pruneOldSignals(cutoffMs: number): number {
@@ -2162,16 +2275,46 @@ export class SqliteStoreV7 {
     return Number(res.changes ?? 0);
   }
 
+  /**
+   * 1-GB-VPS protection: prune terminal (closed/expired/invalidated) radar setups older than
+   * cutoffMs while always preserving ACTIVE and FILLED_SHADOW setups.
+   */
+  public pruneOldClosedRadarSetups(cutoffMs: number): number {
+    const res = this.db
+      .prepare(
+        `DELETE FROM radar_setups
+         WHERE status NOT IN ('ACTIVE', 'FILLED_SHADOW')
+           AND updated_at_ms < ?`
+      )
+      .run(cutoffMs);
+    return Number(res.changes ?? 0);
+  }
+
   public pruneHistoricalTables(
     nowMs = Date.now(),
-    options: { breadthRetentionDays?: number; signalsRetentionDays?: number } = {}
-  ): { breadthDeleted: number; signalsDeleted: number } {
-    const dayMs = 24 * 3_600_000;
+    options: {
+      breadthRetentionDays?: number;
+      breadthCompactHours?: number;
+      signalsRetentionDays?: number;
+      radarRetentionDays?: number;
+    } = {}
+  ): {
+    breadthDeleted: number;
+    breadthCompacted: number;
+    signalsDeleted: number;
+    radarDeleted: number;
+  } {
+    const hourMs = 3_600_000;
+    const dayMs = 24 * hourMs;
     const breadthRetentionDays = options.breadthRetentionDays ?? 30;
+    const breadthCompactHours = options.breadthCompactHours ?? 48;
     const signalsRetentionDays = options.signalsRetentionDays ?? 90;
+    const radarRetentionDays = options.radarRetentionDays ?? 180;
     const breadthDeleted = this.pruneOldBreadthSnapshots(nowMs - breadthRetentionDays * dayMs);
+    const breadthCompacted = this.compactHistoricalBreadthSnapshots(nowMs - breadthCompactHours * hourMs);
     const signalsDeleted = this.pruneOldSignals(nowMs - signalsRetentionDays * dayMs);
-    return { breadthDeleted, signalsDeleted };
+    const radarDeleted = this.pruneOldClosedRadarSetups(nowMs - radarRetentionDays * dayMs);
+    return { breadthDeleted, breadthCompacted, signalsDeleted, radarDeleted };
   }
 
   /**

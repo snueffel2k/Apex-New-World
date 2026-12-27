@@ -61,10 +61,28 @@ export function computeCausalMarketVolRatio(
   barsBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>,
   targetBarOpenTimeMs?: number
 ): CausalMarketVolRatioResult {
+  const ONE_HOUR_MS = 3_600_000;
+  const MAX_STALENESS_MS = 24 * ONE_HOUR_MS;
   interface PreparedSqPrefix {
+    bars: readonly OhlcvBar[];
+    startIdx: number;
     sqPrefix: Float64Array;
     badPrefix: Int32Array;
-    lastLocalIdx: number;
+    cursor: number;
+  }
+
+  let anchorTsMs = targetBarOpenTimeMs ?? 0;
+  if (targetBarOpenTimeMs === undefined) {
+    for (const rawSym of APEX_V7_UNIVERSE) {
+      const symbol = normalizeBybitSymbol(rawSym);
+      const rawBars = barsBySymbol.get(symbol);
+      if (!rawBars || rawBars.length < VOL_WINDOW_HOURS + 1) continue;
+      const lastTs = rawBars[rawBars.length - 1].open_time;
+      if (lastTs > anchorTsMs) anchorTsMs = lastTs;
+    }
+  }
+  if (anchorTsMs <= 0) {
+    return { marketVolRatio24v30d: 1.0, inverseVolMultiplier: 1.0, sampleHours: 0 };
   }
 
   const prepared: PreparedSqPrefix[] = [];
@@ -81,6 +99,8 @@ export function computeCausalMarketVolRatio(
         : rawBars.length - 1;
 
     if (endIdx < VOL_WINDOW_HOURS) continue;
+    // Exclude stale/delisted coins whose latest closed bar is > 24h behind anchor
+    if (anchorTsMs - rawBars[endIdx].open_time > MAX_STALENESS_MS) continue;
 
     const available = endIdx + 1;
     if (available > maxAvailable) {
@@ -96,9 +116,13 @@ export function computeCausalMarketVolRatio(
     let runSq = 0;
     let runBad = 0;
     for (let j = 1; j < winLen; j++) {
-      const prevClose = rawBars[startIdx + j - 1].close;
-      const currClose = rawBars[startIdx + j].close;
+      const prevBar = rawBars[startIdx + j - 1];
+      const currBar = rawBars[startIdx + j];
+      const prevClose = prevBar.close;
+      const currClose = currBar.close;
+      const contiguousStep = currBar.open_time - prevBar.open_time === ONE_HOUR_MS;
       if (
+        contiguousStep &&
         Number.isFinite(prevClose) &&
         prevClose > 0 &&
         Number.isFinite(currClose) &&
@@ -114,9 +138,11 @@ export function computeCausalMarketVolRatio(
     }
 
     prepared.push({
+      bars: rawBars,
+      startIdx,
       sqPrefix,
       badPrefix,
-      lastLocalIdx: winLen - 1,
+      cursor: winLen - 1,
     });
   }
 
@@ -131,13 +157,18 @@ export function computeCausalMarketVolRatio(
   let latestVol: number | null = null;
 
   for (let back = 0; back <= maxBack; back++) {
+    const stepTs = anchorTsMs - back * ONE_HOUR_MS;
     let validCount = 0;
 
     for (let s = 0; s < prepared.length; s++) {
       const p = prepared[s];
-      const localIdx = p.lastLocalIdx - back;
-      if (localIdx < VOL_WINDOW_HOURS) continue;
+      while (p.cursor >= VOL_WINDOW_HOURS && p.bars[p.startIdx + p.cursor].open_time > stepTs) {
+        p.cursor--;
+      }
+      if (p.cursor < VOL_WINDOW_HOURS) continue;
+      if (p.bars[p.startIdx + p.cursor].open_time !== stepTs) continue;
 
+      const localIdx = p.cursor;
       const prevWindowIdx = localIdx - VOL_WINDOW_HOURS;
       if (p.badPrefix[localIdx] !== p.badPrefix[prevWindowIdx]) continue;
 
@@ -180,19 +211,32 @@ export function computeCausalMarketVolRatio(
 
 /**
  * Computes causal 20d (EMA 480 on 1h closed bars) Market Breadth across ALL40 and MAJ10.
- * If `targetBarOpenTimeMs` is provided, only bars with `open_time <= targetBarOpenTimeMs` are used.
+ * If `targetBarOpenTimeMs` is provided, only bars with `open_time <= targetBarOpenTimeMs` are used,
+ * and stale symbols older than 24h behind anchor are excluded fail-closed.
  */
 export function computeCausalBreadthSnapshot(
   barsBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>,
   targetBarOpenTimeMs?: number,
   mode: BreadthMode = 'ALL40_40PCT'
 ): BreadthSnapshot {
+  const MAX_STALENESS_MS = 24 * 3_600_000;
   const symbols: SymbolBreadthStatus[] = [];
   let all40BullCount = 0;
   let all40TotalCount = 0;
   let maj10BullCount = 0;
   let maj10TotalCount = 0;
   let latestBarOpenTimeMs = targetBarOpenTimeMs ?? 0;
+
+  if (targetBarOpenTimeMs === undefined) {
+    for (const rawSym of APEX_V7_UNIVERSE) {
+      const symbol = normalizeBybitSymbol(rawSym);
+      const rawBars = barsBySymbol.get(symbol);
+      if (!rawBars || rawBars.length < BREADTH_EMA_LENGTH) continue;
+      const lastTs = rawBars[rawBars.length - 1].open_time;
+      if (lastTs > latestBarOpenTimeMs) latestBarOpenTimeMs = lastTs;
+    }
+  }
+  const freshnessAnchorMs = targetBarOpenTimeMs ?? latestBarOpenTimeMs;
 
   for (const rawSym of APEX_V7_UNIVERSE) {
     const symbol = normalizeBybitSymbol(rawSym);
@@ -206,6 +250,11 @@ export function computeCausalBreadthSnapshot(
 
     if (endIdx < BREADTH_EMA_LENGTH - 1) continue;
 
+    const barOpenTimeMs = rawBars[endIdx].open_time;
+    if (freshnessAnchorMs > 0 && freshnessAnchorMs - barOpenTimeMs > MAX_STALENESS_MS) {
+      continue;
+    }
+
     const closes = new Array<number>(endIdx + 1);
     for (let i = 0; i <= endIdx; i++) {
       closes[i] = rawBars[i].close;
@@ -215,7 +264,6 @@ export function computeCausalBreadthSnapshot(
     const close = closes[endIdx];
     if (!Number.isFinite(ema480) || !Number.isFinite(close)) continue;
 
-    const barOpenTimeMs = rawBars[endIdx].open_time;
     if (barOpenTimeMs > latestBarOpenTimeMs) {
       latestBarOpenTimeMs = barOpenTimeMs;
     }

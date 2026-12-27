@@ -133,9 +133,18 @@ class TinyCanvas {
     thickness = 1,
     dashed = false
   ): void {
+    if (
+      !Number.isFinite(x0) ||
+      !Number.isFinite(y0) ||
+      !Number.isFinite(x1) ||
+      !Number.isFinite(y1)
+    ) {
+      return;
+    }
     const dx = x1 - x0;
     const dy = y1 - y0;
-    const steps = Math.max(Math.abs(dx), Math.abs(dy), 1);
+    const maxSteps = Math.max(this.width, this.height) * 4;
+    const steps = Math.min(maxSteps, Math.max(Math.abs(dx), Math.abs(dy), 1));
     const r = Math.max(0, Math.floor(thickness / 2));
     for (let s = 0; s <= steps; s++) {
       if (dashed && Math.floor(s / 6) % 2 === 1) continue;
@@ -539,13 +548,13 @@ export async function analyzeSetupWithGemini(
     };
     const parts = data.candidates?.[0]?.content?.parts ?? [];
     const outputParts = parts.filter((p) => p.thought !== true && typeof p.text === 'string');
-    const text = (outputParts.length > 0 ? outputParts : parts)
+    const text = outputParts
       .map((p) => p.text ?? '')
       .join('')
       .trim();
 
     if (!text) {
-      throw new Error('Gemini API lieferte eine leere Antwort');
+      throw new Error('Gemini API lieferte keine finale Antwort (nur leere oder thought-only Parts)');
     }
 
     return sanitizeGeminiReviewPayload(text, model, Date.now());

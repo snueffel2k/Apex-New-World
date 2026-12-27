@@ -2028,6 +2028,15 @@ export class ExecutionEngineV7 {
               // Counterfactual attribution is strictly observational
             }
           } else if (
+            /IOC_CANCELLED_UNFILLED|ENTRY_DRIFT_TOWARD_SL|IOC_SLIPPAGE_CAP_EXCEEDED|BYBIT_ORDER_REJECTED/i.test(
+              outcome.reason
+            )
+          ) {
+            executionBlocked.push({
+              signal: sig,
+              reason: `EXEC_REJECT (${sig.symbol}, ${sleeve}): ${outcome.reason}`,
+            });
+          } else if (
             /minQty|minNotional|free margin|qty\s+0|below\s+min|Insufficient\s+free/i.test(
               outcome.reason
             )
@@ -2143,7 +2152,7 @@ export class ExecutionEngineV7 {
         this.store.updatePhantomTradesBatch(changed);
       }
 
-      // Prune raw settled phantoms > 180d into phantom_gate_rollups at most once per 24h (1-GB VPS guard)
+      // 1-GB VPS daily housekeeping: fold settled phantom rows > 180d into per-sleeve rollups
       if (nowMs - this.lastPhantomPruneAtMs >= 24 * ONE_HOUR_MS) {
         this.lastPhantomPruneAtMs = nowMs;
         this.store.pruneOldPhantomTrades(nowMs - PHANTOM_PRUNE_AGE_MS, nowMs);

@@ -368,10 +368,10 @@ export function detectBearPennantSetupsOn4h(opts: DetectBearPennantOptions): Rad
     const retestLimitPrice = projLower;
     const rawSl = Math.max(h2.price, bar.high) + 0.3 * atr;
     const structDist = rawSl - retestLimitPrice;
-    if (structDist > retestLimitPrice * 0.12) continue;
-
     const minDist = Math.max(retestLimitPrice * 0.012, 1.25 * atr);
     const slDist = Math.max(minDist, structDist);
+    // Enforce 12% Max-SL cap AFTER ATR floor so high-volatility ATR floors cannot bypass the cap
+    if (slDist > retestLimitPrice * 0.12) continue;
     const slPrice = retestLimitPrice + slDist;
     const slDistPct = (slDist / retestLimitPrice) * 100;
     const frontRunLimitPrice = Math.max(bar.close, retestLimitPrice - 0.15 * atr);
@@ -859,7 +859,15 @@ export class BearPennantRadarService {
   }
 
   private async ensureDailyCache(nowMs: number, forceRefresh = false): Promise<void> {
-    if (!forceRefresh && this.dailyCache.size >= 35 && nowMs - this.dailyCacheFetchedAtMs < 6 * HOUR_MS) {
+    const sameUtcDay =
+      this.dailyCacheFetchedAtMs > 0 &&
+      Math.floor(nowMs / DAY_MS) === Math.floor(this.dailyCacheFetchedAtMs / DAY_MS);
+    if (
+      !forceRefresh &&
+      sameUtcDay &&
+      this.dailyCache.size >= 35 &&
+      nowMs - this.dailyCacheFetchedAtMs < 6 * HOUR_MS
+    ) {
       return;
     }
     const batchSize = 8;

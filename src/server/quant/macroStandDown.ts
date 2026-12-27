@@ -50,16 +50,27 @@ export const DEFAULT_MACRO_EVENTS_UTC: readonly MacroEventEntry[] = [
   { id: 'FOMC_2027_11_17', type: 'FOMC', label: 'FOMC Rate Decision', timestampMs: Date.UTC(2027, 10, 17, 19, 0, 0) },
   { id: 'NFP_2027_12_03', type: 'NFP', label: 'US Non-Farm Payrolls', timestampMs: Date.UTC(2027, 11, 3, 13, 30, 0) },
   { id: 'CPI_2027_12_10', type: 'CPI', label: 'US CPI Release', timestampMs: Date.UTC(2027, 11, 10, 13, 30, 0) },
+  { id: 'FOMC_2027_12_15', type: 'FOMC', label: 'FOMC Rate Decision', timestampMs: Date.UTC(2027, 11, 15, 19, 0, 0) },
 ];
+
+const EXPLICIT_TZ_ISO_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+function parseExplicitUtcIso(raw: string): number {
+  const trimmed = raw.trim();
+  if (!EXPLICIT_TZ_ISO_RE.test(trimmed)) {
+    return Number.NaN;
+  }
+  return Date.parse(trimmed);
+}
 
 export function createMacroEvent(
   type: MacroEventType,
   isoUtc: string,
   label?: string
 ): MacroEventEntry {
-  const timestampMs = Date.parse(isoUtc);
+  const timestampMs = parseExplicitUtcIso(isoUtc);
   if (!Number.isFinite(timestampMs)) {
-    throw new Error(`Invalid macro event UTC timestamp: ${isoUtc}`);
+    throw new Error(`Invalid macro event UTC timestamp (must include Z or explicit offset): ${isoUtc}`);
   }
   return {
     id: `${type}_${isoUtc}`,
@@ -120,10 +131,10 @@ export function loadMacroEventsFromEnv(
 
     let timestampMs = typeof obj.timestampMs === 'number' ? obj.timestampMs : Number.NaN;
     if (!Number.isFinite(timestampMs) && typeof obj.isoUtc === 'string') {
-      timestampMs = Date.parse(obj.isoUtc);
+      timestampMs = parseExplicitUtcIso(obj.isoUtc);
     }
     if (!Number.isFinite(timestampMs) && typeof obj.timestamp === 'string') {
-      timestampMs = Date.parse(obj.timestamp);
+      timestampMs = parseExplicitUtcIso(obj.timestamp);
     }
     if (!Number.isFinite(timestampMs) || timestampMs <= 0) continue;
 
