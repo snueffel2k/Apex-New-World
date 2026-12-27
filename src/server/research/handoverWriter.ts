@@ -41,12 +41,18 @@ export function formatSummaryJsonBounded(
   const pretty = JSON.stringify(payload, null, 2);
   if (pretty.split('\n').length <= maxLines) return pretty;
 
-  // Compact nested maps/arrays to one line per top-level field
+  // Compact nested maps/arrays to one line per top-level field (omitting undefined properties like JSON.stringify)
   const lines: string[] = ['{'];
-  const entries = Object.entries(payload);
-  entries.forEach(([k, v], idx) => {
-    const comma = idx < entries.length - 1 ? ',' : '';
-    lines.push(`  ${JSON.stringify(k)}: ${JSON.stringify(v)}${comma}`);
+  const serializedEntries: Array<[string, string]> = [];
+  for (const [k, v] of Object.entries(payload)) {
+    const serialized = JSON.stringify(v);
+    if (serialized !== undefined) {
+      serializedEntries.push([k, serialized]);
+    }
+  }
+  serializedEntries.forEach(([k, serialized], idx) => {
+    const comma = idx < serializedEntries.length - 1 ? ',' : '';
+    lines.push(`  ${JSON.stringify(k)}: ${serialized}${comma}`);
   });
   lines.push('}');
   const semiCompact = lines.join('\n');

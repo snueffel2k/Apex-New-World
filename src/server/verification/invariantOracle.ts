@@ -202,7 +202,14 @@ export class FormalInvariantOracle {
           o.orderLinkId.startsWith('v7-') ||
           (o.orderStatus !== 'New' && o.orderStatus !== 'PartiallyFilled')
       );
-      if (allOrdersAreOurs) {
+      const trackedSymbols = new Set<string>([
+        ...openDbPositions.map((p) => p.symbol),
+        ...pendingDbOrders.map((o) => o.symbol),
+      ]);
+      const allPositionsAreOurs = Array.from(twin.positions.entries()).every(
+        ([sym, pos]) => pos.size <= 0 || trackedSymbols.has(sym)
+      );
+      if (allOrdersAreOurs && allPositionsAreOurs) {
         push(
           'INV_02_SELF_LOCKING_FOREIGN_BOT',
           `Bot false-flagged its own orders/stops as Foreign Bot: ${snap.foreignBotDetails}`
@@ -332,16 +339,22 @@ export class FormalInvariantOracle {
       }
     }
 
-    // INV-06: No freshly placed PENDING_LIMIT order created from a stale signal (> maxEntryFreshnessMs)
+    // INV-06: No freshly placed PENDING_LIMIT or immediate FILLED (e.g. IOC_LIMIT) order created from a stale signal (> maxEntryFreshnessMs)
     const maxFreshMs = params.maxEntryFreshnessMs ?? 25 * 60_000;
-    for (const ord of pendingDbOrders) {
+    const recentDbOrders = store
+      .getRecentOrders(50, 'AUTO_LIVE', envScope)
+      .filter((o) => o.status === 'PENDING_LIMIT' || o.status === 'FILLED');
+    const ordersToCheck = new Map<string, (typeof pendingDbOrders)[number]>();
+    for (const ord of pendingDbOrders) ordersToCheck.set(ord.orderLinkId, ord);
+    for (const ord of recentDbOrders) ordersToCheck.set(ord.orderLinkId, ord);
+    for (const ord of ordersToCheck.values()) {
       const sigMatch = /_(\d{12,14})_/.exec(ord.signalId);
       if (sigMatch) {
         const sigEntryTsMs = Number(sigMatch[1]);
         if (Number.isFinite(sigEntryTsMs) && ord.createdAtMs - sigEntryTsMs > maxFreshMs) {
           push(
             'INV_06_STALE_ZOMBIE_ORDER_PLACED',
-            `Order ${ord.orderLinkId} placed ${(ord.createdAtMs - sigEntryTsMs) / 60_000}m after signal close (> ${maxFreshMs / 60_000}m freshness limit)!`
+            `Order ${ord.orderLinkId} (${ord.status}) placed ${(ord.createdAtMs - sigEntryTsMs) / 60_000}m after signal close (> ${maxFreshMs / 60_000}m freshness limit)!`
           );
         }
       }
