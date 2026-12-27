@@ -220,7 +220,19 @@ export function createPhantomFromSignal(params: {
   }
 
   const sleeve: SleeveId = signal.sleeve === 'S4B_XSEC' ? 'S4B_XSEC' : 'E1_PURE';
-  const envScope: BybitEnvironment | 'ALL' = mode === 'AUTO_LIVE' && params.bybitEnv ? params.bybitEnv : 'ALL';
+  let envScope: BybitEnvironment | 'ALL' = 'ALL';
+  if (mode === 'AUTO_LIVE') {
+    if (
+      params.bybitEnv !== 'DEMO' &&
+      params.bybitEnv !== 'TESTNET' &&
+      params.bybitEnv !== 'MAINNET'
+    ) {
+      throw new Error(
+        `createPhantomFromSignal rejected (INV_09 fail-closed): AUTO_LIVE requires explicit bybitEnv in DEMO|TESTNET|MAINNET (got "${String(params.bybitEnv)}")`
+      );
+    }
+    envScope = params.bybitEnv;
+  }
   const { gateKey, gateDetail, singleGate } = selectPrimaryGate(sleeve, reasons);
 
   const trailR = signal.trailROverride ?? (sleeve === 'S4B_XSEC' ? config.s4bTrailR : config.trailR);
@@ -955,9 +967,11 @@ export function computeAltcoinGate1Metrics(
     }
 
     const isTimeStop = reasonUpper.startsWith('TIME_STOP');
+    const isFallbackClose = reasonUpper.endsWith('_FALLBACK');
     if (isTimeStop) {
       timeStopExcludedCount++;
     } else if (
+      !isFallbackClose &&
       p.stopSlippageBps !== null &&
       p.stopSlippageBps !== undefined &&
       Number.isFinite(p.stopSlippageBps)
@@ -970,7 +984,8 @@ export function computeAltcoinGate1Metrics(
     // feeBps = (feesUsd / (qty * entryPrice)) * 10_000
     // + adverse entrySlippageBps (positive = worse than limit)
     // + stopSlippageBps (for stop/chandelier exits) OR real exit-vs-exitTriggerMarkPrice bps (for TIME_STOP when recorded)
-    if (p.qty > 0 && p.entryPrice > 0 && Number.isFinite(p.feesUsd)) {
+    // Skip *_FALLBACK closes whose exit price is estimated until closed-pnl backfill heals them.
+    if (!isFallbackClose && p.qty > 0 && p.entryPrice > 0 && Number.isFinite(p.feesUsd)) {
       const notional = p.qty * p.entryPrice;
       const feeBps = (p.feesUsd / notional) * 10_000;
       const matchedOrder = p.orderLinkId ? orderByLinkId.get(p.orderLinkId) : undefined;

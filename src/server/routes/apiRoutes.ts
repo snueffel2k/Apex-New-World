@@ -745,7 +745,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const openPhantomsCount = aggregates.reduce((acc, a) => acc + a.pendingOrOpenCount, 0);
     const recentPhantoms = deps.store.getRecentPhantomTrades(40, modeFilter, envFilter);
     const closedPositions = deps.store.getClosedPositions(2_000, modeFilter, envFilter);
-    const filledOrders = deps.store.getFilledOrdersForAttribution(500, modeFilter, envFilter);
+    const filledOrders = deps.store.getFilledOrdersForAttribution(2_000, modeFilter, envFilter);
     const sleeveStats = deps.store.getSleevePerfStats(modeFilter, envFilter);
     const missedFillStatsBySleeve = deps.store.getMissedFillStatsBySleeve(modeFilter, envFilter);
     const diag = deps.watchdog?.getRuntimeDiagnostics();

@@ -31,7 +31,14 @@ export function isDeltaSpliceContiguous(
   delta: readonly OhlcvBar[],
   expectedSpacingMs: number
 ): boolean {
-  if (existing.length === 0 || delta.length === 0) return true;
+  if (delta.length === 0) return true;
+  // Also enforce internal contiguity within `delta` itself (not only the seam with `existing`)
+  for (let i = 1; i < delta.length; i++) {
+    if (delta[i].open_time - delta[i - 1].open_time !== expectedSpacingMs) {
+      return false;
+    }
+  }
+  if (existing.length === 0) return true;
   const lastExistingTs = existing[existing.length - 1].open_time;
   const firstDeltaTs = delta[0].open_time;
   if (firstDeltaTs <= lastExistingTs) {
@@ -42,32 +49,45 @@ export function isDeltaSpliceContiguous(
 
 /**
  * Causally aggregates strictly complete 4-bar buckets of `1h` bars into `4h` OHLCV bars.
+ * Deduplicates identical `open_time` entries, enforces exact 1h grid alignment, and drops
+ * buckets containing non-finite OHLC/volume or internal timestamp gaps fail-closed.
  */
 export function buildCausal4hBarsFrom1h(bars1h: readonly OhlcvBar[]): OhlcvBar[] {
-  const buckets = new Map<number, OhlcvBar[]>();
+  const buckets = new Map<number, Map<number, OhlcvBar>>();
   for (const b of bars1h) {
-    const bucketOpen = Math.floor(b.open_time / FOUR_HOUR_MS) * FOUR_HOUR_MS;
-    let arr = buckets.get(bucketOpen);
-    if (!arr) {
-      arr = [];
-      buckets.set(bucketOpen, arr);
+    if (
+      !Number.isFinite(b.open_time) ||
+      b.open_time % ONE_HOUR_MS !== 0 ||
+      !Number.isFinite(b.open) ||
+      !Number.isFinite(b.high) ||
+      !Number.isFinite(b.low) ||
+      !Number.isFinite(b.close) ||
+      !Number.isFinite(b.volume)
+    ) {
+      continue;
     }
-    arr.push(b);
+    const bucketOpen = Math.floor(b.open_time / FOUR_HOUR_MS) * FOUR_HOUR_MS;
+    let byTs = buckets.get(bucketOpen);
+    if (!byTs) {
+      byTs = new Map<number, OhlcvBar>();
+      buckets.set(bucketOpen, byTs);
+    }
+    byTs.set(b.open_time, b);
   }
   const out: OhlcvBar[] = [];
-  for (const [openTime, group] of Array.from(buckets.entries()).sort((a, b) => a[0] - b[0])) {
-    if (group.length < 4) continue; // Strictly complete 4h bars
-    group.sort((a, b) => a.open_time - b.open_time);
+  for (const [openTime, byTs] of Array.from(buckets.entries()).sort((a, b) => a[0] - b[0])) {
+    if (byTs.size !== 4) continue; // Strictly complete 4h bars (4 unique aligned 1h bars)
+    const group = Array.from(byTs.values()).sort((a, b) => a.open_time - b.open_time);
     let high = -Infinity;
     let low = Infinity;
     let vol = 0;
     let hasTurnover = true;
     let turnover = 0;
+    let contiguous = true;
     for (let i = 0; i < group.length; i++) {
       const b = group[i];
-      if (i > 0 && b.open_time - group[i - 1].open_time !== ONE_HOUR_MS) {
-        // Non-contiguous bucket — drop fail-closed
-        high = Number.NaN;
+      if (b.open_time !== openTime + i * ONE_HOUR_MS) {
+        contiguous = false;
         break;
       }
       if (b.high > high) high = b.high;
@@ -79,7 +99,7 @@ export function buildCausal4hBarsFrom1h(bars1h: readonly OhlcvBar[]): OhlcvBar[]
         hasTurnover = false;
       }
     }
-    if (!Number.isFinite(high) || !Number.isFinite(low)) continue;
+    if (!contiguous || !Number.isFinite(high) || !Number.isFinite(low)) continue;
     const bar: OhlcvBar = {
       open_time: openTime,
       open: group[0].open,
