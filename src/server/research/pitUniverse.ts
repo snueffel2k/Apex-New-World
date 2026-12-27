@@ -411,6 +411,11 @@ export function instrumentsMapFromManifest(
       maxLeverage: s.maxLeverage,
       fundingIntervalMin: s.fundingIntervalMin,
       contractStatus: 'Trading',
+      ...(typeof s.deliveryTimeMs === 'number' &&
+      Number.isFinite(s.deliveryTimeMs) &&
+      s.deliveryTimeMs > 0
+        ? { deliveryTimeMs: s.deliveryTimeMs }
+        : {}),
     });
   }
   return map;

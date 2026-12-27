@@ -23,7 +23,7 @@ async function main(): Promise<void> {
 
   const store = new SqliteStoreV7(dbPath);
   try {
-    const saved = store.getRuntimeConfigOverrides();
+    const saved = store.getRuntimeConfigOverrides(bybitEnv);
     const explicitMode = getArgVal('--mode=')?.toUpperCase();
     const mode: ExecutionMode =
       explicitMode === 'SHADOW' || args.has('--shadow')

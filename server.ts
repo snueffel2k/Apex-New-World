@@ -57,9 +57,19 @@ export async function createApexV7Server(
   const livePermitted = isLiveExecutionPermitted(env);
 
   const store = new SqliteStoreV7(options.dbPath ?? env.SQLITE_DB_PATH ?? 'data/apex_v7.sqlite');
-  const savedOverrides = store.getRuntimeConfigOverrides();
+  const savedOverrides = store.getRuntimeConfigOverrides(bybitEnvironment);
+  if (bybitEnvironment === 'MAINNET' && savedOverrides === null) {
+    const legacyUnscoped = store.getKv<Partial<RuntimeConfig>>('runtime_config_overrides');
+    if (legacyUnscoped && legacyUnscoped.bybitEnvironment !== 'MAINNET') {
+      console.warn(
+        '[Apex v7] INV_09 fail-closed: Ignored legacy unscoped runtime_config_overrides when booting MAINNET (requires explicit runtime_config_overrides:MAINNET).'
+      );
+    }
+  }
 
-  const merged = mergeRuntimeConfigOverrides(envConfig, savedOverrides);
+  const merged = mergeRuntimeConfigOverrides(envConfig, savedOverrides, {
+    preserveBaseSleeveEntryOrderTypes: true,
+  });
   const effectiveMode: ExecutionMode =
     merged.executionMode === 'AUTO_LIVE' && livePermitted ? 'AUTO_LIVE' : 'SHADOW';
 

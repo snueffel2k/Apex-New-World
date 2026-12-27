@@ -141,9 +141,11 @@ function parseNumberEnv(val: string | undefined, fallback: number): number {
  */
 export function mergeRuntimeConfigOverrides(
   base: RuntimeConfig,
-  saved: Partial<RuntimeConfig> | null | undefined
+  saved: Partial<RuntimeConfig> | null | undefined,
+  options?: { preserveBaseSleeveEntryOrderTypes?: boolean }
 ): RuntimeConfig {
   if (!saved) return base;
+  const preserveBaseSleeves = options?.preserveBaseSleeveEntryOrderTypes === true;
   return {
     ...base,
     executionMode:
@@ -156,12 +158,14 @@ export function mergeRuntimeConfigOverrides(
         : base.entryOrderType,
     ...(saved.e1EntryOrderType === 'IOC_LIMIT' || saved.e1EntryOrderType === 'POST_ONLY'
       ? { e1EntryOrderType: saved.e1EntryOrderType }
-      : saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY'
+      : !preserveBaseSleeves &&
+          (saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY')
         ? { e1EntryOrderType: undefined }
         : {}),
     ...(saved.s4bEntryOrderType === 'IOC_LIMIT' || saved.s4bEntryOrderType === 'POST_ONLY'
       ? { s4bEntryOrderType: saved.s4bEntryOrderType }
-      : saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY'
+      : !preserveBaseSleeves &&
+          (saved.entryOrderType === 'IOC_LIMIT' || saved.entryOrderType === 'POST_ONLY')
         ? { s4bEntryOrderType: undefined }
         : {}),
     chandelierMode:

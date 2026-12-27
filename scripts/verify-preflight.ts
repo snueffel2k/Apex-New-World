@@ -180,12 +180,14 @@ async function runPreflight(): Promise<void> {
   if (fs.existsSync(dbPath)) {
     try {
       dbHandle = openPreflightDbReadOnly(dbPath);
-      const savedOverrides = dbHandle.store.getRuntimeConfigOverrides();
-      config = mergeRuntimeConfigOverrides(envConfig, savedOverrides);
+      const savedOverrides = dbHandle.store.getRuntimeConfigOverrides(bybitEnv);
+      config = mergeRuntimeConfigOverrides(envConfig, savedOverrides, {
+        preserveBaseSleeveEntryOrderTypes: true,
+      });
       checks.push({
         gate: 'SQLite Read-Only State',
         ok: true,
-        detail: `Opened ${dbPath} strictly read-only (${dbHandle.mode}); overrides=${savedOverrides ? 'loaded' : 'none'}`,
+        detail: `Opened ${dbPath} strictly read-only (${dbHandle.mode}); overrides(${bybitEnv})=${savedOverrides ? 'loaded' : 'none'}`,
         fatal: false,
       });
 
@@ -200,6 +202,26 @@ async function runPreflight(): Promise<void> {
             : `CONTAMINATION: AUTO_LIVE rows with invalid/ALL bybit_env (orders=${unscoped.orders}, positions=${unscoped.positions}, phantoms=${unscoped.phantoms})`,
         fatal: unscopedTotal > 0,
       });
+
+      const shadowEq = dbHandle.store.getKv<number>('shadow_equity_usd') ?? config.shadowEquityUsd;
+      const shadowPeak = dbHandle.store.getPeakEquityUsd('SHADOW');
+      const shadowTradeCount =
+        dbHandle.store.getOpenPositions('SHADOW').length +
+        dbHandle.store.getClosedPositions(1, 'SHADOW').length;
+      const staleShadowPeakTrap =
+        shadowTradeCount === 0 &&
+        shadowPeak !== null &&
+        Number.isFinite(shadowEq) &&
+        shadowEq > 0 &&
+        ((shadowPeak - shadowEq) / shadowPeak) * 100 >= config.maxEquityDdPct;
+      if (staleShadowPeakTrap) {
+        checks.push({
+          gate: 'Shadow Peak-Equity Trap',
+          ok: false,
+          detail: `Stale peak_equity_usd_shadow=$${shadowPeak} vs shadow_equity_usd=$${shadowEq} with 0 SHADOW trades would trip SAFE-04 kill-switch on SHADOW switch`,
+          fatal: false,
+        });
+      }
 
       const liveKs = dbHandle.store.getKillSwitchState('AUTO_LIVE', bybitEnv);
       const globalKs = dbHandle.store.getKillSwitchState();

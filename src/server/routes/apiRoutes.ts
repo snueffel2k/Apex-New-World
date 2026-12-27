@@ -402,6 +402,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       markPrice: number;
       unrealisedPnl: number;
       trailingStop: number;
+      stopLoss: number;
     }> = [];
     let stopOrdersForEnrich: Array<{
       symbol: string;
@@ -482,17 +483,21 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     }
 
     const enrichedOpenPositions =
-      config.executionMode === 'AUTO_LIVE' && openPositions.length > 0
+      openPositions.length > 0
         ? openPositions.map((pos) => {
             const normSym = normalizeBybitSymbol(pos.symbol);
-            const livePos = livePositionsForEnrich.find(
-              (lp) => normalizeBybitSymbol(lp.symbol) === normSym
-            );
-            const trailingOrder = stopOrdersForEnrich.find(
-              (so) =>
-                normalizeBybitSymbol(so.symbol) === normSym &&
-                (so.stopOrderType === 'TrailingStop' || so.stopOrderType === 'TrailingProfit')
-            );
+            const livePos =
+              config.executionMode === 'AUTO_LIVE'
+                ? livePositionsForEnrich.find((lp) => normalizeBybitSymbol(lp.symbol) === normSym)
+                : undefined;
+            const trailingOrder =
+              config.executionMode === 'AUTO_LIVE'
+                ? stopOrdersForEnrich.find(
+                    (so) =>
+                      normalizeBybitSymbol(so.symbol) === normSym &&
+                      (so.stopOrderType === 'TrailingStop' || so.stopOrderType === 'TrailingProfit')
+                  )
+                : undefined;
             let liveTrailingStopPrice: number | null = null;
             let liveTrailingStopStatus: 'ACTIVE' | 'ARMED' | null = null;
             if (
@@ -508,6 +513,42 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
               (livePos && livePos.trailingStop > 0)
             ) {
               liveTrailingStopStatus = 'ARMED';
+            } else {
+              // BAR_1H_MARK mode ratchets exchange position stopLoss (and pos.lastActiveStopPrice) directly
+              // without creating a legacy TrailingStop order. Detect ratcheted stop vs invariant initial SL!
+              const activeStop =
+                livePos && livePos.stopLoss > 0
+                  ? livePos.stopLoss
+                  : typeof pos.lastActiveStopPrice === 'number' &&
+                      Number.isFinite(pos.lastActiveStopPrice) &&
+                      pos.lastActiveStopPrice > 0
+                    ? pos.lastActiveStopPrice
+                    : null;
+              const initialSlDist =
+                pos.qty > 0 && Number.isFinite(pos.riskUsd) && pos.riskUsd > 0
+                  ? pos.riskUsd / pos.qty
+                  : pos.entryPrice > 0 && Number.isFinite(pos.slDistPct) && pos.slDistPct > 0
+                    ? pos.entryPrice * (pos.slDistPct / 100)
+                    : Math.abs(pos.entryPrice - pos.slPrice);
+              const initialSlRef =
+                Number.isFinite(initialSlDist) && initialSlDist > 0
+                  ? pos.side === 'LONG'
+                    ? pos.entryPrice - initialSlDist
+                    : pos.entryPrice + initialSlDist
+                  : pos.slPrice;
+              const stopRatcheted =
+                activeStop !== null &&
+                Number.isFinite(initialSlRef) &&
+                initialSlRef > 0 &&
+                (pos.side === 'LONG'
+                  ? activeStop > initialSlRef * (1 + 1e-5)
+                  : activeStop < initialSlRef * (1 - 1e-5));
+              if (stopRatcheted && activeStop !== null) {
+                liveTrailingStopPrice = activeStop;
+                liveTrailingStopStatus = 'ACTIVE';
+              } else if (config.chandelierMode === 'BAR_1H_MARK' && pos.hardwareStopVerified) {
+                liveTrailingStopStatus = 'ARMED';
+              }
             }
             return {
               ...pos,
@@ -933,9 +974,18 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         }
       } else {
         const existingShadowPeak = deps.store.getPeakEquityUsd('SHADOW');
-        if (body.resetPeakEquity === true || existingShadowPeak === null) {
-          const shadowEq =
-            deps.store.getKv<number>('shadow_equity_usd') ?? nextConfig.shadowEquityUsd;
+        const shadowEq =
+          deps.store.getKv<number>('shadow_equity_usd') ?? nextConfig.shadowEquityUsd;
+        const zeroShadowTrades =
+          deps.store.getOpenPositions('SHADOW').length === 0 &&
+          deps.store.getClosedPositions(1, 'SHADOW').length === 0;
+        const staleShadowPeak =
+          zeroShadowTrades &&
+          existingShadowPeak !== null &&
+          Number.isFinite(shadowEq) &&
+          shadowEq > 0 &&
+          existingShadowPeak > shadowEq;
+        if (body.resetPeakEquity === true || existingShadowPeak === null || staleShadowPeak) {
           deps.store.resetPeakEquityUsd(shadowEq, 'SHADOW');
           if (Number.isFinite(shadowEq) && shadowEq > 0) peakSeededInRequest = true;
         }
@@ -943,29 +993,32 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     }
 
     deps.setConfig(nextConfig);
-    deps.store.saveRuntimeConfigOverrides({
-      executionMode: nextConfig.executionMode,
-      entryOrderType: nextConfig.entryOrderType,
-      ...(nextConfig.e1EntryOrderType !== undefined
-        ? { e1EntryOrderType: nextConfig.e1EntryOrderType }
-        : {}),
-      ...(nextConfig.s4bEntryOrderType !== undefined
-        ? { s4bEntryOrderType: nextConfig.s4bEntryOrderType }
-        : {}),
-      chandelierMode: nextConfig.chandelierMode,
-      breadthMode: nextConfig.breadthMode,
-      riskPct: nextConfig.riskPct,
-      s4bEnabled: nextConfig.s4bEnabled,
-      s4bAllowLong: nextConfig.s4bAllowLong,
-      e1MaxPitRank: nextConfig.e1MaxPitRank,
-      s4bRiskPct: nextConfig.s4bRiskPct,
-      inverseVolEnabled: nextConfig.inverseVolEnabled,
-      cppiMode: nextConfig.cppiMode,
-      e1AdverseFundingVetoBps: nextConfig.e1AdverseFundingVetoBps,
-      s4bMaxSlPct: nextConfig.s4bMaxSlPct,
-      htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
-      htfAdxThreshold: nextConfig.htfAdxThreshold,
-    });
+    deps.store.saveRuntimeConfigOverrides(
+      {
+        executionMode: nextConfig.executionMode,
+        entryOrderType: nextConfig.entryOrderType,
+        ...(nextConfig.e1EntryOrderType !== undefined
+          ? { e1EntryOrderType: nextConfig.e1EntryOrderType }
+          : {}),
+        ...(nextConfig.s4bEntryOrderType !== undefined
+          ? { s4bEntryOrderType: nextConfig.s4bEntryOrderType }
+          : {}),
+        chandelierMode: nextConfig.chandelierMode,
+        breadthMode: nextConfig.breadthMode,
+        riskPct: nextConfig.riskPct,
+        s4bEnabled: nextConfig.s4bEnabled,
+        s4bAllowLong: nextConfig.s4bAllowLong,
+        e1MaxPitRank: nextConfig.e1MaxPitRank,
+        s4bRiskPct: nextConfig.s4bRiskPct,
+        inverseVolEnabled: nextConfig.inverseVolEnabled,
+        cppiMode: nextConfig.cppiMode,
+        e1AdverseFundingVetoBps: nextConfig.e1AdverseFundingVetoBps,
+        s4bMaxSlPct: nextConfig.s4bMaxSlPct,
+        htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
+        htfAdxThreshold: nextConfig.htfAdxThreshold,
+      },
+      nextConfig.bybitEnvironment
+    );
 
     if (body.resetCircuitBreaker === true) {
       deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);

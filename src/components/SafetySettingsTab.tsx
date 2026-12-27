@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Download, Lock, ShieldCheck } from 'lucide-react';
 import { InfoTip } from './InfoTip.tsx';
+import { parseSafetyNumericInput } from '../shared/numericInput.ts';
 import type {
   ApiConfigUpdateRequest,
   ApiStateResponse,
@@ -109,31 +110,31 @@ export function SafetySettingsTab({
       onOpenPinModal();
       return;
     }
-    const parsedRisk = Number(riskPct);
+    const parsedRisk = parseSafetyNumericInput(riskPct);
     const clampedRisk = Number.isFinite(parsedRisk)
       ? Math.max(0.1, Math.min(config.maxRiskPct, parsedRisk))
       : config.riskPct;
 
-    const parsedS4bRisk = Number(s4bRiskPct);
+    const parsedS4bRisk = parseSafetyNumericInput(s4bRiskPct);
     const clampedS4bRisk = Number.isFinite(parsedS4bRisk)
       ? Math.max(0.1, Math.min(config.maxRiskPct, parsedS4bRisk))
       : config.s4bRiskPct;
 
-    const parsedPitRank = Number(e1MaxPitRank);
+    const parsedPitRank = parseSafetyNumericInput(e1MaxPitRank);
     const clampedPitRank = Number.isFinite(parsedPitRank)
       ? parsedPitRank <= 0
         ? 0
         : Math.max(1, Math.min(40, Math.floor(parsedPitRank)))
       : config.e1MaxPitRank;
 
-    const parsedFundingVeto = Number(e1AdverseFundingVetoBps);
+    const parsedFundingVeto = parseSafetyNumericInput(e1AdverseFundingVetoBps);
     const clampedFundingVeto = Number.isFinite(parsedFundingVeto)
       ? parsedFundingVeto <= 0
         ? 0
         : Math.max(0.5, Math.min(25.0, Number(parsedFundingVeto.toFixed(2))))
       : config.e1AdverseFundingVetoBps;
 
-    const parsedS4bMaxSl = Number(s4bMaxSlPct);
+    const parsedS4bMaxSl = parseSafetyNumericInput(s4bMaxSlPct);
     const clampedS4bMaxSl = Number.isFinite(parsedS4bMaxSl)
       ? parsedS4bMaxSl <= 0
         ? 0

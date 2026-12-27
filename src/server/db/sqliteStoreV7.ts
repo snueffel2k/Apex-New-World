@@ -366,24 +366,28 @@ export class SqliteStoreV7 {
     const spName = `sp_apex_${this.txDepth}`;
     this.db.exec(isTopLevel ? 'BEGIN IMMEDIATE;' : `SAVEPOINT ${spName};`);
     this.txDepth++;
+    let committed = false;
     try {
       const result = fn();
-      this.txDepth--;
       this.db.exec(isTopLevel ? 'COMMIT;' : `RELEASE SAVEPOINT ${spName};`);
+      committed = true;
       return result;
     } catch (err) {
-      this.txDepth--;
-      try {
-        if (isTopLevel) {
-          this.db.exec('ROLLBACK;');
-        } else {
-          this.db.exec(`ROLLBACK TO SAVEPOINT ${spName};`);
-          this.db.exec(`RELEASE SAVEPOINT ${spName};`);
+      if (!committed) {
+        try {
+          if (isTopLevel) {
+            this.db.exec('ROLLBACK;');
+          } else {
+            this.db.exec(`ROLLBACK TO SAVEPOINT ${spName};`);
+            this.db.exec(`RELEASE SAVEPOINT ${spName};`);
+          }
+        } catch {
+          // Ignore rollback failure
         }
-      } catch {
-        // Ignore rollback failure
       }
       throw err;
+    } finally {
+      this.txDepth = Math.max(0, this.txDepth - 1);
     }
   }
 
@@ -1050,6 +1054,68 @@ export class SqliteStoreV7 {
     );
   }
 
+  public getFallbackClosedPositions(
+    bybitEnv: BybitEnvironment,
+    sinceMs: number
+  ): PositionRecord[] {
+    const envScope = this.assertValidAutoLiveEnv(bybitEnv, 'getFallbackClosedPositions');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM positions
+         WHERE status = 'CLOSED'
+           AND mode = 'AUTO_LIVE'
+           AND bybit_env = ?
+           AND closed_at_ms >= ?
+           AND close_reason LIKE '%_FALLBACK'
+         ORDER BY closed_at_ms ASC`
+      )
+      .all(envScope, sinceMs) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPositionRow(r));
+  }
+
+  public reconcileFallbackClosedPosition(params: {
+    id: string;
+    exitPrice: number;
+    realisedPnlUsd: number;
+    feesUsd: number;
+    fundingUsd: number;
+    trueR: number;
+    closeReason: string;
+    stopSlippageBps?: number | null;
+  }): boolean {
+    if (!Number.isFinite(params.trueR)) {
+      throw new Error(`reconcileFallbackClosedPosition ${params.id} rejected: trueR must be finite`);
+    }
+    const stopSlippage =
+      typeof params.stopSlippageBps === 'number' && Number.isFinite(params.stopSlippageBps)
+        ? params.stopSlippageBps
+        : null;
+    const stmt = this.db.prepare(`
+      UPDATE positions
+      SET exit_price = ?,
+          realised_pnl_usd = ?,
+          fees_usd = ?,
+          funding_usd = ?,
+          true_r = ?,
+          close_reason = ?,
+          stop_slippage_bps = ?
+      WHERE id = ?
+        AND status = 'CLOSED'
+        AND close_reason LIKE '%_FALLBACK'
+    `);
+    const info = stmt.run(
+      params.exitPrice,
+      params.realisedPnlUsd,
+      params.feesUsd,
+      params.fundingUsd,
+      params.trueR,
+      params.closeReason,
+      stopSlippage,
+      params.id
+    );
+    return Number(info.changes ?? 0) > 0;
+  }
+
   private mapPositionRow(row: Record<string, unknown>): PositionRecord {
     const rawEnv = typeof row.bybit_env === 'string' ? row.bybit_env : 'ALL';
     const bybitEnv: PositionRecord['bybitEnv'] =
@@ -1305,6 +1371,23 @@ export class SqliteStoreV7 {
       const next = {
         matched: cur.matched + (kind === 'matched' ? 1 : 0),
         fallback: cur.fallback + (kind === 'fallback' ? 1 : 0),
+      };
+      this.setKv(key, next, updatedAtMs);
+      return next;
+    });
+  }
+
+  public promoteFallbackAccountingToMatched(
+    mode: ExecutionMode,
+    bybitEnv: BybitEnvironment | undefined,
+    updatedAtMs = Date.now()
+  ): { matched: number; fallback: number } {
+    return this.runInTransaction(() => {
+      const key = this.accountingCountsKey(mode, bybitEnv);
+      const cur = this.getAccountingCounts(mode, bybitEnv);
+      const next = {
+        matched: cur.matched + 1,
+        fallback: Math.max(0, cur.fallback - 1),
       };
       this.setKv(key, next, updatedAtMs);
       return next;
@@ -2110,12 +2193,57 @@ export class SqliteStoreV7 {
     };
   }
 
-  public getRuntimeConfigOverrides(): Partial<RuntimeConfig> | null {
-    return this.getKv<Partial<RuntimeConfig>>('runtime_config_overrides');
+  private runtimeConfigOverridesKey(bybitEnv?: BybitEnvironment): string {
+    if (bybitEnv !== undefined) {
+      const env = this.assertValidAutoLiveEnv(bybitEnv, 'runtimeConfigOverridesKey');
+      return `runtime_config_overrides:${env}`;
+    }
+    return 'runtime_config_overrides';
   }
 
-  public saveRuntimeConfigOverrides(overrides: Partial<RuntimeConfig>): void {
-    this.setKv('runtime_config_overrides', overrides);
+  public getRuntimeConfigOverrides(bybitEnv?: BybitEnvironment): Partial<RuntimeConfig> | null {
+    if (bybitEnv !== undefined) {
+      const env = this.assertValidAutoLiveEnv(bybitEnv, 'getRuntimeConfigOverrides');
+      const scoped = this.getKv<Partial<RuntimeConfig>>(this.runtimeConfigOverridesKey(env));
+      if (scoped !== null) {
+        return scoped;
+      }
+      // Backwards-compatible migration for legacy unscoped key:
+      // Fail-closed for MAINNET (INV_09): NEVER inherit an untagged/DEMO legacy override into MAINNET!
+      const legacy = this.getKv<Partial<RuntimeConfig>>('runtime_config_overrides');
+      if (!legacy) return null;
+      if (env === 'MAINNET') {
+        return legacy.bybitEnvironment === 'MAINNET' ? legacy : null;
+      }
+      if (legacy.bybitEnvironment && legacy.bybitEnvironment !== env) {
+        return null;
+      }
+      return legacy;
+    }
+
+    const legacy = this.getKv<Partial<RuntimeConfig>>('runtime_config_overrides');
+    if (legacy !== null) return legacy;
+    const latestScoped = this.db
+      .prepare(
+        "SELECT value FROM kv WHERE key LIKE 'runtime_config_overrides:%' ORDER BY updated_at_ms DESC LIMIT 1"
+      )
+      .get() as { value?: string } | undefined;
+    if (!latestScoped?.value) return null;
+    try {
+      return JSON.parse(latestScoped.value) as Partial<RuntimeConfig>;
+    } catch {
+      return null;
+    }
+  }
+
+  public saveRuntimeConfigOverrides(
+    overrides: Partial<RuntimeConfig>,
+    bybitEnv?: BybitEnvironment
+  ): void {
+    const key = this.runtimeConfigOverridesKey(bybitEnv);
+    const payload: Partial<RuntimeConfig> =
+      bybitEnv !== undefined ? { ...overrides, bybitEnvironment: bybitEnv } : overrides;
+    this.setKv(key, payload);
   }
 
   // --- Standalone Read-Only Bear Pennant Radar Storage (Isolated Table `radar_setups`) ---
