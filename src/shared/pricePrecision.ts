@@ -3,13 +3,15 @@
  * - `< $0.01`  -> 6 decimals
  * - `< $1`     -> 5 decimals
  * - `< $10`    -> 4 decimals
- * - `>= $10`   -> 2 decimals
+ * - `< $100`   -> 3 decimals (matches Bybit 0.001 tick on LINK/AVAX/INJ/RENDER/ETC)
+ * - `>= $100`  -> 2 decimals
  */
 export function getDynamicPriceDecimals(price: number | null | undefined): number {
   const absPrice = Math.abs(Number(price) || 0);
   if (absPrice > 0 && absPrice < 0.01) return 6;
   if (absPrice < 1) return 5;
   if (absPrice < 10) return 4;
+  if (absPrice < 100) return 3;
   return 2;
 }
 

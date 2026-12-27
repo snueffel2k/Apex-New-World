@@ -6,6 +6,8 @@ dist
 .aistudio
 .agents/
 data/*.sqlite
+data/*.sqlite.gz
+data/*.sqlite.zst
 data/*.sqlite-shm
 data/*.sqlite-wal
 data/*.sqlite.tmp

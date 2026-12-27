@@ -329,13 +329,16 @@ export interface Safe04Evaluation {
   drawdownPct: number;
   maxEquityDdPct: number;
   consecutiveLossLockEnabled: false;
+  /** True when rolling24hR was normalized to Portfolio-R (realisedPnlUsd / baseUnitRiskUsd) instead of raw Trade-R. */
+  normalizedToPortfolioR?: boolean;
 }
 
 export function evaluateSafe04(params: {
-  closedTrades24h: Array<{ trueR: number; closedAtMs: number }>;
+  closedTrades24h: Array<{ trueR: number; closedAtMs: number; realisedPnlUsd?: number | null }>;
   nowMs?: number;
   peakEquityUsd: number;
   currentEquityUsd: number;
+  baseUnitRiskUsd?: number | null;
   rolling24hLossCapR?: number;
   maxEquityDdPct?: number;
   circuitBreakerResetAtMs?: number | null;
@@ -352,10 +355,25 @@ export function evaluateSafe04(params: {
   const cutoffMs = Math.max(baseCutoffMs, resetMs);
   const rolling24hLossCapR = params.rolling24hLossCapR ?? DEFAULT_RUNTIME_CONFIG.rolling24hLossCapR;
   const maxEquityDdPct = params.maxEquityDdPct ?? DEFAULT_RUNTIME_CONFIG.maxEquityDdPct;
+  const baseUnitRiskUsd =
+    typeof params.baseUnitRiskUsd === 'number' &&
+    Number.isFinite(params.baseUnitRiskUsd) &&
+    params.baseUnitRiskUsd > 0
+      ? params.baseUnitRiskUsd
+      : null;
 
   let rolling24hR = 0;
+  let usedPortfolioR = false;
   for (const t of params.closedTrades24h) {
-    if (t.closedAtMs >= cutoffMs && t.closedAtMs <= nowMs && Number.isFinite(t.trueR)) {
+    if (t.closedAtMs < cutoffMs || t.closedAtMs > nowMs) continue;
+    if (
+      baseUnitRiskUsd !== null &&
+      typeof t.realisedPnlUsd === 'number' &&
+      Number.isFinite(t.realisedPnlUsd)
+    ) {
+      rolling24hR += t.realisedPnlUsd / baseUnitRiskUsd;
+      usedPortfolioR = true;
+    } else if (Number.isFinite(t.trueR)) {
       rolling24hR += t.trueR;
     }
   }
@@ -386,6 +404,7 @@ export function evaluateSafe04(params: {
     drawdownPct,
     maxEquityDdPct,
     consecutiveLossLockEnabled: false,
+    normalizedToPortfolioR: usedPortfolioR,
   };
 }
 
