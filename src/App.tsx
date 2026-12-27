@@ -43,6 +43,15 @@ function readInitialTheme(): UiTheme {
   return 'quant';
 }
 
+export async function parseResponseJsonSafe<T>(res: Response | null): Promise<T | null> {
+  if (!res) return null;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('cockpit');
   const [uiTheme, setUiTheme] = useState<UiTheme>(readInitialTheme);
@@ -95,7 +104,8 @@ export default function App() {
 
   const activeTabRef = useRef<TabId>(activeTab);
   activeTabRef.current = activeTab;
-  const refreshInFlightRef = useRef(false);
+  const refreshInFlightCountRef = useRef(0);
+  const refreshSeqRef = useRef(0);
   const initialRadarBadgeLoadedRef = useRef(false);
 
   const bgFetchInit: RequestInit = {
@@ -110,8 +120,8 @@ export default function App() {
         ...({ priority: 'low' } as RequestInit),
       });
       if (radarRes.ok) {
-        const nextRadar = (await radarRes.json()) as ApiRadarResponse;
-        setRadar(nextRadar);
+        const nextRadar = await parseResponseJsonSafe<ApiRadarResponse>(radarRes);
+        if (nextRadar) setRadar(nextRadar);
       }
     } catch {
       // ignore non-fatal radar refresh error
@@ -119,8 +129,9 @@ export default function App() {
   }, []);
 
   const refreshAll = useCallback(async (opts?: { force?: boolean; tabOverride?: TabId }) => {
-    if (!opts?.force && refreshInFlightRef.current) return;
-    refreshInFlightRef.current = true;
+    if (!opts?.force && refreshInFlightCountRef.current > 0) return;
+    const reqSeq = ++refreshSeqRef.current;
+    refreshInFlightCountRef.current += 1;
     try {
       const tab = opts?.tabOverride ?? activeTabRef.current;
       const needForensics = tab === 'forensics';
@@ -136,25 +147,28 @@ export default function App() {
       ]);
 
       const [nextState, nextAuth, nextPos, nextSig, nextAttr, nextRadar] = await Promise.all([
-        stateRes.ok ? ((await stateRes.json()) as ApiStateResponse) : null,
+        stateRes.ok ? parseResponseJsonSafe<ApiStateResponse>(stateRes) : Promise.resolve(null),
         authRes.ok
-          ? ((await authRes.json()) as {
+          ? parseResponseJsonSafe<{
               authenticated: boolean;
               authConfigured: boolean;
               totpEnabled?: boolean;
-            })
-          : null,
-        posRes?.ok ? ((await posRes.json()) as ApiPositionsResponse) : null,
+            }>(authRes)
+          : Promise.resolve(null),
+        posRes?.ok ? parseResponseJsonSafe<ApiPositionsResponse>(posRes) : Promise.resolve(null),
         sigRes?.ok
-          ? ((await sigRes.json()) as {
+          ? parseResponseJsonSafe<{
               ok: boolean;
               signals: PureSignalV7[];
               rejectedSignals?: PureSignalV7[];
-            })
-          : null,
-        attrRes?.ok ? ((await attrRes.json()) as ApiAttributionResponse) : null,
-        radarRes?.ok ? ((await radarRes.json()) as ApiRadarResponse) : null,
+            }>(sigRes)
+          : Promise.resolve(null),
+        attrRes?.ok ? parseResponseJsonSafe<ApiAttributionResponse>(attrRes) : Promise.resolve(null),
+        radarRes?.ok ? parseResponseJsonSafe<ApiRadarResponse>(radarRes) : Promise.resolve(null),
       ]);
+
+      // Discard stale out-of-order responses if a newer (e.g. post-mutation) refresh was issued
+      if (reqSeq !== refreshSeqRef.current) return;
 
       if (nextRadar) {
         initialRadarBadgeLoadedRef.current = true;
@@ -177,9 +191,11 @@ export default function App() {
         setTotpEnabled(Boolean(nextAuth.totpEnabled));
       }
     } catch {
-      setBackendOffline(true);
+      if (reqSeq === refreshSeqRef.current) {
+        setBackendOffline(true);
+      }
     } finally {
-      refreshInFlightRef.current = false;
+      refreshInFlightCountRef.current = Math.max(0, refreshInFlightCountRef.current - 1);
     }
   }, []);
 
@@ -221,9 +237,9 @@ export default function App() {
           ...(totpEnabled ? { totpCode: totpInput.trim() } : {}),
         }),
       });
-      const data = (await res.json()) as { ok: boolean; error?: string };
-      if (!res.ok || !data.ok) {
-        setPinError(data.error ?? 'PIN oder 2FA-Code ungültig');
+      const data = await parseResponseJsonSafe<{ ok: boolean; error?: string }>(res);
+      if (!res.ok || !data?.ok) {
+        setPinError(data?.error ?? `PIN oder 2FA-Code ungültig (HTTP ${res.status})`);
         return;
       }
       setAuthenticated(true);
@@ -260,13 +276,18 @@ export default function App() {
           ...(currentlyHalted ? { scope: 'GLOBAL' } : {}),
         }),
       });
+      if (res.status === 401) {
+        setAuthenticated(false);
+        setActionError('Owner-Sitzung abgelaufen (401) — bitte erneut per PIN/2FA entsperren.');
+        return;
+      }
       if (!res.ok) {
-        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        const errData = await parseResponseJsonSafe<{ error?: string }>(res);
         setActionError(
-          `Kill-Switch Update fehlgeschlagen (${res.status}): ${errData.error ?? res.statusText}`
+          `Kill-Switch Update fehlgeschlagen (${res.status}): ${errData?.error ?? res.statusText}`
         );
       } else {
-        await refreshAll();
+        await refreshAll({ force: true });
       }
     } catch (err) {
       setActionError(
@@ -287,11 +308,19 @@ export default function App() {
         credentials: 'include',
         body: JSON.stringify({}),
       });
-      const data = (await res.json()) as ApiScanResponse & { error?: string };
-      if (!res.ok || !data.ok) {
+      if (res.status === 401) {
+        setAuthenticated(false);
         setScanResult({
           type: 'err',
-          text: `Scan fehlgeschlagen: ${data.error ?? res.statusText}`,
+          text: 'Owner-Sitzung abgelaufen (401) — bitte erneut per PIN/2FA entsperren.',
+        });
+        return;
+      }
+      const data = await parseResponseJsonSafe<ApiScanResponse & { error?: string }>(res);
+      if (!res.ok || !data?.ok) {
+        setScanResult({
+          type: 'err',
+          text: `Scan fehlgeschlagen (${res.status}): ${data?.error ?? res.statusText}`,
         });
       } else {
         const warnCount = data.warnings?.length ?? 0;
@@ -301,7 +330,7 @@ export default function App() {
           type: warnCount > 0 && data.scannedSymbols === 0 ? 'err' : 'ok',
           text: `Scan abgeschlossen: ${data.scannedSymbols} Symbole geprüft · ${data.signalsFound} frische Dual-Sleeve Signale · ${placedCount} Order(s) platziert${warnSuffix}`,
         });
-        await refreshAll();
+        await refreshAll({ force: true });
       }
     } catch (err) {
       setScanResult({
@@ -322,11 +351,15 @@ export default function App() {
         credentials: 'include',
         body: JSON.stringify(patch),
       });
-      const data = (await res.json()) as ApiConfigResponse;
-      if (!res.ok || !data.ok) {
-        return data.error ?? 'Speichern fehlgeschlagen';
+      if (res.status === 401) {
+        setAuthenticated(false);
+        return 'Owner-Sitzung abgelaufen (401) — bitte erneut per PIN/2FA entsperren.';
       }
-      await refreshAll();
+      const data = await parseResponseJsonSafe<ApiConfigResponse>(res);
+      if (!res.ok || !data?.ok) {
+        return data?.error ?? `Speichern fehlgeschlagen (HTTP ${res.status})`;
+      }
+      await refreshAll({ force: true });
       return null;
     } catch {
       return 'Netzwerkfehler beim Speichern';

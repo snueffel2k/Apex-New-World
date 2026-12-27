@@ -719,7 +719,7 @@ export function runAsymmetricWinnerMissStress(
     const pf = neg > 0 ? pos / neg : pos > 0 ? 100 : 0;
     const mean = kept > 0 ? sum / kept : 0;
     const variance = kept > 1 ? Math.max(0, (sumSq - kept * mean * mean) / (kept - 1)) : 0;
-    const sharpe = variance > 1e-12 ? (mean / Math.sqrt(variance)) * Math.sqrt(kept) : 0;
+    const sharpe = variance > 1e-12 ? mean / Math.sqrt(variance) : 0;
     netRSamples.push(sum);
     pfSamples.push(pf);
     sumNetR += sum;

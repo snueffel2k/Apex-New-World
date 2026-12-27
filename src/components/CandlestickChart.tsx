@@ -598,7 +598,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     const parsedFocus = JSON.parse(serializedFocusWindow) as ChartFocusWindow | null;
     chartInstanceRef.current.priceScale('right').applyOptions({ autoScale: true });
     applyFocusRange(chartInstanceRef.current, candles, defaultVisibleBars, parsedFocus);
-  }, [candlesVersion, serializedFocusWindow, defaultVisibleBars]);
+  }, [candlesVersion, serializedFocusWindow, defaultVisibleBars, syncKey]);
 
   // 3. Price-Lines, Trendlinien, Marker & optional BTC-Shadow flackerfrei in-place aktualisieren
   const serializedPriceLines = JSON.stringify(priceLines);

@@ -35,7 +35,7 @@ const PLACEHOLDER_EXACT_RE =
   /^(?:your|dein|deine|replace|change[-_]?me|example|placeholder|redacted|dummy|sample|test[-_]?topic|my[-_]?topic|topic|docs|app|random|xxx+)$/i;
 
 const PLACEHOLDER_TOKEN_RE =
-  /(?:YOUR[-_]|DEIN[-_]|DEINE[-_]|REPLACE[-_]|CHANGE[-_]?ME|PLACEHOLDER|REDACTED|EXAMPLE[-_]|DUMMY[-_]|SAMPLE[-_]|<[^>]+>|\$\{?[A-Za-z_])/i;
+  /(?:YOUR[-_]|DEIN[-_]|DEINE[-_]|REPLACE[-_]|CHANGE[-_]?ME|PLACEHOLDER|REDACTED|EXAMPLE[-_]|DUMMY[-_]|SAMPLE[-_]|<[^>]+>|\$\{[A-Za-z_][A-Za-z0-9_]*\})/i;
 
 const NTFY_URL_TOPIC_RE = /https?:\/\/ntfy\.sh\/([A-Za-z0-9_.-]+)/gi;
 const APEX_NWO_TOPIC_RE = /\bapex-nwo-([A-Za-z0-9_-]{4,})\b/gi;
@@ -64,7 +64,9 @@ const HEALTHCHECKS_UUID_RE =
 export function isSafePlaceholder(raw: string): boolean {
   const cleaned = raw.trim().replace(/^["'`]+|["'`]+$/g, '').trim();
   if (cleaned.length === 0) return true;
-  if (cleaned.startsWith('<') || cleaned.startsWith('$') || cleaned.startsWith('{')) return true;
+  if (cleaned.startsWith('<') && cleaned.endsWith('>')) return true;
+  if (/^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(cleaned)) return true;
+  if (/^\{[A-Za-z_][A-Za-z0-9_.-]*\}$/.test(cleaned)) return true;
   if (PLACEHOLDER_EXACT_RE.test(cleaned)) return true;
   if (PLACEHOLDER_TOKEN_RE.test(cleaned)) return true;
   return false;

@@ -213,6 +213,7 @@ export class BybitV5DigitalTwin {
   public readonly delistingEvents: TwinDelistingEvent[] = [];
   public readonly klines1h = new Map<string, OhlcvBar[]>();
   public readonly klines4h = new Map<string, OhlcvBar[]>();
+  public readonly klines1d = new Map<string, OhlcvBar[]>();
   public readonly markKlines1h = new Map<string, OhlcvBar[]>();
   public readonly leverageBySymbol = new Map<string, number>();
   public readonly tradeModeBySymbol = new Map<string, 0 | 1>();
@@ -1208,17 +1209,67 @@ export class BybitV5DigitalTwin {
     };
   }
 
+  private buildCausalDailyBarsFrom1h(sym: string): OhlcvBar[] {
+    const ONE_HOUR_MS = 3_600_000;
+    const DAY_MS = 24 * ONE_HOUR_MS;
+    const src1h = this.klines1h.get(sym) ?? [];
+    if (src1h.length === 0) return [];
+    const buckets = new Map<number, OhlcvBar>();
+    for (const b of src1h) {
+      // Strictly causal: only aggregate 1h bars that have already closed at or before nowMs
+      if (b.open_time + ONE_HOUR_MS > this.nowMs) break;
+      const dayOpen = Math.floor(b.open_time / DAY_MS) * DAY_MS;
+      const barTurnover =
+        typeof b.turnover === 'number' && Number.isFinite(b.turnover)
+          ? b.turnover
+          : b.volume * b.close;
+      const cur = buckets.get(dayOpen);
+      if (!cur) {
+        buckets.set(dayOpen, {
+          open_time: dayOpen,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: b.volume,
+          turnover: barTurnover,
+        });
+      } else {
+        if (b.high > cur.high) cur.high = b.high;
+        if (b.low < cur.low) cur.low = b.low;
+        cur.close = b.close;
+        cur.volume += b.volume;
+        cur.turnover = (cur.turnover ?? 0) + barTurnover;
+      }
+    }
+    return Array.from(buckets.values()).sort((a, b) => a.open_time - b.open_time);
+  }
+
   private handleGetKline(method: string, url: URL): BybitHttpResponse {
+    const ONE_HOUR_MS = 3_600_000;
+    const FOUR_HOUR_MS = 4 * ONE_HOUR_MS;
+    const DAY_MS = 24 * ONE_HOUR_MS;
     const sym = normalizeBybitSymbol(url.searchParams.get('symbol') ?? '');
-    const interval = url.searchParams.get('interval') ?? '60';
+    const interval = (url.searchParams.get('interval') ?? '60').trim();
     const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') ?? '200')));
     const startParam = url.searchParams.get('start');
     const endParam = url.searchParams.get('end');
     const startMs = startParam ? Number(startParam) : -Infinity;
     const endMs = endParam ? Number(endParam) : this.nowMs;
 
-    const src = interval === '240' ? (this.klines4h.get(sym) ?? []) : (this.klines1h.get(sym) ?? []);
+    const isDaily = interval === 'D' || interval === '1D';
+    const is4h = interval === '240';
+    const barMs = isDaily ? DAY_MS : is4h ? FOUR_HOUR_MS : ONE_HOUR_MS;
+    const synthesizedDaily = isDaily && !(this.klines1d.get(sym)?.length);
+    const src = isDaily
+      ? synthesizedDaily
+        ? this.buildCausalDailyBarsFrom1h(sym)
+        : (this.klines1d.get(sym) ?? [])
+      : is4h
+        ? (this.klines4h.get(sym) ?? [])
+        : (this.klines1h.get(sym) ?? []);
     const maxOpen = Math.min(this.nowMs, endMs);
+    const quote = this.quotes.get(sym);
 
     // Binary search last index with open_time <= maxOpen
     let lo = 0;
@@ -1238,20 +1289,43 @@ export class BybitV5DigitalTwin {
     for (let i = endIdx; i >= 0 && list.length < limit; i--) {
       const b = src[i];
       if (b.open_time < startMs) break;
-      list.push([
-        String(b.open_time),
-        String(b.open),
-        String(b.high),
-        String(b.low),
-        String(b.close),
-        String(b.volume),
-        String(b.volume * b.close),
-      ]);
+      const isForming = b.open_time + barMs > this.nowMs;
+      if (isForming && !synthesizedDaily) {
+        // Mask future OHLCV on currently forming candles (zero lookahead in Digital Twin)
+        const curPx = this.nowMs === b.open_time ? b.open : (quote?.lastPrice ?? b.open);
+        const open = b.open;
+        const high = Math.max(open, curPx);
+        const low = Math.min(open, curPx);
+        list.push([
+          String(b.open_time),
+          String(open),
+          String(high),
+          String(low),
+          String(curPx),
+          '0',
+          '0',
+        ]);
+      } else {
+        const turnover =
+          typeof b.turnover === 'number' && Number.isFinite(b.turnover)
+            ? b.turnover
+            : b.volume * b.close;
+        list.push([
+          String(b.open_time),
+          String(b.open),
+          String(b.high),
+          String(b.low),
+          String(b.close),
+          String(b.volume),
+          String(turnover),
+        ]);
+      }
     }
     return this.reply(method, '/v5/market/kline', 0, 'OK', { category: 'linear', symbol: sym, list });
   }
 
   private handleGetMarkPriceKline(method: string, url: URL): BybitHttpResponse {
+    const ONE_HOUR_MS = 3_600_000;
     const sym = (url.searchParams.get('symbol') ?? '').trim().toUpperCase();
     const interval = (url.searchParams.get('interval') ?? '60').trim();
     if (interval !== '60') {
@@ -1278,6 +1352,7 @@ export class BybitV5DigitalTwin {
         ? Math.min(1000, Math.max(1, Math.floor(Number(rawLimit))))
         : 200;
     const src = this.markKlines1h.get(sym) ?? this.klines1h.get(sym) ?? [];
+    const quote = this.quotes.get(sym);
     let lo = 0;
     let hi = src.length - 1;
     let endIdx = -1;
@@ -1294,13 +1369,24 @@ export class BybitV5DigitalTwin {
     for (let i = endIdx; i >= 0 && list.length < limit; i--) {
       const b = src[i];
       if (b.open_time < startMs) break;
-      list.push([
-        String(b.open_time),
-        String(b.open),
-        String(b.high),
-        String(b.low),
-        String(b.close),
-      ]);
+      if (b.open_time + ONE_HOUR_MS > this.nowMs) {
+        const curMark = this.nowMs === b.open_time ? b.open : (quote?.markPrice ?? b.open);
+        list.push([
+          String(b.open_time),
+          String(b.open),
+          String(Math.max(b.open, curMark)),
+          String(Math.min(b.open, curMark)),
+          String(curMark),
+        ]);
+      } else {
+        list.push([
+          String(b.open_time),
+          String(b.open),
+          String(b.high),
+          String(b.low),
+          String(b.close),
+        ]);
+      }
     }
     return this.reply(method, '/v5/market/mark-price-kline', 0, 'OK', {
       category: 'linear',
@@ -1535,6 +1621,9 @@ export class BybitV5DigitalTwin {
       return this.reply(method, endpoint, 10001, 'category must be linear', {});
     }
     const sym = normalizeBybitSymbol(String(body.symbol ?? ''));
+    if (this.delistedSymbols.has(sym)) {
+      return this.reply(method, endpoint, 10001, `Contract ${sym} is delisted / closed`, {});
+    }
     const side = body.side;
     const orderType = body.orderType;
     if (side !== 'Buy' && side !== 'Sell') {
