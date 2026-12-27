@@ -169,9 +169,10 @@ export async function createApexV7Server(
       radar,
       getConfig,
       setConfig,
-      getOwnerPin: options.getOwnerPin,
-      getVaultSecret: options.getVaultSecret,
+      getOwnerPin: options.getOwnerPin ?? (() => env.OWNER_PIN),
+      getVaultSecret: options.getVaultSecret ?? (() => env.APEX_VAULT_SECRET),
       getTotpSecret: options.getTotpSecret ?? (() => env.OWNER_TOTP_SECRET),
+      requireAuthForReads: String(env.REQUIRE_AUTH_FOR_READS ?? '').trim().toLowerCase() === 'true',
     })
   );
 

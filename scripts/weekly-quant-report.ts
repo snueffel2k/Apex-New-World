@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { loadRuntimeConfigFromEnv, resolveBybitEnvironment } from '../src/server/config/runtimeConfig.ts';
-import { SqliteStoreV7 } from '../src/server/db/sqliteStoreV7.ts';
+import { openSqliteDbReadOnly } from '../src/server/db/readOnlySqlite.ts';
 import { sendNtfyNotification } from '../src/server/execution/reconcilerWatchdog.ts';
 import {
   buildGateScorecard,
@@ -21,7 +21,8 @@ async function main(): Promise<void> {
   const envConfig = loadRuntimeConfigFromEnv(process.env);
   const bybitEnv = resolveBybitEnvironment(process.env);
 
-  const store = new SqliteStoreV7(dbPath);
+  const dbHandle = openSqliteDbReadOnly(dbPath);
+  const { store } = dbHandle;
   try {
     const saved = store.getRuntimeConfigOverrides(bybitEnv);
     const explicitMode = getArgVal('--mode=')?.toUpperCase();
@@ -86,7 +87,7 @@ async function main(): Promise<void> {
       console.log(`\n[ntfy.sh] Push ${sent ? 'gesendet' : 'übersprungen (kein NTFY_TOPIC oder Fehler)'}.`);
     }
   } finally {
-    store.close();
+    dbHandle.cleanup();
   }
 }
 

@@ -16,8 +16,24 @@ DB_FILE="${APP_DIR}/data/apex_v7.sqlite"
 ROLLBACK_TAG="${ROLLBACK_TAG:-apex-v7:prev}"
 HEALTH_RETRIES="${HEALTH_RETRIES:-15}"
 HEALTH_SLEEP_SEC="${HEALTH_SLEEP_SEC:-2}"
+DEPLOY_LOCK_FILE="${DEPLOY_LOCK_FILE:-/tmp/apex-v7-deploy.lock}"
+ALLOW_NON_MAIN_DEPLOY="${ALLOW_NON_MAIN_DEPLOY:-false}"
+
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$DEPLOY_LOCK_FILE"
+  if ! flock -n 9; then
+    echo "[deploy] ERROR: Another deploy is already running (lock: ${DEPLOY_LOCK_FILE}) — aborting fail-closed." >&2
+    exit 1
+  fi
+fi
 
 cd "$APP_DIR"
+
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [[ "$CURRENT_BRANCH" != "main" && "$ALLOW_NON_MAIN_DEPLOY" != "true" ]]; then
+  echo "[deploy] ERROR: Expected branch 'main', found '${CURRENT_BRANCH}' — aborting fail-closed (set ALLOW_NON_MAIN_DEPLOY=true to override)." >&2
+  exit 1
+fi
 
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "[deploy] ERROR: Working tree has uncommitted changes — aborting fail-closed." >&2
@@ -48,7 +64,8 @@ if [[ -f "$DB_FILE" ]]; then
   if docker compose ps --status running --services 2>/dev/null | grep -qx "$SERVICE_NAME"; then
     rm -f "$TMP_IN_DATA"
     # WAL-safe transactional snapshot via Node 22 built-in node:sqlite inside container (UID 1000)
-    docker compose exec -T "$SERVICE_NAME" node --no-warnings -e "
+    # Cap V8 heap at 64MB so backup subprocess cannot cause 512m cgroup OOM alongside main app!
+    docker compose exec -T -e NODE_OPTIONS=--max-old-space-size=64 "$SERVICE_NAME" node --no-warnings -e "
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync('/app/data/apex_v7.sqlite', { readOnly: true });
       db.exec('PRAGMA busy_timeout = 5000;');

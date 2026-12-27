@@ -25,11 +25,15 @@ import type { ExecutionEngineV7 } from '../execution/executionEngineV7.ts';
 import {
   buildOwnerCookieHeader,
   createOwnerAuthMiddleware,
+  DEFAULT_TOKEN_TTL_MS,
   DualPinRateLimiter,
   extractBearerToken,
   isSameOriginForCookieMutation,
   issueOwnerToken,
   isTotpSecretConfigured,
+  isTotpSecretMalformed,
+  isValidOwnerPinConfig,
+  isValidVaultSecretConfig,
   OWNER_COOKIE_NAME,
   parseCookieValue,
   verifyOwnerToken,
@@ -57,25 +61,22 @@ export interface ApiRoutesDeps {
   getVaultSecret?: () => string | undefined;
   getTotpSecret?: () => string | undefined;
   rateLimiter?: DualPinRateLimiter;
+  requireAuthForReads?: boolean;
 }
+
+const OWNER_SESSION_REVOKED_KV_KEY = 'owner_session_revoked_before_ms';
 
 function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 function isRequestSecure(req: Request): boolean {
-  return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+  // Rely on Express req.secure which honors `trust proxy` configuration safely
+  return Boolean(req.secure);
 }
 
 function isAuthConfigured(pin: string | undefined, secret: string | undefined): boolean {
-  return Boolean(
-    pin &&
-      pin.trim() !== '' &&
-      pin !== 'REPLACE_WITH_CUSTOM_PIN' &&
-      secret &&
-      secret.trim() !== '' &&
-      secret !== 'REPLACE_WITH_STRONG_HMAC_SECRET'
-  );
+  return isValidOwnerPinConfig(pin) && isValidVaultSecretConfig(secret);
 }
 
 function getEnvScope(
@@ -90,8 +91,29 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   const getOwnerPin = deps.getOwnerPin ?? (() => process.env.OWNER_PIN);
   const getVaultSecret = deps.getVaultSecret ?? (() => process.env.APEX_VAULT_SECRET);
   const getTotpSecret = deps.getTotpSecret ?? (() => process.env.OWNER_TOTP_SECRET);
+  const getRevokedBeforeMs = (): number | null =>
+    deps.store.getKv<number>(OWNER_SESSION_REVOKED_KV_KEY);
   const rateLimiter = deps.rateLimiter ?? new DualPinRateLimiter();
-  const requireOwnerPin = createOwnerAuthMiddleware({ getVaultSecret });
+  const requireOwnerPin = createOwnerAuthMiddleware({ getVaultSecret, getRevokedBeforeMs });
+  const maybeRequireReadAuth: express.RequestHandler = deps.requireAuthForReads
+    ? requireOwnerPin
+    : (_req, _res, next) => next();
+
+  // Async promise-chain mutex serializing concurrent POST /api/config updates (prevents lost-update race)
+  let configMutationTail: Promise<void> = Promise.resolve();
+  const withConfigMutex = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = configMutationTail;
+    let release!: () => void;
+    configMutationTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
 
   router.use((_req: Request, res: Response, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -151,6 +173,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   const KLINES_MAX_CACHE_ENTRIES = 200;
   const KLINES_RATE_WINDOW_MS = 60_000;
   const KLINES_RATE_MAX_REQ = 60;
+  const KLINES_RATE_MAX_IPS = 500;
 
   interface CachedCandle {
     time: number;
@@ -169,11 +192,16 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
     const rateEntry = klinesRateByIp.get(clientIp);
     if (!rateEntry || nowMs - rateEntry.windowStartMs >= KLINES_RATE_WINDOW_MS) {
-      if (klinesRateByIp.size >= 500) {
+      if (klinesRateByIp.size >= KLINES_RATE_MAX_IPS) {
         for (const [ip, entry] of klinesRateByIp.entries()) {
           if (nowMs - entry.windowStartMs >= KLINES_RATE_WINDOW_MS) {
             klinesRateByIp.delete(ip);
           }
+        }
+        while (klinesRateByIp.size >= KLINES_RATE_MAX_IPS) {
+          const oldestIp = klinesRateByIp.keys().next().value;
+          if (oldestIp === undefined) break;
+          klinesRateByIp.delete(oldestIp);
         }
       }
       klinesRateByIp.set(clientIp, { windowStartMs: nowMs, count: 1 });
@@ -218,10 +246,17 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       ? Math.max(1, Math.min(1000, Math.floor(rawLimit)))
       : 200;
 
-    const cacheKey = `${symbol}:${interval}:${limit}`;
+    // Normalize upstream fetch limit into canonical buckets (200 / 500 / 1000) to prevent limit=1..1000 cache-busting DoS
+    const fetchLimit = limit <= 200 ? 200 : limit <= 500 ? 500 : 1000;
+    const cacheKey = `${symbol}:${interval}:${fetchLimit}`;
     const cached = klinesCache.get(cacheKey);
     if (cached && nowMs - cached.fetchedAtMs < KLINES_CACHE_TTL_MS) {
-      res.json({ ok: true, symbol, interval, candles: cached.candles });
+      res.json({
+        ok: true,
+        symbol,
+        interval,
+        candles: cached.candles.length > limit ? cached.candles.slice(-limit) : cached.candles,
+      });
       return;
     }
 
@@ -229,7 +264,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       let pending = klinesInFlight.get(cacheKey);
       if (!pending) {
         pending = (async () => {
-          const bars = await deps.client.getKlines(symbol, interval, limit);
+          const bars = await deps.client.getKlines(symbol, interval, fetchLimit);
           const candles: CachedCandle[] = bars
             .filter((b) => Number.isFinite(b.open_time) && Number.isFinite(b.close))
             .map((b) => ({
@@ -255,7 +290,12 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         });
       }
       const candles = await pending;
-      res.json({ ok: true, symbol, interval, candles });
+      res.json({
+        ok: true,
+        symbol,
+        interval,
+        candles: candles.length > limit ? candles.slice(-limit) : candles,
+      });
     } catch (err) {
       res.status(502).json({
         ok: false,
@@ -268,16 +308,20 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     const pin = getOwnerPin();
     const secret = getVaultSecret();
     const totpSecret = getTotpSecret();
+    const revokedBeforeMs = getRevokedBeforeMs();
+    const nowMs = Date.now();
     const bearer = extractBearerToken(req.headers.authorization);
     const cookieToken = parseCookieValue(req.headers.cookie, OWNER_COOKIE_NAME);
     const authenticated =
-      verifyOwnerToken(bearer, secret) || verifyOwnerToken(cookieToken, secret);
+      verifyOwnerToken(bearer, secret, nowMs, revokedBeforeMs) ||
+      verifyOwnerToken(cookieToken, secret, nowMs, revokedBeforeMs);
 
     res.json({
       ok: true,
       authenticated,
       authConfigured: isAuthConfigured(pin, secret),
       totpEnabled: isTotpSecretConfigured(totpSecret),
+      totpMalformed: isTotpSecretMalformed(totpSecret),
     });
   });
 
@@ -288,6 +332,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       res.status(415).json({ ok: false, error: 'Content-Type must be application/json' });
       return;
     }
+    const trustForwardedHost = Boolean(req.app?.get?.('trust proxy'));
     const hasOriginOrReferer = Boolean(req.headers.origin || req.headers.referer);
     if (
       hasOriginOrReferer &&
@@ -296,9 +341,11 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
         referer: typeof req.headers.referer === 'string' ? req.headers.referer : undefined,
         host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
         'x-forwarded-host':
-          typeof req.headers['x-forwarded-host'] === 'string'
+          trustForwardedHost && typeof req.headers['x-forwarded-host'] === 'string'
             ? req.headers['x-forwarded-host']
             : undefined,
+        expectedProto: req.protocol,
+        trustForwardedHost,
       })
     ) {
       res.status(403).json({ ok: false, error: 'CSRF origin check failed' });
@@ -323,6 +370,16 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       res.status(503).json({
         ok: false,
         error: 'OWNER_PIN and APEX_VAULT_SECRET must be configured on the server',
+      });
+      return;
+    }
+
+    // Fail-closed 2FA: never silently downgrade a malformed OWNER_TOTP_SECRET to PIN-only login!
+    if (isTotpSecretMalformed(totpSecret)) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'OWNER_TOTP_SECRET is malformed (invalid Base32 or < 80 bits); refusing fail-open PIN-only login',
       });
       return;
     }
@@ -352,27 +409,42 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     }
 
     rateLimiter.resetIp(clientIp);
-    const token = issueOwnerToken(secret);
+    const revokedBeforeMs = getRevokedBeforeMs() ?? 0;
+    const issueNowMs = Math.max(Date.now(), revokedBeforeMs + 1);
+    const token = issueOwnerToken(secret, DEFAULT_TOKEN_TTL_MS, issueNowMs);
     res.setHeader('Set-Cookie', buildOwnerCookieHeader(token, isRequestSecure(req)));
     res.json({ ok: true, authenticated: true, totpEnabled: totpRequired });
   });
 
   router.post('/auth/logout', (req: Request, res: Response) => {
     const cookieToken = parseCookieValue(req.headers.cookie, OWNER_COOKIE_NAME);
+    const trustForwardedHost = Boolean(req.app?.get?.('trust proxy'));
     if (cookieToken) {
       const sameOrigin = isSameOriginForCookieMutation({
         origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
         referer: typeof req.headers.referer === 'string' ? req.headers.referer : undefined,
         host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
         'x-forwarded-host':
-          typeof req.headers['x-forwarded-host'] === 'string'
+          trustForwardedHost && typeof req.headers['x-forwarded-host'] === 'string'
             ? req.headers['x-forwarded-host']
             : undefined,
+        expectedProto: req.protocol,
+        trustForwardedHost,
       });
       if (!sameOrigin) {
         res.status(403).json({ ok: false, error: 'CSRF origin check failed' });
         return;
       }
+    }
+    const secret = getVaultSecret();
+    const nowMs = Date.now();
+    const revokedBeforeMs = getRevokedBeforeMs();
+    const bearer = extractBearerToken(req.headers.authorization);
+    if (
+      verifyOwnerToken(cookieToken, secret, nowMs, revokedBeforeMs) ||
+      verifyOwnerToken(bearer, secret, nowMs, revokedBeforeMs)
+    ) {
+      deps.store.setKv(OWNER_SESSION_REVOKED_KV_KEY, nowMs, nowMs);
     }
     const secure = isRequestSecure(req);
     const expired = `${OWNER_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax${secure ? '; Secure' : ''}`;
@@ -380,7 +452,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     res.json({ ok: true, authenticated: false });
   });
 
-  router.get('/state', async (_req: Request, res: Response) => {
+  router.get('/state', maybeRequireReadAuth, async (_req: Request, res: Response) => {
     const nowMs = Date.now();
     const config = deps.getConfig();
     const envScope = getEnvScope(config.executionMode, config);
@@ -561,14 +633,14 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           })
         : openPositions;
 
-    if (config.executionMode === 'SHADOW') {
-      deps.store.setPeakEquityUsd(currentEquityUsd, 'SHADOW');
-    } else if (currentEquityUsd > 0) {
-      deps.store.setPeakEquityUsd(currentEquityUsd, 'AUTO_LIVE', config.bybitEnvironment);
-    }
+    // Strictly read-only GET: compute effective display peak in memory without mutating SQLite KV
+    const storedPeakEquityUsd = deps.store.getPeakEquityUsd(config.executionMode, envScope);
     const peakEquityUsd =
-      deps.store.getPeakEquityUsd(config.executionMode, envScope) ??
-      (currentEquityUsd > 0 ? currentEquityUsd : 0);
+      storedPeakEquityUsd !== null
+        ? Math.max(storedPeakEquityUsd, currentEquityUsd > 0 ? currentEquityUsd : 0)
+        : currentEquityUsd > 0
+          ? currentEquityUsd
+          : 0;
 
     const cbResetAtMs = deps.store.getCircuitBreakerResetAtMs(config.executionMode, envScope);
     const closed24h = deps.store
@@ -618,7 +690,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     res.json(payload);
   });
 
-  router.get('/positions', (req: Request, res: Response) => {
+  router.get('/positions', maybeRequireReadAuth, (req: Request, res: Response) => {
     const config = deps.getConfig();
     const rawMode = typeof req.query.mode === 'string' ? req.query.mode.trim().toUpperCase() : '';
     const modeFilter: ExecutionMode | undefined =
@@ -639,7 +711,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     res.json(payload);
   });
 
-  router.get('/signals', (req: Request, res: Response) => {
+  router.get('/signals', maybeRequireReadAuth, (req: Request, res: Response) => {
     const rawLimit = Number(req.query.limit ?? 120);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(300, Math.floor(rawLimit))) : 120;
     res.json({
@@ -649,7 +721,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     });
   });
 
-  router.get('/attribution', (req: Request, res: Response) => {
+  router.get('/attribution', maybeRequireReadAuth, (req: Request, res: Response) => {
     const nowMs = Date.now();
     const config = deps.getConfig();
     const rawMode = typeof req.query.mode === 'string' ? req.query.mode.trim().toUpperCase() : '';
@@ -709,6 +781,11 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   });
 
   router.get('/export/trades.csv', requireOwnerPin, (req: Request, res: Response) => {
+    const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+    if (fetchSite === 'cross-site') {
+      res.status(403).json({ ok: false, error: 'Cross-site CSV export blocked' });
+      return;
+    }
     const config = deps.getConfig();
     const rawMode = typeof req.query.mode === 'string' ? req.query.mode.trim().toUpperCase() : '';
     const modeFilter: ExecutionMode | undefined =
@@ -869,183 +946,185 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
   });
 
   router.post('/config', requireOwnerPin, async (req: Request, res: Response) => {
-    const current = deps.getConfig();
-    const body = (req.body ?? {}) as ApiConfigUpdateRequest;
+    await withConfigMutex(async () => {
+      const current = deps.getConfig();
+      const body = (req.body ?? {}) as ApiConfigUpdateRequest;
 
-    const merged = mergeRuntimeConfigOverrides(current, body);
-    const nextMode: ExecutionMode = merged.executionMode;
+      const merged = mergeRuntimeConfigOverrides(current, body);
+      const nextMode: ExecutionMode = merged.executionMode;
 
-    if (nextMode === 'AUTO_LIVE' && !current.liveExecutionPermitted && !isLiveExecutionPermitted()) {
-      const resp: ApiConfigResponse = {
-        ok: false,
-        config: current,
-        error:
-          'AUTO_LIVE forbidden: requires NODE_ENV=production or ALLOW_DEV_LIVE_TRADING=true',
-      };
-      res.status(403).json(resp);
-      return;
-    }
-
-    if (nextMode === 'AUTO_LIVE' && current.executionMode !== 'AUTO_LIVE') {
-      try {
-        const [liveOrders, livePositions, posMode, accountInfo] = await Promise.all([
-          deps.client.getOpenOrders(),
-          deps.client.getPositions(),
-          deps.client.checkOneWayPositionMode('BTCUSDT', { force: true }),
-          deps.client.getAccountInfo({ force: true }),
-        ]);
-        // [P1-LF-05] Fail-closed Isolated Margin verification before activating AUTO_LIVE
-        const marginMode = String(accountInfo?.marginMode ?? '').trim().toUpperCase();
-        const utaIsolated = marginMode === 'ISOLATED_MARGIN';
-        const classicIsolated =
-          marginMode === '' &&
-          (accountInfo?.unifiedMarginStatus === undefined || accountInfo.unifiedMarginStatus < 3) &&
-          (livePositions.length === 0 || livePositions.every((p) => p.tradeMode === 1));
-        const isolatedMarginVerified = accountInfo !== null && (utaIsolated || classicIsolated);
-        if (!isolatedMarginVerified) {
-          const resp: ApiConfigResponse = {
-            ok: false,
-            config: current,
-            error: `AUTO_LIVE blocked: Bybit account is not in ISOLATED_MARGIN mode (marginMode=${marginMode || 'UNKNOWN'}, unifiedMarginStatus=${accountInfo?.unifiedMarginStatus ?? 'n/a'}); switch to Isolated Margin first`,
-          };
-          res.status(409).json(resp);
-          return;
-        }
-        if (!posMode.oneWayMode) {
-          const resp: ApiConfigResponse = {
-            ok: false,
-            config: current,
-            error: `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode first`,
-          };
-          res.status(409).json(resp);
-          return;
-        }
-        const knownSymbols = new Set([
-          ...deps.store
-            .getOpenPositions('AUTO_LIVE', current.bybitEnvironment)
-            .map((p) => normalizeBybitSymbol(p.symbol)),
-          ...deps.store
-            .getPendingOrders('AUTO_LIVE', current.bybitEnvironment)
-            .map((o) => normalizeBybitSymbol(o.symbol)),
-          ...deps.store
-            .getPlacementIntents('AUTO_LIVE', current.bybitEnvironment)
-            .map((i) => normalizeBybitSymbol(i.symbol)),
-        ]);
-        const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
-        if (collision.blockAutoLive) {
-          const resp: ApiConfigResponse = {
-            ok: false,
-            config: current,
-            error: collision.warning ?? 'AUTO_LIVE blocked by foreign-bot collision',
-          };
-          res.status(409).json(resp);
-          return;
-        }
-      } catch (err) {
+      if (nextMode === 'AUTO_LIVE' && !current.liveExecutionPermitted && !isLiveExecutionPermitted()) {
         const resp: ApiConfigResponse = {
           ok: false,
           config: current,
-          error: `Cannot enable AUTO_LIVE: Bybit V5 pre-activation check failed (${err instanceof Error ? err.message : String(err)})`,
+          error:
+            'AUTO_LIVE forbidden: requires NODE_ENV=production or ALLOW_DEV_LIVE_TRADING=true',
         };
-        res.status(502).json(resp);
+        res.status(403).json(resp);
         return;
       }
-    }
 
-    const nextConfig: RuntimeConfig = merged;
-    const nextEnvScope = getEnvScope(nextConfig.executionMode, nextConfig);
-    let peakSeededInRequest = false;
-
-    // [BUG-09] Non-destructive Peak-Equity seeding BEFORE committing AUTO_LIVE mode / saving overrides,
-    // so a concurrent reconciler tick never observes AUTO_LIVE with an unseeded peak!
-    if (body.resetPeakEquity === true || nextMode !== current.executionMode) {
-      if (nextMode === 'AUTO_LIVE') {
-        const existingPeak = deps.store.getPeakEquityUsd('AUTO_LIVE', nextConfig.bybitEnvironment);
-        if (body.resetPeakEquity === true || existingPeak === null) {
-          let liveEquity: number | null = null;
-          try {
-            const wb = await deps.client.getWalletBalance('USDT');
-            if (wb.totalEquityUsd > 0) liveEquity = wb.totalEquityUsd;
-          } catch {
-            // Will baseline on first successful wallet sync
+      if (nextMode === 'AUTO_LIVE' && current.executionMode !== 'AUTO_LIVE') {
+        try {
+          const [liveOrders, livePositions, posMode, accountInfo] = await Promise.all([
+            deps.client.getOpenOrders(),
+            deps.client.getPositions(),
+            deps.client.checkOneWayPositionMode('BTCUSDT', { force: true }),
+            deps.client.getAccountInfo({ force: true }),
+          ]);
+          // [P1-LF-05] Fail-closed Isolated Margin verification before activating AUTO_LIVE
+          const marginMode = String(accountInfo?.marginMode ?? '').trim().toUpperCase();
+          const utaIsolated = marginMode === 'ISOLATED_MARGIN';
+          const classicIsolated =
+            marginMode === '' &&
+            (accountInfo?.unifiedMarginStatus === undefined || accountInfo.unifiedMarginStatus < 3) &&
+            (livePositions.length === 0 || livePositions.every((p) => p.tradeMode === 1));
+          const isolatedMarginVerified = accountInfo !== null && (utaIsolated || classicIsolated);
+          if (!isolatedMarginVerified) {
+            const resp: ApiConfigResponse = {
+              ok: false,
+              config: current,
+              error: `AUTO_LIVE blocked: Bybit account is not in ISOLATED_MARGIN mode (marginMode=${marginMode || 'UNKNOWN'}, unifiedMarginStatus=${accountInfo?.unifiedMarginStatus ?? 'n/a'}); switch to Isolated Margin first`,
+            };
+            res.status(409).json(resp);
+            return;
           }
-          deps.store.resetPeakEquityUsd(liveEquity, 'AUTO_LIVE', nextConfig.bybitEnvironment);
-          if (liveEquity !== null) peakSeededInRequest = true;
-        }
-      } else {
-        const existingShadowPeak = deps.store.getPeakEquityUsd('SHADOW');
-        const shadowEq =
-          deps.store.getKv<number>('shadow_equity_usd') ?? nextConfig.shadowEquityUsd;
-        const zeroShadowTrades =
-          deps.store.getOpenPositions('SHADOW').length === 0 &&
-          deps.store.getClosedPositions(1, 'SHADOW').length === 0;
-        const staleShadowPeak =
-          zeroShadowTrades &&
-          existingShadowPeak !== null &&
-          Number.isFinite(shadowEq) &&
-          shadowEq > 0 &&
-          existingShadowPeak > shadowEq;
-        if (body.resetPeakEquity === true || existingShadowPeak === null || staleShadowPeak) {
-          deps.store.resetPeakEquityUsd(shadowEq, 'SHADOW');
-          if (Number.isFinite(shadowEq) && shadowEq > 0) peakSeededInRequest = true;
+          if (!posMode.oneWayMode) {
+            const resp: ApiConfigResponse = {
+              ok: false,
+              config: current,
+              error: `AUTO_LIVE blocked: Bybit account is in Hedge Mode (positionIdx=${posMode.detectedPositionIdx.join(',')}); switch to One-Way Mode first`,
+            };
+            res.status(409).json(resp);
+            return;
+          }
+          const knownSymbols = new Set([
+            ...deps.store
+              .getOpenPositions('AUTO_LIVE', current.bybitEnvironment)
+              .map((p) => normalizeBybitSymbol(p.symbol)),
+            ...deps.store
+              .getPendingOrders('AUTO_LIVE', current.bybitEnvironment)
+              .map((o) => normalizeBybitSymbol(o.symbol)),
+            ...deps.store
+              .getPlacementIntents('AUTO_LIVE', current.bybitEnvironment)
+              .map((i) => normalizeBybitSymbol(i.symbol)),
+          ]);
+          const collision = checkForeignBotCollision(liveOrders, livePositions, knownSymbols);
+          if (collision.blockAutoLive) {
+            const resp: ApiConfigResponse = {
+              ok: false,
+              config: current,
+              error: collision.warning ?? 'AUTO_LIVE blocked by foreign-bot collision',
+            };
+            res.status(409).json(resp);
+            return;
+          }
+        } catch (err) {
+          const resp: ApiConfigResponse = {
+            ok: false,
+            config: current,
+            error: `Cannot enable AUTO_LIVE: Bybit V5 pre-activation check failed (${err instanceof Error ? err.message : String(err)})`,
+          };
+          res.status(502).json(resp);
+          return;
         }
       }
-    }
 
-    deps.setConfig(nextConfig);
-    deps.store.saveRuntimeConfigOverrides(
-      {
-        executionMode: nextConfig.executionMode,
-        entryOrderType: nextConfig.entryOrderType,
-        ...(nextConfig.e1EntryOrderType !== undefined
-          ? { e1EntryOrderType: nextConfig.e1EntryOrderType }
-          : {}),
-        ...(nextConfig.s4bEntryOrderType !== undefined
-          ? { s4bEntryOrderType: nextConfig.s4bEntryOrderType }
-          : {}),
-        chandelierMode: nextConfig.chandelierMode,
-        breadthMode: nextConfig.breadthMode,
-        riskPct: nextConfig.riskPct,
-        s4bEnabled: nextConfig.s4bEnabled,
-        s4bAllowLong: nextConfig.s4bAllowLong,
-        e1MaxPitRank: nextConfig.e1MaxPitRank,
-        s4bRiskPct: nextConfig.s4bRiskPct,
-        inverseVolEnabled: nextConfig.inverseVolEnabled,
-        cppiMode: nextConfig.cppiMode,
-        e1AdverseFundingVetoBps: nextConfig.e1AdverseFundingVetoBps,
-        s4bMaxSlPct: nextConfig.s4bMaxSlPct,
-        htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
-        htfAdxThreshold: nextConfig.htfAdxThreshold,
-      },
-      nextConfig.bybitEnvironment
-    );
+      const nextConfig: RuntimeConfig = merged;
+      const nextEnvScope = getEnvScope(nextConfig.executionMode, nextConfig);
+      let peakSeededInRequest = false;
 
-    if (body.resetCircuitBreaker === true) {
-      deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);
-    }
-
-    if (typeof body.safeModeHalted === 'boolean') {
-      const isGlobalScope = body.scope === 'GLOBAL';
-      const ksScope = isGlobalScope
-        ? undefined
-        : { mode: nextConfig.executionMode, bybitEnv: nextEnvScope };
-      if (!body.safeModeHalted) {
-        // [P1-LF-05] Do NOT wipe freshly seeded peak equity back to null in the same request!
-        if (!peakSeededInRequest) {
-          deps.store.resetPeakEquityUsd(null, nextConfig.executionMode, nextEnvScope);
+      // [BUG-09] Non-destructive Peak-Equity seeding BEFORE committing AUTO_LIVE mode / saving overrides,
+      // so a concurrent reconciler tick never observes AUTO_LIVE with an unseeded peak!
+      if (body.resetPeakEquity === true || nextMode !== current.executionMode) {
+        if (nextMode === 'AUTO_LIVE') {
+          const existingPeak = deps.store.getPeakEquityUsd('AUTO_LIVE', nextConfig.bybitEnvironment);
+          if (body.resetPeakEquity === true || existingPeak === null) {
+            let liveEquity: number | null = null;
+            try {
+              const wb = await deps.client.getWalletBalance('USDT');
+              if (wb.totalEquityUsd > 0) liveEquity = wb.totalEquityUsd;
+            } catch {
+              // Will baseline on first successful wallet sync
+            }
+            deps.store.resetPeakEquityUsd(liveEquity, 'AUTO_LIVE', nextConfig.bybitEnvironment);
+            if (liveEquity !== null) peakSeededInRequest = true;
+          }
+        } else {
+          const existingShadowPeak = deps.store.getPeakEquityUsd('SHADOW');
+          const shadowEq =
+            deps.store.getKv<number>('shadow_equity_usd') ?? nextConfig.shadowEquityUsd;
+          const zeroShadowTrades =
+            deps.store.getOpenPositions('SHADOW').length === 0 &&
+            deps.store.getClosedPositions(1, 'SHADOW').length === 0;
+          const staleShadowPeak =
+            zeroShadowTrades &&
+            existingShadowPeak !== null &&
+            Number.isFinite(shadowEq) &&
+            shadowEq > 0 &&
+            existingShadowPeak > shadowEq;
+          if (body.resetPeakEquity === true || existingShadowPeak === null || staleShadowPeak) {
+            deps.store.resetPeakEquityUsd(shadowEq, 'SHADOW');
+            if (Number.isFinite(shadowEq) && shadowEq > 0) peakSeededInRequest = true;
+          }
         }
+      }
+
+      deps.setConfig(nextConfig);
+      deps.store.saveRuntimeConfigOverrides(
+        {
+          executionMode: nextConfig.executionMode,
+          entryOrderType: nextConfig.entryOrderType,
+          ...(nextConfig.e1EntryOrderType !== undefined
+            ? { e1EntryOrderType: nextConfig.e1EntryOrderType }
+            : {}),
+          ...(nextConfig.s4bEntryOrderType !== undefined
+            ? { s4bEntryOrderType: nextConfig.s4bEntryOrderType }
+            : {}),
+          chandelierMode: nextConfig.chandelierMode,
+          breadthMode: nextConfig.breadthMode,
+          riskPct: nextConfig.riskPct,
+          s4bEnabled: nextConfig.s4bEnabled,
+          s4bAllowLong: nextConfig.s4bAllowLong,
+          e1MaxPitRank: nextConfig.e1MaxPitRank,
+          s4bRiskPct: nextConfig.s4bRiskPct,
+          inverseVolEnabled: nextConfig.inverseVolEnabled,
+          cppiMode: nextConfig.cppiMode,
+          e1AdverseFundingVetoBps: nextConfig.e1AdverseFundingVetoBps,
+          s4bMaxSlPct: nextConfig.s4bMaxSlPct,
+          htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
+          htfAdxThreshold: nextConfig.htfAdxThreshold,
+        },
+        nextConfig.bybitEnvironment
+      );
+
+      if (body.resetCircuitBreaker === true) {
         deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);
       }
-      deps.store.setKillSwitchState(
-        body.safeModeHalted,
-        body.safeModeHalted ? 'Halted via Owner Config' : null,
-        Date.now(),
-        ksScope
-      );
-    }
 
-    const resp: ApiConfigResponse = { ok: true, config: nextConfig };
-    res.json(resp);
+      if (typeof body.safeModeHalted === 'boolean') {
+        const isGlobalScope = body.scope === 'GLOBAL';
+        const ksScope = isGlobalScope
+          ? undefined
+          : { mode: nextConfig.executionMode, bybitEnv: nextEnvScope };
+        if (!body.safeModeHalted) {
+          // [P1-LF-05] Do NOT wipe freshly seeded peak equity back to null in the same request!
+          if (!peakSeededInRequest) {
+            deps.store.resetPeakEquityUsd(null, nextConfig.executionMode, nextEnvScope);
+          }
+          deps.store.setCircuitBreakerResetAtMs(Date.now(), nextConfig.executionMode, nextEnvScope);
+        }
+        deps.store.setKillSwitchState(
+          body.safeModeHalted,
+          body.safeModeHalted ? 'Halted via Owner Config' : null,
+          Date.now(),
+          ksScope
+        );
+      }
+
+      const resp: ApiConfigResponse = { ok: true, config: nextConfig };
+      res.json(resp);
+    });
   });
 
   router.post('/kill-switch', requireOwnerPin, (req: Request, res: Response) => {
@@ -1093,7 +1172,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       getConfig: deps.getConfig,
     });
 
-  router.get('/radar', (req: Request, res: Response) => {
+  router.get('/radar', maybeRequireReadAuth, (req: Request, res: Response) => {
     const rawLimit = Number(req.query.limit ?? 80);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 80;
     const isSummary = req.query.summary === '1' || req.query.summary === 'true';
@@ -1119,7 +1198,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
     res.json(payload);
   });
 
-  router.get('/radar/:id', (req: Request, res: Response) => {
+  router.get('/radar/:id', maybeRequireReadAuth, (req: Request, res: Response) => {
     const id = String(req.params.id ?? '').trim();
     if (!/^[A-Za-z0-9_-]{4,80}$/.test(id)) {
       res.status(400).json({ ok: false, error: 'Ungültige Setup-ID' });
