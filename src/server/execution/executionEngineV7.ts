@@ -1868,13 +1868,23 @@ export class ExecutionEngineV7 {
     const closed24h = this.store
       .getClosedPositionsSince(nowMs - 24 * 3600_000, config.executionMode, envScope)
       .filter((p) => p.trueR !== null && p.closedAtMs !== null)
-      .map((p) => ({ trueR: p.trueR as number, closedAtMs: p.closedAtMs as number }));
+      .map((p) => ({
+        trueR: p.trueR as number,
+        closedAtMs: p.closedAtMs as number,
+        realisedPnlUsd: p.realisedPnlUsd,
+      }));
+
+    const baseUnitRiskUsd =
+      Number.isFinite(equityUsd) && equityUsd > 0
+        ? equityUsd * (Math.max(0.1, config.riskPct) / 100)
+        : null;
 
     const safe04 = evaluateSafe04({
       closedTrades24h: closed24h,
       nowMs,
       peakEquityUsd,
       currentEquityUsd: equityUsd,
+      baseUnitRiskUsd,
       rolling24hLossCapR: config.rolling24hLossCapR,
       maxEquityDdPct: config.maxEquityDdPct,
       circuitBreakerResetAtMs: cbResetAtMs,

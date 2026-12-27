@@ -113,7 +113,9 @@ test('[P1-GAP-07] pricePrecision.ts formats dynamic decimals across all price ti
   assert.equal(getDynamicPriceDecimals(0.45123), 5);
   assert.equal(getDynamicPriceDecimals(1.2345), 4);
   assert.equal(getDynamicPriceDecimals(9.9999), 4);
-  assert.equal(getDynamicPriceDecimals(10), 2);
+  assert.equal(getDynamicPriceDecimals(10), 3);
+  assert.equal(getDynamicPriceDecimals(99.99), 3);
+  assert.equal(getDynamicPriceDecimals(100), 2);
   assert.equal(getDynamicPriceDecimals(68420.5), 2);
   assert.equal(getDynamicPriceDecimals(0), 5);
   assert.equal(getDynamicPriceDecimals(null), 5);
@@ -121,6 +123,7 @@ test('[P1-GAP-07] pricePrecision.ts formats dynamic decimals across all price ti
   assert.equal(formatDynamicPrice(0.0012346), '0.001235');
   assert.equal(formatDynamicPrice(0.51234), '0.51234');
   assert.equal(formatDynamicPrice(4.25), '4.2500');
+  assert.equal(formatDynamicPrice(18.456), '18.456');
   assert.equal(formatDynamicPrice(125.4), '125.40');
   assert.equal(formatDynamicPrice(null, 'N/A'), 'N/A');
   assert.equal(formatDynamicPrice(Number.NaN, '—'), '—');

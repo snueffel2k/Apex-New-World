@@ -134,6 +134,15 @@ export class ResearchPitStore {
         specs_hash TEXT NOT NULL,
         payload_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS pit_sync_ranges (
+        symbol TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        requested_start_ms INTEGER NOT NULL,
+        requested_end_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (symbol, kind)
+      );
     `);
   }
 
@@ -581,13 +590,53 @@ export class ResearchPitStore {
       );
   }
 
+  public recordSyncRange(
+    symbol: string,
+    kind: '1D' | '1h' | 'funding' | 'oi_4h' | 'oi_1h',
+    requestedStartMs: number,
+    requestedEndMs: number,
+    updatedAtMs = Date.now()
+  ): void {
+    const norm = normalizeBybitSymbol(symbol);
+    this.db
+      .prepare(`
+        INSERT INTO pit_sync_ranges (
+          symbol, kind, requested_start_ms, requested_end_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(symbol, kind) DO UPDATE SET
+          requested_start_ms = MIN(pit_sync_ranges.requested_start_ms, excluded.requested_start_ms),
+          requested_end_ms = MAX(pit_sync_ranges.requested_end_ms, excluded.requested_end_ms),
+          updated_at_ms = excluded.updated_at_ms
+      `)
+      .run(norm, kind, Math.trunc(requestedStartMs), Math.trunc(requestedEndMs), Math.trunc(updatedAtMs));
+  }
+
+  public getSyncRange(
+    symbol: string,
+    kind: '1D' | '1h' | 'funding' | 'oi_4h' | 'oi_1h'
+  ): { requestedStartMs: number; requestedEndMs: number } | null {
+    const norm = normalizeBybitSymbol(symbol);
+    const row = this.db
+      .prepare(
+        'SELECT requested_start_ms, requested_end_ms FROM pit_sync_ranges WHERE symbol = ? AND kind = ?'
+      )
+      .get(norm, kind) as { requested_start_ms: number; requested_end_ms: number } | undefined;
+    if (!row) return null;
+    return {
+      requestedStartMs: Number(row.requested_start_ms),
+      requestedEndMs: Number(row.requested_end_ms),
+    };
+  }
+
   public getSymbolRangeStatus(symbol: string): {
     d1Count: number;
+    d1MinTs: number | null;
     d1MaxTs: number | null;
     h1Count: number;
     h1MinTs: number | null;
     h1MaxTs: number | null;
     fundingCount: number;
+    fundingMinTs: number | null;
     fundingMaxTs: number | null;
     oi4hCount: number;
     oi4hMinTs: number | null;
@@ -610,8 +659,8 @@ export class ResearchPitStore {
         )
         .get(norm, iv) as { cnt: number; min_ts: number | null; max_ts: number | null };
     const fRow = this.db
-      .prepare('SELECT COUNT(*) AS cnt, MAX(ts_ms) AS max_ts FROM pit_funding WHERE symbol = ?')
-      .get(norm) as { cnt: number; max_ts: number | null };
+      .prepare('SELECT COUNT(*) AS cnt, MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts FROM pit_funding WHERE symbol = ?')
+      .get(norm) as { cnt: number; min_ts: number | null; max_ts: number | null };
 
     const d1 = klineRow('1D');
     const h1 = klineRow('1h');
@@ -619,11 +668,13 @@ export class ResearchPitStore {
     const o1 = oiRow('1h');
     return {
       d1Count: Number(d1.cnt),
+      d1MinTs: d1.min_ts === null ? null : Number(d1.min_ts),
       d1MaxTs: d1.max_ts === null ? null : Number(d1.max_ts),
       h1Count: Number(h1.cnt),
       h1MinTs: h1.min_ts === null ? null : Number(h1.min_ts),
       h1MaxTs: h1.max_ts === null ? null : Number(h1.max_ts),
       fundingCount: Number(fRow.cnt),
+      fundingMinTs: fRow.min_ts === null ? null : Number(fRow.min_ts),
       fundingMaxTs: fRow.max_ts === null ? null : Number(fRow.max_ts),
       oi4hCount: Number(o4.cnt),
       oi4hMinTs: o4.min_ts === null ? null : Number(o4.min_ts),

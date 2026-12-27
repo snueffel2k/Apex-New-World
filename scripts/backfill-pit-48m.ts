@@ -1,4 +1,7 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   BybitPublicPitClient,
@@ -199,18 +202,31 @@ async function runWithConcurrency<T>(
   await Promise.all(runners);
 }
 
-function isStage1Complete(
+function sha256File(filePath: string): string {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+export function isStage1Complete(
   store: ResearchPitStore,
   symbol: string,
+  d1StartMs: number,
   symEndMs: number
 ): boolean {
   const st = store.getSymbolRangeStatus(symbol);
-  return st.d1Count > 0 && st.d1MaxTs !== null && st.d1MaxTs >= symEndMs - 2 * DAY_MS;
+  if (st.d1Count === 0 || st.d1MaxTs === null || st.d1MaxTs < symEndMs - 2 * DAY_MS) {
+    return false;
+  }
+  const sync = store.getSyncRange(symbol, '1D');
+  const coversStart =
+    (st.d1MinTs !== null && st.d1MinTs <= d1StartMs + 2 * DAY_MS) ||
+    (sync !== null && sync.requestedStartMs <= d1StartMs);
+  return coversStart;
 }
 
-function isStage2Complete(
+export function isStage2Complete(
   store: ResearchPitStore,
   symbol: string,
+  h1WarmupStartMs: number,
   startMs: number,
   symEndMs: number,
   opts: { onlyOi: boolean; skipOi: boolean }
@@ -220,11 +236,25 @@ function isStage2Complete(
     if (st.h1Count === 0 || st.h1MaxTs === null || st.h1MaxTs < symEndMs - 2 * ONE_HOUR_MS_PIT) {
       return false;
     }
+    const h1Sync = store.getSyncRange(symbol, '1h');
+    const h1CoversStart =
+      (st.h1MinTs !== null && st.h1MinTs <= h1WarmupStartMs + 2 * DAY_MS) ||
+      (h1Sync !== null && h1Sync.requestedStartMs <= h1WarmupStartMs);
+    if (!h1CoversStart) {
+      return false;
+    }
     if (
       st.fundingCount === 0 ||
       st.fundingMaxTs === null ||
       st.fundingMaxTs < symEndMs - 24 * ONE_HOUR_MS_PIT
     ) {
+      return false;
+    }
+    const fundSync = store.getSyncRange(symbol, 'funding');
+    const fundCoversStart =
+      (st.fundingMinTs !== null && st.fundingMinTs <= h1WarmupStartMs + 2 * DAY_MS) ||
+      (fundSync !== null && fundSync.requestedStartMs <= h1WarmupStartMs);
+    if (!fundCoversStart) {
       return false;
     }
   }
@@ -234,17 +264,30 @@ function isStage2Complete(
     if (
       st.oi4hCount === 0 ||
       st.oi4hMaxTs === null ||
-      st.oi4hMaxTs < symEndMs - 8 * ONE_HOUR_MS_PIT ||
-      (st.oi4hMinTs !== null && st.oi4hMinTs > earliestNeeded + 2 * DAY_MS)
+      st.oi4hMaxTs < symEndMs - 8 * ONE_HOUR_MS_PIT
     ) {
       return false;
     }
+    const oi4hSync = store.getSyncRange(symbol, 'oi_4h');
+    const oi4hCoversStart =
+      (st.oi4hMinTs !== null && st.oi4hMinTs <= earliestNeeded + 2 * DAY_MS) ||
+      (oi4hSync !== null && oi4hSync.requestedStartMs <= startMs);
+    if (!oi4hCoversStart) {
+      return false;
+    }
+
     if (
       st.oi1hCount === 0 ||
       st.oi1hMaxTs === null ||
-      st.oi1hMaxTs < symEndMs - 2 * ONE_HOUR_MS_PIT ||
-      (st.oi1hMinTs !== null && st.oi1hMinTs > earliestNeeded + 2 * DAY_MS)
+      st.oi1hMaxTs < symEndMs - 2 * ONE_HOUR_MS_PIT
     ) {
+      return false;
+    }
+    const oi1hSync = store.getSyncRange(symbol, 'oi_1h');
+    const oi1hCoversStart =
+      (st.oi1hMinTs !== null && st.oi1hMinTs <= earliestNeeded + 2 * DAY_MS) ||
+      (oi1hSync !== null && oi1hSync.requestedStartMs <= startMs);
+    if (!oi1hCoversStart) {
       return false;
     }
   }
@@ -257,6 +300,7 @@ async function main(): Promise<void> {
       smoke: { type: 'boolean', default: false },
       'offline-fixture': { type: 'boolean', default: false },
       db: { type: 'string', default: '' },
+      register: { type: 'string', default: 'docs/research/trial_register.json' },
       from: { type: 'string', default: '2022-12-01' },
       to: { type: 'string', default: '2026-12-01' },
       'run-id': { type: 'string', default: '' },
@@ -289,10 +333,12 @@ async function main(): Promise<void> {
   const allowResume = !Boolean(values['no-resume']);
   const onlyOi = Boolean(values['only-oi']);
   const skipOi = Boolean(values['skip-oi']);
+  const registerPath = values.register?.trim() || 'docs/research/trial_register.json';
 
   const t0 = Date.now();
   const store = new ResearchPitStore(dbPath);
-  const register = loadTrialRegister();
+  const registerShaBefore = sha256File(registerPath);
+  const register = loadTrialRegister(registerPath);
 
   try {
     let targetSymbols: string[] = [];
@@ -351,11 +397,12 @@ async function main(): Promise<void> {
       const s1Start = Date.now();
       await runWithConcurrency(stage1Targets, stage1Concurrency, async (meta) => {
         const symEndMs = meta.deliveryTimeMs ? Math.min(endMs, meta.deliveryTimeMs) : endMs;
-        if (allowResume && isStage1Complete(store, meta.symbol, symEndMs)) {
+        if (allowResume && isStage1Complete(store, meta.symbol, d1StartMs, symEndMs)) {
           s1Skipped += 1;
         } else {
           const d1Bars = await client.fetchKlinesRange(meta.symbol, '1D', d1StartMs, symEndMs);
           store.upsertKlines(meta.symbol, '1D', d1Bars);
+          store.recordSyncRange(meta.symbol, '1D', d1StartMs, symEndMs);
         }
         s1Done += 1;
         if (s1Done % 10 === 0 || s1Done === stage1Targets.length) {
@@ -418,16 +465,21 @@ async function main(): Promise<void> {
       const s2Start = Date.now();
       await runWithConcurrency(stage2Targets, stage2Concurrency, async (meta) => {
         const symEndMs = meta.deliveryTimeMs ? Math.min(endMs, meta.deliveryTimeMs) : endMs;
-        if (allowResume && isStage2Complete(store, meta.symbol, startMs, symEndMs, { onlyOi, skipOi })) {
+        if (
+          allowResume &&
+          isStage2Complete(store, meta.symbol, h1WarmupStartMs, startMs, symEndMs, { onlyOi, skipOi })
+        ) {
           s2Skipped += 1;
         } else {
           if (!onlyOi) {
             const h1Bars = await client.fetchKlinesRange(meta.symbol, '1h', h1WarmupStartMs, symEndMs);
             store.upsertKlines(meta.symbol, '1h', h1Bars);
+            store.recordSyncRange(meta.symbol, '1h', h1WarmupStartMs, symEndMs);
 
             // Strictly endTime-only pagination (required for Closed contracts)
             const funding = await client.fetchFundingHistoryEndTimeOnly(meta.symbol, h1WarmupStartMs, symEndMs);
             store.upsertFundingEvents(meta.symbol, funding);
+            store.recordSyncRange(meta.symbol, 'funding', h1WarmupStartMs, symEndMs);
           }
 
           if (!skipOi) {
@@ -440,6 +492,7 @@ async function main(): Promise<void> {
             );
             factor2RejectCount += oi4h.factor2RejectCount;
             store.upsertOiRows(oi4h.rows);
+            store.recordSyncRange(meta.symbol, 'oi_4h', startMs, symEndMs);
 
             const oi1h = await client.fetchSingleOpenInterestRange(
               meta.symbol,
@@ -450,6 +503,7 @@ async function main(): Promise<void> {
             );
             factor2RejectCount += oi1h.factor2RejectCount;
             store.upsertOiRows(oi1h.rows);
+            store.recordSyncRange(meta.symbol, 'oi_1h', startMs, symEndMs);
           }
         }
 
@@ -555,6 +609,12 @@ async function main(): Promise<void> {
       }),
     ].join('\n');
 
+    const registerShaAfter = sha256File(registerPath);
+    const gateTrialRegister =
+      registerShaBefore === registerShaAfter && Number.isInteger(register.K) && register.K >= 0
+        ? 'PASS'
+        : 'FAIL';
+
     const writeRes = writeHandoverArtifacts({
       runId,
       payload: {
@@ -569,11 +629,12 @@ async function main(): Promise<void> {
         },
         gates: {
           GATE_OI_PERSISTED: gateOiPersisted,
-          GATE_TRIAL_REGISTER: register.K === 0 ? 'PASS' : 'FAIL',
+          GATE_TRIAL_REGISTER: gateTrialRegister,
         },
         metrics: {
           data_source: dataSource,
           db_path: dbPath,
+          register_path: registerPath,
           elapsed_sec: elapsedSec,
           symbols_total: targetSymbols.length,
           closed_symbols: closedCount,
@@ -606,7 +667,13 @@ async function main(): Promise<void> {
   }
 }
 
-void main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isMainModule =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMainModule) {
+  void main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
