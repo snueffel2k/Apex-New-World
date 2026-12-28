@@ -204,8 +204,9 @@ test('INV-02 assertNeverWidenSl blocks widening and enforces 3*tickSize markPric
 
 test('Zero-Liq leverage, 1-Shot sizing actualRiskUsd after floorToStep, and margin check', () => {
   assert.equal(computeZeroLiqLeverage(2.0), 10);
-  assert.equal(computeZeroLiqLeverage(8.0), 8);
-  assert.equal(computeZeroLiqLeverage(10.0), 6);
+  assert.equal(computeZeroLiqLeverage(6.0), 9);
+  assert.equal(computeZeroLiqLeverage(8.0), 6);
+  assert.equal(computeZeroLiqLeverage(10.0), 5);
   assert.equal(computeZeroLiqLeverage(70.0), 1);
 
   const zkSpec = {

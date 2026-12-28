@@ -118,7 +118,8 @@ export class SqliteStoreV7 {
         cancel_reason TEXT,
         entry_order_type TEXT,
         entry_spread_bps REAL,
-        fill_delay_ms INTEGER
+        fill_delay_ms INTEGER,
+        signal_entry_ts_ms INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
       CREATE INDEX IF NOT EXISTS idx_orders_symbol ON orders(symbol);
@@ -138,6 +139,8 @@ export class SqliteStoreV7 {
         trail_r REAL NOT NULL DEFAULT 1.4,
         activation_r REAL NOT NULL DEFAULT 0.4,
         time_stop_hours INTEGER NOT NULL DEFAULT 140,
+        time_stop_anchor_ms INTEGER,
+        rollover_count INTEGER NOT NULL DEFAULT 0,
         risk_usd REAL NOT NULL CHECK (risk_usd > 0),
         sl_dist_pct REAL NOT NULL CHECK (sl_dist_pct > 0),
         leverage REAL NOT NULL CHECK (leverage >= 1),
@@ -286,9 +289,12 @@ export class SqliteStoreV7 {
     this.ensureColumnExists('orders', 'entry_order_type', 'TEXT');
     this.ensureColumnExists('orders', 'entry_spread_bps', 'REAL');
     this.ensureColumnExists('orders', 'fill_delay_ms', 'INTEGER');
+    this.ensureColumnExists('orders', 'signal_entry_ts_ms', 'INTEGER');
 
     this.ensureColumnExists('positions', 'sleeve', "TEXT NOT NULL DEFAULT 'E1_PURE'");
     this.ensureColumnExists('positions', 'time_stop_hours', 'INTEGER NOT NULL DEFAULT 140');
+    this.ensureColumnExists('positions', 'time_stop_anchor_ms', 'INTEGER');
+    this.ensureColumnExists('positions', 'rollover_count', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumnExists('positions', 'trail_r', 'REAL NOT NULL DEFAULT 1.4');
     this.ensureColumnExists('positions', 'activation_r', 'REAL NOT NULL DEFAULT 0.4');
     this.ensureColumnExists('positions', 'last_active_stop_price', 'REAL');
@@ -549,6 +555,12 @@ export class SqliteStoreV7 {
       typeof order.fillDelayMs === 'number' && Number.isFinite(order.fillDelayMs)
         ? Math.max(0, Math.round(order.fillDelayMs))
         : null;
+    const signalEntryTsMs =
+      typeof order.signalEntryTsMs === 'number' &&
+      Number.isFinite(order.signalEntryTsMs) &&
+      order.signalEntryTsMs > 0
+        ? Math.round(order.signalEntryTsMs)
+        : null;
 
     const stmt = this.db.prepare(`
       INSERT INTO orders (
@@ -557,8 +569,8 @@ export class SqliteStoreV7 {
         trail_r, activation_r, limit_ttl_ms, time_stop_hours,
         risk_usd, sl_dist_pct, mode, bybit_env, status, created_at_ms, updated_at_ms,
         filled_at_ms, fill_price, cancel_reason,
-        entry_order_type, entry_spread_bps, fill_delay_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        entry_order_type, entry_spread_bps, fill_delay_ms, signal_entry_ts_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       order.id,
@@ -589,7 +601,8 @@ export class SqliteStoreV7 {
       order.cancelReason,
       entryOrderType,
       entrySpreadBps,
-      fillDelayMs
+      fillDelayMs,
+      signalEntryTsMs
     );
   }
 
@@ -751,6 +764,11 @@ export class SqliteStoreV7 {
         timeStopHours: params.position.timeStopHours ?? parentOrder?.timeStopHours ?? 140,
         trailR: params.position.trailR ?? parentOrder?.trailR ?? 1.4,
         activationR: params.position.activationR ?? parentOrder?.activationR ?? 0.4,
+        timeStopAnchorMs:
+          params.position.timeStopAnchorMs ??
+          parentOrder?.signalEntryTsMs ??
+          params.position.openedAtMs,
+        rolloverCount: params.position.rolloverCount ?? 0,
         entrySpreadBps: params.position.entrySpreadBps ?? parentOrder?.entrySpreadBps ?? null,
         fillDelayMs: params.position.fillDelayMs ?? computedFillDelayMs,
       };
@@ -813,6 +831,10 @@ export class SqliteStoreV7 {
         row.fill_delay_ms === null || row.fill_delay_ms === undefined
           ? null
           : Number(row.fill_delay_ms),
+      signalEntryTsMs:
+        row.signal_entry_ts_ms === null || row.signal_entry_ts_ms === undefined
+          ? null
+          : Number(row.signal_entry_ts_ms),
     };
   }
 
@@ -922,6 +944,18 @@ export class SqliteStoreV7 {
       position.timeStopHours > 0
         ? position.timeStopHours
         : 140;
+    const timeStopAnchorMs =
+      typeof position.timeStopAnchorMs === 'number' &&
+      Number.isFinite(position.timeStopAnchorMs) &&
+      position.timeStopAnchorMs > 0
+        ? Math.round(position.timeStopAnchorMs)
+        : Math.round(position.openedAtMs);
+    const rolloverCount =
+      typeof position.rolloverCount === 'number' &&
+      Number.isFinite(position.rolloverCount) &&
+      position.rolloverCount >= 0
+        ? Math.floor(position.rolloverCount)
+        : 0;
     const trailR =
       typeof position.trailR === 'number' && Number.isFinite(position.trailR) && position.trailR >= 0
         ? position.trailR
@@ -968,12 +1002,13 @@ export class SqliteStoreV7 {
       INSERT INTO positions (
         id, order_link_id, signal_id, sleeve, symbol, side, qty, entry_price, sl_price,
         trailing_stop_dist, activation_price, trail_r, activation_r, time_stop_hours,
+        time_stop_anchor_ms, rollover_count,
         risk_usd, sl_dist_pct, leverage,
         margin_mode, mode, bybit_env, status, opened_at_ms, closed_at_ms, exit_price,
         realised_pnl_usd, fees_usd, funding_usd, true_r, close_reason,
         hardware_stop_verified, last_active_stop_price, stop_slippage_bps,
         exit_trigger_mark_price, entry_spread_bps, fill_delay_ms, max_intrabar_unrealized_r
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       position.id,
@@ -990,6 +1025,8 @@ export class SqliteStoreV7 {
       trailR,
       activationR,
       timeStopHours,
+      timeStopAnchorMs,
+      rolloverCount,
       position.riskUsd,
       position.slDistPct,
       position.leverage,
@@ -1019,6 +1056,31 @@ export class SqliteStoreV7 {
     this.db
       .prepare('UPDATE positions SET hardware_stop_verified = ? WHERE id = ?')
       .run(verified ? 1 : 0, positionId);
+  }
+
+  /**
+   * [NEW-04] Monotonically extends `time_stop_anchor_ms` for an OPEN position when a matching
+   * same-symbol S4B signal fires, incrementing `rollover_count`.
+   * NEVER mutates `opened_at_ms` (preserves INV_08 accounting window) and NEVER widens `sl_price` (INV_04).
+   */
+  public rolloverPositionTimeStopAnchor(positionId: string, newAnchorMs: number): PositionRecord | null {
+    if (!Number.isFinite(newAnchorMs) || newAnchorMs <= 0) return null;
+    const roundedAnchorMs = Math.round(newAnchorMs);
+    const info = this.db
+      .prepare(
+        `UPDATE positions
+         SET time_stop_anchor_ms = ?,
+             rollover_count = COALESCE(rollover_count, 0) + 1
+         WHERE id = ?
+           AND status = 'OPEN'
+           AND COALESCE(time_stop_anchor_ms, opened_at_ms) < ?`
+      )
+      .run(roundedAnchorMs, positionId, roundedAnchorMs);
+    if (Number(info.changes ?? 0) === 0) return null;
+    const row = this.db
+      .prepare('SELECT * FROM positions WHERE id = ?')
+      .get(positionId) as Record<string, unknown> | undefined;
+    return row ? this.mapPositionRow(row) : null;
   }
 
   public updatePositionSlPrice(positionId: string, newSlPrice: number): void {
@@ -1179,6 +1241,15 @@ export class SqliteStoreV7 {
       row.time_stop_hours !== null && row.time_stop_hours !== undefined
         ? Number(row.time_stop_hours)
         : Number.NaN;
+    const openedAtMs = Number(row.opened_at_ms);
+    const rawAnchorMs =
+      row.time_stop_anchor_ms !== null && row.time_stop_anchor_ms !== undefined
+        ? Number(row.time_stop_anchor_ms)
+        : Number.NaN;
+    const rawRolloverCount =
+      row.rollover_count !== null && row.rollover_count !== undefined
+        ? Number(row.rollover_count)
+        : 0;
     return {
       id: String(row.id),
       orderLinkId: String(row.order_link_id),
@@ -1195,6 +1266,10 @@ export class SqliteStoreV7 {
       activationR: Number.isFinite(rawActivationR) && rawActivationR >= 0 ? rawActivationR : 0.4,
       timeStopHours:
         Number.isFinite(rawTimeStopHours) && rawTimeStopHours > 0 ? rawTimeStopHours : 140,
+      timeStopAnchorMs:
+        Number.isFinite(rawAnchorMs) && rawAnchorMs > 0 ? rawAnchorMs : openedAtMs,
+      rolloverCount:
+        Number.isFinite(rawRolloverCount) && rawRolloverCount >= 0 ? Math.floor(rawRolloverCount) : 0,
       riskUsd: Number(row.risk_usd),
       slDistPct: Number(row.sl_dist_pct),
       leverage: Number(row.leverage),
@@ -1202,7 +1277,7 @@ export class SqliteStoreV7 {
       mode: row.mode as ExecutionMode,
       bybitEnv,
       status: row.status as PositionRecord['status'],
-      openedAtMs: Number(row.opened_at_ms),
+      openedAtMs,
       closedAtMs: row.closed_at_ms === null ? null : Number(row.closed_at_ms),
       exitPrice: row.exit_price === null ? null : Number(row.exit_price),
       realisedPnlUsd: row.realised_pnl_usd === null ? null : Number(row.realised_pnl_usd),

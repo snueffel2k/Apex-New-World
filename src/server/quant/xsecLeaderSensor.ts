@@ -22,7 +22,7 @@ export const S4B_DEFAULT_SHORT_MAX_BREADTH = 0.55;
 export const S4B_DEFAULT_HTF_ST_FACTOR = 2.5;
 export const S4B_DEFAULT_HTF_ST_ATR_PERIOD = 10;
 export const S4B_DEFAULT_MAX_SL_PCT = 4.5;
-export const S4B_DEFAULT_LIMIT_TTL_MS = 120 * 60_000;
+export const S4B_DEFAULT_LIMIT_TTL_MS = 60 * 60_000;
 export const S4B_DEFAULT_TIME_STOP_HOURS = 120;
 export const S4B_DEFAULT_TRAIL_R = 1.6;
 export const S4B_DEFAULT_ACTIVATION_R = 0.6;
@@ -42,6 +42,10 @@ export interface XsecLeaderSensorOptions {
   activationR?: number;
   allowLong?: boolean;
   includeRejected?: boolean;
+  /** M-18: Dynamic PIT-40 universe symbols (defaults to APEX_V7_UNIVERSE). */
+  universeSymbols?: readonly string[];
+  /** M-11: Require absolute negative score (< 0) for SHORT and positive score (> 0) for LONG. Default true. */
+  requireSignedMomentum?: boolean;
 }
 
 export interface XsecLeaderSensorInput {
@@ -109,7 +113,8 @@ function findLastClosedBarIndex(
 
 function resolveAlignedBarOpenTimeMs(
   bars1hBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>,
-  targetBarOpenTimeMs?: number
+  targetBarOpenTimeMs: number | undefined,
+  universeSymbols: readonly string[]
 ): number | null {
   if (targetBarOpenTimeMs !== undefined) {
     return Number.isFinite(targetBarOpenTimeMs) && targetBarOpenTimeMs > 0
@@ -118,8 +123,7 @@ function resolveAlignedBarOpenTimeMs(
   }
 
   const openTimeCounts = new Map<number, number>();
-  for (const rawSym of APEX_V7_UNIVERSE) {
-    const symbol = normalizeBybitSymbol(rawSym);
+  for (const symbol of universeSymbols) {
     const bars1h = bars1hBySymbol.get(symbol);
     if (!bars1h || bars1h.length < 169) continue;
     const latestOpenTime = bars1h[bars1h.length - 1].open_time;
@@ -142,8 +146,9 @@ function resolveAlignedBarOpenTimeMs(
 /**
  * Pure, strictly causal Sleeve 2 (`S4B_XSEC_LEADER_TREND`) daily cross-sectional leader scanner.
  * Evaluates only at `rebalanceUtcHour` (default 00:00 UTC candle close), ranks volatility-adjusted
- * multi-horizon momentum `(0.35*r24 + 0.40*r72 + 0.25*r168) / (ATR14 / close)` across the Top-40
- * universe, gates on causal 4h SuperTrend direction (without 4h ADX gate) and GUARD-2 Rule #2 (`s4bMaxSlPct`).
+ * multi-horizon momentum `(0.35*r24 + 0.40*r72 + 0.25*r168) / (ATR14 / close)` across the active
+ * PIT-40 universe, enforces M-11 absolute directional sign (`score < 0` for SHORT, `score > 0` for LONG),
+ * and gates on causal 4h SuperTrend direction (without 4h ADX gate) and GUARD-2 Rule #2 (`s4bMaxSlPct`).
  */
 export function scanXsecLeaderV7(input: XsecLeaderSensorInput): PureSignalV7[] {
   const opts = input.options ?? {};
@@ -161,12 +166,17 @@ export function scanXsecLeaderV7(input: XsecLeaderSensorInput): PureSignalV7[] {
   const activationR = opts.activationR ?? S4B_DEFAULT_ACTIVATION_R;
   const allowLong = opts.allowLong ?? false;
   const includeRejected = opts.includeRejected ?? true;
+  const requireSignedMomentum = opts.requireSignedMomentum ?? true;
+  const universeSymbols = Array.from(
+    new Set((opts.universeSymbols ?? APEX_V7_UNIVERSE).map(normalizeBybitSymbol))
+  );
 
   if (topN === 0) return [];
 
   const alignedBarOpenMs = resolveAlignedBarOpenTimeMs(
     input.bars1hBySymbol,
-    input.targetBarOpenTimeMs
+    input.targetBarOpenTimeMs,
+    universeSymbols
   );
   if (alignedBarOpenMs === null) return [];
 
@@ -182,8 +192,7 @@ export function scanXsecLeaderV7(input: XsecLeaderSensorInput): PureSignalV7[] {
   const minClosed4hBars = Math.max(14, htfSuperTrendAtrPeriod);
   const scored: ScoredXsecCandidate[] = [];
 
-  for (const rawSym of APEX_V7_UNIVERSE) {
-    const symbol = normalizeBybitSymbol(rawSym);
+  for (const symbol of universeSymbols) {
     const bars1h = input.bars1hBySymbol.get(symbol);
     const bars4h = input.bars4hBySymbol.get(symbol);
     if (!bars1h || bars1h.length < 169 || !bars4h || bars4h.length < minClosed4hBars) {
@@ -308,6 +317,15 @@ export function scanXsecLeaderV7(input: XsecLeaderSensorInput): PureSignalV7[] {
   for (const { item, side } of candidates) {
     const isLong = side === 'LONG';
     const rejectReasons: string[] = [];
+
+    // [M-11] Zero-DoF directional sign invariant: never short positive momentum or long negative momentum
+    if (requireSignedMomentum) {
+      if (!isLong && item.score >= 0) {
+        rejectReasons.push(`S4B_NON_NEGATIVE_SCORE_${item.score.toFixed(2)}`);
+      } else if (isLong && item.score <= 0) {
+        rejectReasons.push(`S4B_NON_POSITIVE_SCORE_${item.score.toFixed(2)}`);
+      }
+    }
 
     const expectedHtf: HtfTrendState = isLong ? 'BULL' : 'BEAR';
     if (item.htfTrend !== expectedHtf) {

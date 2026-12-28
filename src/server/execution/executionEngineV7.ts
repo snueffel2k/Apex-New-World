@@ -1,4 +1,5 @@
 import type {
+  ActiveUniverseDiagnostics,
   BreadthMode,
   BreadthSnapshot,
   BybitEnvironment,
@@ -32,6 +33,13 @@ import {
   isDeltaSpliceContiguous,
 } from '../quant/barSynthesis.ts';
 import { computeCausalBreadthSnapshot, passesBreadthGate } from '../quant/breadthEngine.ts';
+import {
+  buildActiveUniverseDiagnostics,
+  loadPersistedPitUniverseSnapshot,
+  refreshMonthlyLivePit40Universe,
+  type LivePitRefreshResult,
+  type PersistedPitUniverseSnapshot,
+} from '../quant/livePitUniverse.ts';
 import { evaluateMacroStandDown } from '../quant/macroStandDown.ts';
 import { FOUR_HOUR_MS, ONE_HOUR_MS, scanPureSensorV7 } from '../quant/pureSensorV7.ts';
 import { scanXsecLeaderV7 } from '../quant/xsecLeaderSensor.ts';
@@ -45,6 +53,7 @@ import {
   computeZeroLiqLeverage,
   ensureIsolatedMarginFailClosed,
   evaluateAdverseFundingVeto,
+  evaluateDynamicFundingSqueezeVeto,
   evaluateSafe04,
   formatFixedDecimal,
   roundToTick,
@@ -418,16 +427,20 @@ function mergeAndDeduplicateBars(
 }
 
 /**
- * Deterministic Dual-Sleeve Ranker:
- * - `E1_PURE` is always prioritized ahead of `S4B_XSEC` when both fire at `00:00 UTC`.
+ * Deterministic Dual-Sleeve Ranker (`v8.0-LEAN`):
+ * - [M-14] `S4B_XSEC` is prioritized ahead of `E1_PURE` by default (`s4bFirst = true`) at `00:00 UTC`
+ *   (scarcity priority: S4B fires once/24h vs E1 24x/24h).
+ * - Within `S4B_XSEC` (`M-11`): (1) directional score (`-score` for SHORT, `+score` for LONG) desc ->
+ *   (2) 30d dollar volume desc -> (3) symbol asc (never uses `Math.abs` on wrong-sign scores!).
  * - Within `E1_PURE`: (1) breadthAlignedShare desc -> (2) |wt1| depth desc -> (3) 30d dollar volume desc -> (4) symbol asc.
- * - Within `S4B_XSEC`: (1) |xsecScore ?? wt1| desc -> (2) 30d dollar volume desc -> (3) symbol asc.
  */
 export function rankCandidates(
   candidates: readonly PureSignalV7[],
   breadth: BreadthSnapshot,
-  breadthMode: BreadthMode = breadth.mode
+  breadthMode: BreadthMode = breadth.mode,
+  options?: { s4bFirst?: boolean }
 ): RankedCandidate[] {
+  const s4bFirst = options?.s4bFirst ?? true;
   const mapped: RankedCandidate[] = candidates.map((signal) => ({
     signal,
     breadthAlignedShare: passesBreadthGate(breadth, signal.action, breadthMode).alignedShare,
@@ -438,7 +451,13 @@ export function rankCandidates(
     volume30dUsd: signal.volume30dUsd,
   }));
 
-  const sleevePriority = (sig: PureSignalV7): number => (sig.sleeve === 'S4B_XSEC' ? 1 : 0);
+  const sleevePriority = (sig: PureSignalV7): number =>
+    s4bFirst ? (sig.sleeve === 'S4B_XSEC' ? 0 : 1) : sig.sleeve === 'S4B_XSEC' ? 1 : 0;
+
+  const directionalS4bScore = (sig: PureSignalV7): number => {
+    const raw = sig.xsecScore ?? sig.wt1;
+    return sig.action === 'SHORT' ? -raw : raw;
+  };
 
   mapped.sort((a, b) => {
     const prioA = sleevePriority(a.signal);
@@ -446,7 +465,7 @@ export function rankCandidates(
     if (prioA !== prioB) {
       return prioA - prioB;
     }
-    if (prioA === 0) {
+    if ((a.signal.sleeve ?? 'E1_PURE') !== 'S4B_XSEC') {
       if (b.breadthAlignedShare !== a.breadthAlignedShare) {
         return b.breadthAlignedShare - a.breadthAlignedShare;
       }
@@ -458,10 +477,10 @@ export function rankCandidates(
       }
       return a.signal.symbol.localeCompare(b.signal.symbol);
     }
-    const absScoreA = Math.abs(a.signal.xsecScore ?? a.signal.wt1);
-    const absScoreB = Math.abs(b.signal.xsecScore ?? b.signal.wt1);
-    if (absScoreB !== absScoreA) {
-      return absScoreB - absScoreA;
+    const dirScoreA = directionalS4bScore(a.signal);
+    const dirScoreB = directionalS4bScore(b.signal);
+    if (dirScoreB !== dirScoreA) {
+      return dirScoreB - dirScoreA;
     }
     if (b.volume30dUsd !== a.volume30dUsd) {
       return b.volume30dUsd - a.volume30dUsd;
@@ -814,6 +833,8 @@ export class ExecutionEngineV7 {
   private readonly pitRankAlertLastSentByEnv = new Map<string, number>();
   private readonly pitDailyTurnoverPrewarm = new Map<string, Map<number, number>>();
   private pitDailyPrewarmTargetDayOpenMs: number | null = null;
+  private cachedPitUniverse: PersistedPitUniverseSnapshot | null = null;
+  private cachedPitUniverseEnv: BybitEnvironment | null = null;
   private lastPhantomPruneAtMs = 0;
   private lastHistoricalPruneAtMs = 0;
 
@@ -842,6 +863,87 @@ export class ExecutionEngineV7 {
     this.onExchangeWrite = cb;
   }
 
+  private getLoadedPitUniverseSnapshot(bybitEnv: BybitEnvironment): PersistedPitUniverseSnapshot | null {
+    if (this.cachedPitUniverse && this.cachedPitUniverseEnv === bybitEnv) {
+      return this.cachedPitUniverse;
+    }
+    const loaded = loadPersistedPitUniverseSnapshot(this.store, bybitEnv);
+    this.cachedPitUniverse = loaded;
+    this.cachedPitUniverseEnv = bybitEnv;
+    return loaded;
+  }
+
+  /**
+   * [M-18] Resolves the currently active Top-40 universe symbols:
+   * - When `pitUniverseRotationEnabled` is true (v8.0-LEAN default) and a valid persisted monthly
+   *   PIT-40 snapshot (`>= 36` symbols) exists for `config.bybitEnvironment`, returns those symbols.
+   * - Otherwise fails safe to the baseline `APEX_V7_UNIVERSE`.
+   */
+  public getActiveUniverseSymbols(config = this.getConfig()): string[] {
+    if (config.pitUniverseRotationEnabled !== false) {
+      const snap = this.getLoadedPitUniverseSnapshot(config.bybitEnvironment);
+      if (snap && snap.symbols.length >= MIN_PIT_RANK_QUORUM) {
+        return [...snap.symbols];
+      }
+    }
+    return [...APEX_V7_UNIVERSE];
+  }
+
+  public getActiveUniverseDiagnostics(config = this.getConfig()): ActiveUniverseDiagnostics {
+    const pitEnabled = config.pitUniverseRotationEnabled !== false;
+    const snap = pitEnabled ? this.getLoadedPitUniverseSnapshot(config.bybitEnvironment) : null;
+    return buildActiveUniverseDiagnostics(pitEnabled, snap);
+  }
+
+  /**
+   * [M-18] Triggers a causal monthly PIT-40 universe refresh against Bybit V5 public endpoints.
+   * Idempotent within a UTC calendar month unless `force: true`. Fail-closed on quorum `< 36/40`.
+   */
+  public async refreshMonthlyPitUniverse(
+    nowMs = Date.now(),
+    options?: { force?: boolean; concurrency?: number }
+  ): Promise<LivePitRefreshResult> {
+    const config = this.getConfig();
+    if (config.pitUniverseRotationEnabled === false) {
+      return {
+        refreshed: false,
+        snapshot: null,
+        fallbackReason: 'PIT_UNIVERSE_ROTATION_DISABLED',
+      };
+    }
+
+    const res = await refreshMonthlyLivePit40Universe({
+      client: this.client,
+      store: this.store,
+      bybitEnvironment: config.bybitEnvironment,
+      nowMs,
+      force: options?.force,
+      concurrency: options?.concurrency ?? 6,
+    });
+
+    if (res.snapshot) {
+      this.cachedPitUniverse = res.snapshot;
+      this.cachedPitUniverseEnv = config.bybitEnvironment;
+    }
+
+    if (res.refreshed && res.snapshot) {
+      // Invalidate E1 30d turnover prewarm so newly added symbols are ranked cleanly
+      this.pitDailyTurnoverPrewarm.clear();
+      this.pitDailyPrewarmTargetDayOpenMs = null;
+
+      if (res.snapshot.added.length > 0 || res.snapshot.removed.length > 0) {
+        this.onAlert?.({
+          title: `Apex v8.0 PIT-40 Rotation (${res.snapshot.monthKey} · ${config.bybitEnvironment})`,
+          message: `Monthly PIT-40 updated (${res.snapshot.symbols.length} coins). +Added (${res.snapshot.added.length}): ${res.snapshot.added.join(', ') || 'none'} | -Removed (${res.snapshot.removed.length}): ${res.snapshot.removed.join(', ') || 'none'}`,
+          priority: 'default',
+          tags: ['arrows_counterclockwise'],
+        });
+      }
+    }
+
+    return res;
+  }
+
   private notifyPitRankFailClosed(env: BybitEnvironment, nowMs: number, message: string): void {
     const lastMs = this.pitRankAlertLastSentByEnv.get(env) ?? -Infinity;
     if (nowMs - lastMs < PIT_RANK_ALERT_COOLDOWN_MS) return;
@@ -856,7 +958,7 @@ export class ExecutionEngineV7 {
 
   /**
    * Off-peak (e.g. 23:55 UTC) pre-warm caching the 29 closed 1D USDT turnovers for the
-   * upcoming UTC day (`todayUtcOpenMs + 1d`), keeping strict 30d Zero-Drift parity with `v7.2`.
+   * upcoming UTC day (`todayUtcOpenMs + 1d`), keeping strict 30d Zero-Drift parity across the active PIT-40 universe.
    */
   public async prewarmPitRankDailyTurnovers(
     nowMs = Date.now(),
@@ -865,7 +967,7 @@ export class ExecutionEngineV7 {
     const currentDayOpenMs = Math.floor(nowMs / ONE_DAY_MS) * ONE_DAY_MS;
     const targetDayOpenMs = currentDayOpenMs + ONE_DAY_MS;
     const windowStartOpenMs = targetDayOpenMs - PIT_RANK_LOOKBACK_DAYS * ONE_DAY_MS;
-    const fullUniverse = APEX_V7_UNIVERSE.map(normalizeBybitSymbol);
+    const fullUniverse = this.getActiveUniverseSymbols().map(normalizeBybitSymbol);
     const nextCache = new Map<string, Map<number, number>>();
 
     await mapWithConcurrency(fullUniverse, Math.max(1, concurrency), async (symbol) => {
@@ -908,12 +1010,12 @@ export class ExecutionEngineV7 {
     expectedLastClosed1dOpenMs: number,
     windowStartOpenMs: number,
     nowMs: number,
-    kvKey: string
+    kvKey: string,
+    fullUniverse: readonly string[]
   ): { ranks: Map<string, number>; validCount: number } | null {
     if (this.pitDailyPrewarmTargetDayOpenMs !== todayUtcOpenMs) {
       return null;
     }
-    const fullUniverse = APEX_V7_UNIVERSE.map(normalizeBybitSymbol);
     const scored: Array<{ symbol: string; medianDailyTurnoverUsd: number }> = [];
 
     for (const symbol of fullUniverse) {
@@ -985,13 +1087,14 @@ export class ExecutionEngineV7 {
   }
 
   /**
-   * Resolves the causal 30d median daily USDT-turnover ranking over the full 40-coin
-   * `APEX_V7_UNIVERSE`, scoped per `bybitEnvironment` in SQLite `kv` (`INV_09`).
+   * Resolves the causal 30d median daily USDT-turnover ranking over the active 40-coin
+   * universe, scoped per `bybitEnvironment` in SQLite `kv` (`INV_09`).
    * Returns `null` on quorum failure (`validCount < 36`) or API outage (caller must fail closed).
    */
   public async resolveLivePitRankMap(params: {
     nowMs: number;
     bybitEnvironment: BybitEnvironment;
+    universeSymbols?: readonly string[];
     concurrency?: number;
     klineRollRetryDelayMs?: number;
   }): Promise<{ ranks: Map<string, number> | null; reason: string | null; fromCache: boolean; validCount: number }> {
@@ -1000,6 +1103,10 @@ export class ExecutionEngineV7 {
     const expectedLastClosed1dOpenMs = todayUtcOpenMs - ONE_DAY_MS;
     const windowStartOpenMs = todayUtcOpenMs - PIT_RANK_LOOKBACK_DAYS * ONE_DAY_MS;
     const kvKey = `${PIT_RANK_KV_PREFIX}${bybitEnvironment}`;
+    const fullUniverse = (params.universeSymbols ?? this.getActiveUniverseSymbols()).map(
+      normalizeBybitSymbol
+    );
+    const fullUniverseSet = new Set(fullUniverse);
 
     const cached = this.store.getKv<PitRankSnapshotKv>(kvKey);
     if (
@@ -1012,12 +1119,16 @@ export class ExecutionEngineV7 {
       typeof cached.ranks === 'object'
     ) {
       const hydrated = new Map<string, number>();
+      let matchedActiveCount = 0;
       for (const [sym, rawRank] of Object.entries(cached.ranks)) {
         if (typeof rawRank === 'number' && Number.isFinite(rawRank) && rawRank >= 1) {
-          hydrated.set(normalizeBybitSymbol(sym), Math.floor(rawRank));
+          const normSym = normalizeBybitSymbol(sym);
+          hydrated.set(normSym, Math.floor(rawRank));
+          if (fullUniverseSet.has(normSym)) matchedActiveCount++;
         }
       }
-      if (hydrated.size >= MIN_PIT_RANK_QUORUM) {
+      // Require cached daily ranks to cover >= quorum of the CURRENT active universe (prevents stale cache after monthly PIT rotation)
+      if (hydrated.size >= MIN_PIT_RANK_QUORUM && matchedActiveCount >= Math.min(MIN_PIT_RANK_QUORUM, fullUniverse.length)) {
         return { ranks: hydrated, reason: null, fromCache: true, validCount: hydrated.size };
       }
     }
@@ -1028,13 +1139,13 @@ export class ExecutionEngineV7 {
       expectedLastClosed1dOpenMs,
       windowStartOpenMs,
       nowMs,
-      kvKey
+      kvKey,
+      fullUniverse
     );
     if (prewarmed) {
       return { ranks: prewarmed.ranks, reason: null, fromCache: true, validCount: prewarmed.validCount };
     }
 
-    const fullUniverse = APEX_V7_UNIVERSE.map(normalizeBybitSymbol);
     const concurrency = Math.max(1, params.concurrency ?? 8);
     const retryDelayMs = Math.max(0, params.klineRollRetryDelayMs ?? 1_000);
     const barsBySymbol = new Map<string, OhlcvBar[]>();
@@ -1411,7 +1522,21 @@ export class ExecutionEngineV7 {
     const config = this.getConfig();
     const envScope: BybitEnvironment | undefined =
       config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
-    const symbols = (options.symbols ?? APEX_V7_UNIVERSE).map(normalizeBybitSymbol);
+    const activeUniverse = this.getActiveUniverseSymbols(config).map(normalizeBybitSymbol);
+    const symbols = (options.symbols ?? activeUniverse).map(normalizeBybitSymbol);
+    const breadthUniverse =
+      options.symbols && options.symbols.length >= 32 ? symbols : activeUniverse;
+    const fetchSymbolSet = new Set<string>(symbols);
+    // [M-18] Keep 1h kline caches hydrated for rotated-out open positions / pending orders so draining & BAR_1H_MARK never stall
+    if (!options.bars1hBySymbol) {
+      for (const p of this.store.getOpenPositions(config.executionMode, envScope)) {
+        fetchSymbolSet.add(normalizeBybitSymbol(p.symbol));
+      }
+      for (const o of this.store.getPendingOrders(config.executionMode, envScope)) {
+        fetchSymbolSet.add(normalizeBybitSymbol(o.symbol));
+      }
+    }
+    const fetchSymbols = Array.from(fetchSymbolSet);
     const concurrency = Math.max(1, options.concurrency ?? 8);
     const executeEntries = options.executeEntries ?? true;
     // Strictly 20m (< 60m) by default so prior-hour blocked signals NEVER zombie-fire an hour late!
@@ -1425,7 +1550,7 @@ export class ExecutionEngineV7 {
 
     // OPT-02: Fetch/refresh 1h bars first, then synthesize 4h bars locally ONLY when >= 1,200
     // strictly contiguous 1h bars are aligned (else fail-closed fallback to REST 240).
-    await mapWithConcurrency(symbols, concurrency, async (symbol) => {
+    await mapWithConcurrency(fetchSymbols, concurrency, async (symbol) => {
       try {
         const closed1h = options.bars1hBySymbol?.get(symbol)
           ? filterClosedBars(options.bars1hBySymbol.get(symbol)!, ONE_HOUR_MS, nowMs)
@@ -1527,18 +1652,20 @@ export class ExecutionEngineV7 {
       }
     }
 
-    const alignedCount = Array.from(bars1hBySymbol.values()).filter(
-      (b) => b.length > 0 && b[b.length - 1].open_time === expectedClosed1hOpenMs
-    ).length;
+    const alignedCount = symbols.filter((sym) => {
+      const b = bars1hBySymbol.get(sym);
+      return b !== undefined && b.length > 0 && b[b.length - 1].open_time === expectedClosed1hOpenMs;
+    }).length;
     const targetBarOpenTimeMs =
-      !options.bars1hBySymbol && alignedCount >= Math.min(32, bars1hBySymbol.size)
+      !options.bars1hBySymbol && alignedCount >= Math.min(32, symbols.length)
         ? expectedClosed1hOpenMs
         : undefined;
 
     const breadth = computeCausalBreadthSnapshot(
       bars1hBySymbol,
       targetBarOpenTimeMs,
-      config.breadthMode
+      config.breadthMode,
+      breadthUniverse
     );
     this.store.saveBreadthSnapshot(breadth);
 
@@ -1565,6 +1692,7 @@ export class ExecutionEngineV7 {
         const liveRank = await this.resolveLivePitRankMap({
           nowMs,
           bybitEnvironment: config.bybitEnvironment,
+          universeSymbols: breadthUniverse,
           concurrency,
           klineRollRetryDelayMs: retryDelayMs,
         });
@@ -1632,6 +1760,8 @@ export class ExecutionEngineV7 {
           activationR: config.s4bActivationR,
           allowLong: config.s4bAllowLong ?? false,
           includeRejected: true,
+          universeSymbols: breadthUniverse,
+          requireSignedMomentum: true,
         },
       });
       for (const sig of s4bSignals) {
@@ -1686,13 +1816,18 @@ export class ExecutionEngineV7 {
     const eligibleAfterFunding: PureSignalV7[] = [];
     const executionBlocked: Array<{ signal: PureSignalV7; reason: string }> = [];
     const prefetchedBboBySymbol = new Map<string, BybitTickerBbo>();
-    const needsE1FundingBatch = breadthEligible.some(
-      (sig) =>
-        (sig.sleeve ?? 'E1_PURE') === 'E1_PURE' &&
+    const dynamicSqueezeEnabled = config.dynamicFundingSqueezeVetoEnabled ?? true;
+    const needsFundingBatch = breadthEligible.some((sig) => {
+      const sigSleeve: SleeveId = sig.sleeve ?? 'E1_PURE';
+      const needsE1 =
+        sigSleeve === 'E1_PURE' &&
         config.e1AdverseFundingVetoBps > 0 &&
-        options.fundingRateBySymbol?.get(sig.symbol) === undefined
-    );
-    if (needsE1FundingBatch && typeof this.client.getAllTickersBbo === 'function') {
+        options.fundingRateBySymbol?.get(sig.symbol) === undefined;
+      const needsDynamic =
+        dynamicSqueezeEnabled && options.fundingRateBySymbol?.get(sig.symbol) === undefined;
+      return needsE1 || needsDynamic;
+    });
+    if (needsFundingBatch && typeof this.client.getAllTickersBbo === 'function') {
       try {
         const batch = await this.client.getAllTickersBbo();
         for (const [sym, bbo] of batch) {
@@ -1703,26 +1838,27 @@ export class ExecutionEngineV7 {
       }
     }
 
-    // GUARD-2 Rule #1: E1 Crowded-Funding Veto (NEVER applied to S4B_XSEC!)
+    // [NEW-02 / M-15] <= 120m Dynamic Funding Squeeze Veto (BOTH sleeves: E1 + S4B)
+    // followed by GUARD-2 Rule #1: E1 Crowded-Funding Veto (STRICTLY E1_PURE only!)
     for (const sig of breadthEligible) {
       const sigSleeve: SleeveId = sig.sleeve ?? 'E1_PURE';
-      if (sigSleeve === 'E1_PURE' && config.e1AdverseFundingVetoBps > 0) {
+      const normSym = normalizeBybitSymbol(sig.symbol);
+      const runE1Guard2 = sigSleeve === 'E1_PURE' && config.e1AdverseFundingVetoBps > 0;
+      if (dynamicSqueezeEnabled || runE1Guard2) {
         let fundingRateDecimal = options.fundingRateBySymbol?.get(sig.symbol);
-        let bboForFunding: BybitTickerBbo | null =
-          prefetchedBboBySymbol.get(normalizeBybitSymbol(sig.symbol)) ?? null;
+        let bboForFunding: BybitTickerBbo | null = prefetchedBboBySymbol.get(normSym) ?? null;
         if (fundingRateDecimal === undefined) {
           const bbo = bboForFunding ?? (await this.client.getTickerBbo(sig.symbol).catch(() => null));
           if (bbo) {
             bboForFunding = bbo;
-            prefetchedBboBySymbol.set(normalizeBybitSymbol(sig.symbol), bbo);
+            prefetchedBboBySymbol.set(normSym, bbo);
             fundingRateDecimal = bbo.fundingRate;
-          } else {
+          } else if (runE1Guard2) {
             warnings.push(
               `GUARD-2 funding BBO unavailable for ${sig.symbol}; adverse funding veto could not evaluate`
             );
           }
         }
-        const normSym = normalizeBybitSymbol(sig.symbol);
         const specIntervalMin =
           options.instrumentOverrides?.get(normSym)?.fundingIntervalMin ??
           this.instrumentCache.get(normSym)?.fundingIntervalMin;
@@ -1731,40 +1867,73 @@ export class ExecutionEngineV7 {
             ? bboForFunding.fundingIntervalHour * 60
             : (specIntervalMin ?? 480);
 
-        const veto = evaluateAdverseFundingVeto({
-          side: sig.action,
-          fundingRateDecimal,
-          thresholdBps: config.e1AdverseFundingVetoBps,
-          fundingIntervalMin,
-        });
-        if (veto.fundingRateBps !== null) {
-          sig.fundingRateBps = veto.fundingRateBps;
-        }
-        if (veto.blocked && veto.reason) {
-          sig.passesE1Pure = false;
-          if (!sig.rejectReasons.includes(veto.reason)) {
-            sig.rejectReasons.push(veto.reason);
-          }
-          this.store.upsertSignal(sig, nowMs);
-          executionBlocked.push({ signal: sig, reason: veto.reason });
-          outcomes.push({
-            signalId: sig.id,
-            sleeve: 'E1_PURE',
-            symbol: sig.symbol,
-            action: sig.action,
-            placed: false,
-            reason: veto.reason,
+        if (dynamicSqueezeEnabled) {
+          const squeezeVeto = evaluateDynamicFundingSqueezeVeto({
+            side: sig.action,
+            fundingRateDecimal,
+            fundingIntervalMin,
+            enabled: true,
           });
-          continue;
+          if (squeezeVeto.blocked && squeezeVeto.reason) {
+            if (squeezeVeto.fundingRateBps !== null) {
+              sig.fundingRateBps = squeezeVeto.fundingRateBps;
+            }
+            sig.passesE1Pure = false;
+            if (!sig.rejectReasons.includes(squeezeVeto.reason)) {
+              sig.rejectReasons.push(squeezeVeto.reason);
+            }
+            this.store.upsertSignal(sig, nowMs);
+            executionBlocked.push({ signal: sig, reason: squeezeVeto.reason });
+            outcomes.push({
+              signalId: sig.id,
+              sleeve: sigSleeve,
+              symbol: sig.symbol,
+              action: sig.action,
+              placed: false,
+              reason: squeezeVeto.reason,
+            });
+            continue;
+          }
         }
-        if (veto.fundingRateBps !== null) {
-          this.store.upsertSignal(sig, nowMs);
+
+        if (runE1Guard2) {
+          const veto = evaluateAdverseFundingVeto({
+            side: sig.action,
+            fundingRateDecimal,
+            thresholdBps: config.e1AdverseFundingVetoBps,
+            fundingIntervalMin,
+          });
+          if (veto.fundingRateBps !== null) {
+            sig.fundingRateBps = veto.fundingRateBps;
+          }
+          if (veto.blocked && veto.reason) {
+            sig.passesE1Pure = false;
+            if (!sig.rejectReasons.includes(veto.reason)) {
+              sig.rejectReasons.push(veto.reason);
+            }
+            this.store.upsertSignal(sig, nowMs);
+            executionBlocked.push({ signal: sig, reason: veto.reason });
+            outcomes.push({
+              signalId: sig.id,
+              sleeve: 'E1_PURE',
+              symbol: sig.symbol,
+              action: sig.action,
+              placed: false,
+              reason: veto.reason,
+            });
+            continue;
+          }
+          if (veto.fundingRateBps !== null) {
+            this.store.upsertSignal(sig, nowMs);
+          }
         }
       }
       eligibleAfterFunding.push(sig);
     }
 
-    const rankedCandidates = rankCandidates(eligibleAfterFunding, breadth, config.breadthMode);
+    const rankedCandidates = rankCandidates(eligibleAfterFunding, breadth, config.breadthMode, {
+      s4bFirst: config.s4bPriorityAt00Utc ?? true,
+    });
 
     const finalize = (): ScanCycleResult => {
       this.updateCounterfactualAttribution({
@@ -1981,6 +2150,38 @@ export class ExecutionEngineV7 {
 
       const openPositions = this.store.getOpenPositions(config.executionMode, envScope);
       const pendingOrders = this.store.getPendingOrders(config.executionMode, envScope);
+
+      // [NEW-04] S4B Same-Symbol Rollover: if an OPEN S4B_XSEC position already exists on the exact
+      // same symbol & direction, monotonically extend its timeStopAnchorMs to sig.entryTsMs without
+      // widening SL (INV_04), mutating openedAtMs (INV_08), placing a duplicate order (INV_03),
+      // or recording a false missed-fill phantom.
+      if (sleeve === 'S4B_XSEC' && (config.s4bRolloverEnabled ?? true)) {
+        const normSigSym = normalizeBybitSymbol(sig.symbol);
+        const matchingOpenS4b = openPositions.find(
+          (p) =>
+            normalizeBybitSymbol(p.symbol) === normSigSym &&
+            (p.sleeve ?? 'E1_PURE') === 'S4B_XSEC' &&
+            p.side === sig.action
+        );
+        if (matchingOpenS4b) {
+          const rolled = this.store.rolloverPositionTimeStopAnchor(
+            matchingOpenS4b.id,
+            sig.entryTsMs
+          );
+          outcomes.push({
+            signalId: sig.id,
+            sleeve,
+            symbol: sig.symbol,
+            action: sig.action,
+            placed: false,
+            reason: rolled
+              ? `S4B_ROLLOVER_EXTENDED: extended timeStopAnchorMs for ${matchingOpenS4b.id} to ${sig.entryTsMs} (rollover #${rolled.rolloverCount ?? 1}, SL unchanged)`
+              : `S4B_ROLLOVER_ALREADY_CURRENT: ${matchingOpenS4b.id} anchor already >= ${sig.entryTsMs}`,
+          });
+          continue;
+        }
+      }
+
       const slotCheck = checkDualSleevePortfolioSlots({
         openPositions,
         pendingOrders,
@@ -2824,6 +3025,7 @@ export class ExecutionEngineV7 {
         cancelReason: null,
         entryOrderType: orderStyle,
         entrySpreadBps,
+        signalEntryTsMs: signal.entryTsMs,
       };
 
       this.store.insertOrderAndClearIntent(order);

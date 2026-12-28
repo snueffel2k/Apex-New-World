@@ -46,7 +46,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   s4bMaxSlots: 2,
   s4bMaxSameDir: 2,
   limitTtlMs: 45 * 60_000,
-  s4bLimitTtlMs: 120 * 60_000,
+  s4bLimitTtlMs: 60 * 60_000,
   timeStopHours: 140,
   s4bTimeStopHours: 120,
   trailR: 1.4,
@@ -67,6 +67,10 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   shadowEquityUsd: 10_000,
   bybitTestnet: true,
   bybitEnvironment: 'TESTNET',
+  s4bRolloverEnabled: true,
+  dynamicFundingSqueezeVetoEnabled: true,
+  pitUniverseRotationEnabled: true,
+  s4bPriorityAt00Utc: true,
 };
 
 export function clampRiskPct(riskPct: number, maxRiskPct = DEFAULT_RUNTIME_CONFIG.maxRiskPct): number {
@@ -109,6 +113,11 @@ export function clampE1MaxPitRank(val: number): number {
 export function clampHourlyScanDelaySec(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_RUNTIME_CONFIG.hourlyScanDelaySec;
   return Math.max(5, Math.min(300, Math.floor(val)));
+}
+
+export function clampS4bLimitTtlMs(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) return DEFAULT_RUNTIME_CONFIG.s4bLimitTtlMs;
+  return Math.max(15 * 60_000, Math.min(240 * 60_000, Math.floor(val)));
 }
 
 export function normalizeCppiMode(val: unknown): CppiMode {
@@ -190,6 +199,10 @@ export function mergeRuntimeConfigOverrides(
       typeof saved.s4bRiskPct === 'number'
         ? clampRiskPct(saved.s4bRiskPct, base.maxRiskPct)
         : base.s4bRiskPct,
+    s4bLimitTtlMs:
+      typeof saved.s4bLimitTtlMs === 'number'
+        ? clampS4bLimitTtlMs(saved.s4bLimitTtlMs)
+        : base.s4bLimitTtlMs,
     inverseVolEnabled:
       typeof saved.inverseVolEnabled === 'boolean'
         ? saved.inverseVolEnabled
@@ -211,6 +224,22 @@ export function mergeRuntimeConfigOverrides(
       typeof saved.htfAdxThreshold === 'number'
         ? clampHtfAdxThreshold(saved.htfAdxThreshold)
         : base.htfAdxThreshold,
+    s4bRolloverEnabled:
+      typeof saved.s4bRolloverEnabled === 'boolean'
+        ? saved.s4bRolloverEnabled
+        : base.s4bRolloverEnabled,
+    dynamicFundingSqueezeVetoEnabled:
+      typeof saved.dynamicFundingSqueezeVetoEnabled === 'boolean'
+        ? saved.dynamicFundingSqueezeVetoEnabled
+        : base.dynamicFundingSqueezeVetoEnabled,
+    pitUniverseRotationEnabled:
+      typeof saved.pitUniverseRotationEnabled === 'boolean'
+        ? saved.pitUniverseRotationEnabled
+        : base.pitUniverseRotationEnabled,
+    s4bPriorityAt00Utc:
+      typeof saved.s4bPriorityAt00Utc === 'boolean'
+        ? saved.s4bPriorityAt00Utc
+        : base.s4bPriorityAt00Utc,
   };
 }
 
@@ -302,6 +331,11 @@ export function loadRuntimeConfigFromEnv(
   const s4bRebalanceUtcHour = clampS4bRebalanceUtcHour(
     parseNumberEnv(env.S4B_REBALANCE_UTC_HOUR, DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour)
   );
+  const s4bLimitTtlMin = parseNumberEnv(
+    env.S4B_LIMIT_TTL_MIN,
+    DEFAULT_RUNTIME_CONFIG.s4bLimitTtlMs / 60_000
+  );
+  const s4bLimitTtlMs = clampS4bLimitTtlMs(s4bLimitTtlMin * 60_000);
   const inverseVolEnabled = parseBooleanEnv(
     env.INVERSE_VOL_ENABLED,
     DEFAULT_RUNTIME_CONFIG.inverseVolEnabled
@@ -312,6 +346,22 @@ export function loadRuntimeConfigFromEnv(
   );
   const s4bMaxSlPct = clampS4bMaxSlPct(
     parseNumberEnv(env.S4B_MAX_SL_PCT, DEFAULT_RUNTIME_CONFIG.s4bMaxSlPct)
+  );
+  const s4bRolloverEnabled = parseBooleanEnv(
+    env.S4B_ROLLOVER_ENABLED,
+    DEFAULT_RUNTIME_CONFIG.s4bRolloverEnabled ?? true
+  );
+  const dynamicFundingSqueezeVetoEnabled = parseBooleanEnv(
+    env.DYNAMIC_FUNDING_SQUEEZE_VETO_ENABLED,
+    DEFAULT_RUNTIME_CONFIG.dynamicFundingSqueezeVetoEnabled ?? true
+  );
+  const pitUniverseRotationEnabled = parseBooleanEnv(
+    env.PIT_UNIVERSE_ROTATION_ENABLED,
+    DEFAULT_RUNTIME_CONFIG.pitUniverseRotationEnabled ?? true
+  );
+  const s4bPriorityAt00Utc = parseBooleanEnv(
+    env.S4B_PRIORITY_AT_00_UTC,
+    DEFAULT_RUNTIME_CONFIG.s4bPriorityAt00Utc ?? true
   );
 
   const shadowEquityUsd = Math.max(
@@ -350,6 +400,7 @@ export function loadRuntimeConfigFromEnv(
     s4bAllowLong,
     e1MaxPitRank,
     s4bRebalanceUtcHour,
+    s4bLimitTtlMs,
     inverseVolEnabled,
     cppiMode,
     e1AdverseFundingVetoBps,
@@ -362,5 +413,9 @@ export function loadRuntimeConfigFromEnv(
     hourlyScanDelaySec,
     bybitTestnet,
     bybitEnvironment,
+    s4bRolloverEnabled,
+    dynamicFundingSqueezeVetoEnabled,
+    pitUniverseRotationEnabled,
+    s4bPriorityAt00Utc,
   };
 }

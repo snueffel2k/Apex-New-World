@@ -1,8 +1,8 @@
 {
   "schema_version": "2.0.0",
   "schemaVersion": 2,
-  "K": 2,
-  "updated_at": "2026-12-23T19:14:49.370Z",
+  "K": 7,
+  "updated_at": "2026-12-27T21:45:00.000Z",
   "baseline_ref": "artifacts/trial_register.json",
   "k_eff_accounting": {
     "k_eff_legacy_v71_estimate": [
@@ -2035,6 +2035,237 @@
         "recorded_at_iso": "2026-12-23T19:14:49.370Z"
       },
       "diagnostics": null
+    },
+    {
+      "trial_id": "K3_V80_LEAN_B0_HARDENED_PIT40",
+      "k_index": 3,
+      "phase": "PHASE_C_LOCKBOX_V80",
+      "sleeve": "PORTFOLIO_DUAL_SLEEVE",
+      "created_at": "2026-12-27T21:20:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "pitUniverseRotationEnabled": true,
+        "s4bLimitTtlMs": 3600000,
+        "s4bRolloverEnabled": true,
+        "timeStopAnchoredToSignal": true,
+        "dynamicFundingSqueezeVetoEnabled": true,
+        "s4bRequireSignedMomentum": true,
+        "s4bPriorityAt00Utc": true,
+        "zeroLiqLeverageNumerator": 55
+      },
+      "hypothesis": "Zero-DoF v8.0-LEAN package combining live monthly causal PIT-40 rotation (M-18), B0_HARDENED execution mechanics (OPT-03 signal-anchored Time-Stop, NEW-03 S4B 60m TTL, NEW-04 S4B Same-Symbol Rollover, NEW-02/M-15 <=120m dynamic funding squeeze veto), M-11 negative-score sign invariant, M-14 00:00 UTC S4B scarcity priority, and M-20 55/SL MMR leverage cap passes all 5/5 canonical gates across 48M PIT, untouched Era 1 OOS (2022-2024), and Era 0 Binance 2021 without kill-switch or lot degradation.",
+      "status": "PROMOTED_V80_LEAN",
+      "holdout_unlocked": true,
+      "metrics": {
+        "source": "09_PHASE_C_LOCKBOX_AND_HYPERLIQUID_DECISION_REPORT.md",
+        "pit48m_2000_c1": {
+          "final_eq_usd": 4165,
+          "net_portfolio_r": 158.68,
+          "avg_net_portfolio_r": 0.1445,
+          "n_trades": 1098,
+          "pf": 1.29,
+          "sharpe_daily": 1.275,
+          "hac_t": 2.334,
+          "max_dd_pct": 11.75,
+          "g5_prob_dd25_pct": 0.32,
+          "max_hold_days": 9.0,
+          "gates_passed": 5,
+          "gates_total": 5
+        },
+        "pit48m_2000_c2": {
+          "final_eq_usd": 3170,
+          "net_portfolio_r": 103.93,
+          "pf": 1.179,
+          "sharpe_daily": 0.83,
+          "max_dd_pct": 13.1
+        },
+        "pit48m_2000_realistic": {
+          "final_eq_usd": 5097,
+          "net_portfolio_r": 199.28,
+          "pf": 1.381,
+          "sharpe_daily": 1.602,
+          "hac_t": 2.941,
+          "winner_miss_sharpe": 0.937,
+          "max_dd_pct": 10.99
+        },
+        "pit48m_700_b0_c1": {
+          "final_eq_usd": 1412,
+          "net_portfolio_r": 152.1,
+          "max_dd_pct": 11.8,
+          "lot_drop_pct": 0.1,
+          "gates_passed": 5
+        },
+        "pit48m_560_dd_stress_b0_c1": {
+          "final_eq_usd": 1118,
+          "net_portfolio_r": 150.0,
+          "max_dd_pct": 11.8,
+          "lot_drop_pct": 0.2,
+          "gates_passed": 5
+        },
+        "era1_oos_2000_b0": {
+          "c1_net_r": 54.2,
+          "c1_pf": 1.2,
+          "c2_net_r": 25.9,
+          "realistic_net_r": 75.4
+        },
+        "era0_binance_2021_2000_c1": {
+          "net_portfolio_r": 21.84,
+          "max_dd_pct": 12.61,
+          "h1_2021_s4b_r": -0.98,
+          "kill_switch": false
+        },
+        "official_4m_fullStackReplay_parity": {
+          "window": "2025-01..2025-05",
+          "final_eq_usd": 2075.01,
+          "net_r": 8.77,
+          "pf": 1.199,
+          "n_trades": 88,
+          "oracle_violations": 0,
+          "wallet_db_drift_usd": 0.0003
+        }
+      },
+      "dsr": 0.905,
+      "diagnostics": {
+        "static_fixed40_v72_c1_net_r": 60.03,
+        "static_fixed40_v72_c1_gates": 1,
+        "pit40_v72_c1_net_r": 143.72,
+        "pit40_v72_c1_gates": 5,
+        "s4b_funding_contribution_48m_r": -0.34
+      }
+    },
+    {
+      "trial_id": "K4_V80_B1_GEOM_S4C_E1_25ATR",
+      "k_index": 4,
+      "phase": "PHASE_C_LOCKBOX_V80",
+      "sleeve": "PORTFOLIO_DUAL_SLEEVE",
+      "created_at": "2026-12-27T21:20:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "e1SlMode": "2.5_ATR_1H",
+        "s4cSlMode": "1.0_ATR_1D_CLAMP_3_10",
+        "s4cTimeStopHours": 168,
+        "s4cTrailR": 2.0,
+        "s4cActivationR": 1.0,
+        "s4cEntryOrderType": "IOC_LIMIT"
+      },
+      "hypothesis": "Replace E1 Swing-16 with 2.5*ATR1h and widen S4B to S4C 1.0*ATR(1D) [3%, 10%] + 168h TS + 1.0R/2.0R + IOC_LIMIT.",
+      "status": "REJECTED_NO_GO",
+      "holdout_unlocked": true,
+      "metrics": {
+        "pit48m_2000_c1_net_r": 57.37,
+        "pit48m_2000_c1_pf": 1.159,
+        "pit48m_2000_c1_sharpe": 0.694,
+        "pit48m_2000_c1_hac_t": 1.311,
+        "pit48m_2000_c1_gates": 2,
+        "era1_oos_net_r": -4.2,
+        "era1_oos_pf": 0.977,
+        "era2_net_r": 61.56,
+        "max_hold_days": 26.0
+      },
+      "dsr": null,
+      "diagnostics": {
+        "failure_reason": "Pure Era-2 overfit; negative in untouched Era 1 OOS and Era 0 2021; 26d rollover slot starvation displaced E1."
+      }
+    },
+    {
+      "trial_id": "K5_V80_B1S_SW16_S4C",
+      "k_index": 5,
+      "phase": "PHASE_C_LOCKBOX_V80",
+      "sleeve": "S4B_XSEC",
+      "created_at": "2026-12-27T21:20:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "e1SlMode": "SWING16",
+        "s4cSlMode": "1.0_ATR_1D_CLAMP_3_10",
+        "s4cTimeStopHours": 168,
+        "s4cTrailR": 2.0,
+        "s4cActivationR": 1.0,
+        "s4cEntryOrderType": "IOC_LIMIT"
+      },
+      "hypothesis": "Keep E1 Swing-16 untouched and apply S4C 1.0*ATR(1D) [3%, 10%] + 168h TS + 1.0R/2.0R + IOC_LIMIT to Sleeve 2 only.",
+      "status": "REJECTED_NO_GO",
+      "holdout_unlocked": true,
+      "metrics": {
+        "pit48m_2000_c1_net_r": 59.98,
+        "pit48m_2000_c1_pf": 1.179,
+        "pit48m_2000_c1_sharpe": 0.769,
+        "pit48m_2000_c1_hac_t": 1.413,
+        "pit48m_2000_c1_gates": 2,
+        "era1_oos_net_r": -16.56,
+        "era1_oos_pf": 0.906,
+        "era2_net_r": 76.53,
+        "max_hold_days": 26.0
+      },
+      "dsr": null,
+      "diagnostics": {
+        "failure_reason": "Collapsed in untouched Era 1 OOS (-16.56R, PF 0.906) and Era 0 2021; confirms S4C wider geometry overfits Era 2."
+      }
+    },
+    {
+      "trial_id": "K6_V80_B2_STRUCT_IDIO_EXCL_MAJ10",
+      "k_index": 6,
+      "phase": "PHASE_C_LOCKBOX_V80",
+      "sleeve": "S4B_XSEC",
+      "created_at": "2026-12-27T21:20:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "s4cIdiosyncraticBtcResidual": true,
+        "s4cExcludeMaj10": true
+      },
+      "hypothesis": "Score S4C on idiosyncratic BTC-residual returns and exclude MAJ10 from S4C shorts.",
+      "status": "REJECTED_NO_GO",
+      "holdout_unlocked": true,
+      "metrics": {
+        "pit48m_2000_c1_net_r": 33.12,
+        "pit48m_2000_c1_pf": 1.09,
+        "pit48m_2000_c1_sharpe": 0.405,
+        "pit48m_2000_c1_hac_t": 0.792,
+        "pit48m_2000_c1_gates": 1,
+        "era1_oos_net_r": -14.72,
+        "era1_oos_pf": 0.923,
+        "era2_net_r": 47.84,
+        "era0_2021_c1_net_r": -39.7,
+        "era0_2021_c2_kill_switch": true
+      },
+      "dsr": null,
+      "diagnostics": {
+        "failure_reason": "Degraded Era 2, Era 1 OOS (-14.72R), and Era 0 2021 (-39.7R C1 / -55.7R C2 kill-switch)."
+      }
+    },
+    {
+      "trial_id": "K7_V80_B3_SOFT_BREADTH_SHIELD",
+      "k_index": 7,
+      "phase": "PHASE_C_LOCKBOX_V80",
+      "sleeve": "S4B_XSEC",
+      "created_at": "2026-12-27T21:20:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "parameter_delta": {
+        "s4cSoftBreadthThrottle": "0.55..0.75@0.25%"
+      },
+      "hypothesis": "Replace hard all40BullShare <= 0.55 S4B short cutoff with soft 50% size throttle in [0.55, 0.75].",
+      "status": "REJECTED_NO_GO",
+      "holdout_unlocked": true,
+      "metrics": {
+        "pit48m_2000_c1_net_r": 28.35,
+        "pit48m_2000_c1_pf": 1.077,
+        "pit48m_2000_c1_sharpe": 0.352,
+        "pit48m_2000_c1_hac_t": 0.684,
+        "pit48m_2000_c1_gates": 1,
+        "era1_oos_net_r": -27.51,
+        "era1_oos_pf": 0.864,
+        "era2_net_r": 55.87,
+        "era0_2021_c2_max_dd_pct": 25.4,
+        "era0_2021_c2_kill_switch": true
+      },
+      "dsr": null,
+      "diagnostics": {
+        "failure_reason": "Reactivated shorts too early in bull regimes; worst Era 1 OOS (-27.51R, PF 0.864) and triggered 25% kill-switch in Era 0 2021 C2."
+      }
     }
   ]
 }

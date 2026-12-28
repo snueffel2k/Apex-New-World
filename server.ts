@@ -232,29 +232,42 @@ export async function createApexV7Server(
     if (options.startWatchdog !== false) {
       // [P1-CE-02] Batch-warm live instrument specs (tickSize/qtyStep/maxLeverage/deliveryTimeMs) on boot
       void engine.warmInstrumentSpecs({ notifyOpenExposure: true }).catch((err) => {
-        console.warn('[Apex v7.2] Boot instrument spec warm-up warning:', err);
+        console.warn('[Apex v8.0] Boot instrument spec warm-up warning:', err);
+      });
+      // [M-18] Warm or verify monthly causal PIT-40 universe snapshot on boot (non-blocking, idempotent within month)
+      void engine.refreshMonthlyPitUniverse().catch((err) => {
+        console.warn('[Apex v8.0] Boot PIT-40 universe refresh warning:', err);
       });
       specRefreshTimer = setInterval(() => {
         if (shuttingDown) return;
         void engine.warmInstrumentSpecs({ notifyOpenExposure: true }).catch((err) => {
-          console.warn('[Apex v7.2] 24h instrument spec refresh warning:', err);
+          console.warn('[Apex v8.0] 24h instrument spec refresh warning:', err);
         });
       }, 24 * 3_600_000);
       specRefreshTimer.unref?.();
 
       // [OPT-06A] Check every minute for 23:55 UTC pre-warm of 29 closed 1D turnovers (strictly 30d Zero-Drift)
+      // and monthly UTC rollover refresh of the causal PIT-40 universe (M-18).
+      let lastPitMonthKey = `${new Date().getUTCFullYear()}-${String(new Date().getUTCMonth() + 1).padStart(2, '0')}`;
       pitPrewarmTimer = setInterval(() => {
         if (shuttingDown) return;
         const now = new Date();
         const utcHour = now.getUTCHours();
         const utcMin = now.getUTCMinutes();
         const dayBucket = Math.floor(now.getTime() / 86_400_000);
+        const curMonthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+        if (curMonthKey !== lastPitMonthKey) {
+          lastPitMonthKey = curMonthKey;
+          void engine.refreshMonthlyPitUniverse(now.getTime()).catch((err) => {
+            console.warn('[Apex v8.0] Monthly PIT-40 rollover refresh warning:', err);
+          });
+        }
         if (utcHour === 23 && utcMin >= 55 && dayBucket !== lastPrewarmDayBucket) {
           lastPrewarmDayBucket = dayBucket;
           void engine
             .prewarmPitRankDailyTurnovers(now.getTime())
             .catch((err) => {
-              console.warn('[Apex v7.2] 23:55 UTC PIT pre-warm warning:', err);
+              console.warn('[Apex v8.0] 23:55 UTC PIT pre-warm warning:', err);
             });
         }
       }, 60_000);
@@ -264,7 +277,11 @@ export async function createApexV7Server(
         reconcileIntervalMs: 30_000,
         onHourlyScan: async () => {
           await watchdog.reconcileOnce().catch((err) => {
-            console.warn('[Apex v7.2] Pre-scan reconcile warning:', err);
+            console.warn('[Apex v8.0] Pre-scan reconcile warning:', err);
+          });
+          // [M-18] Zero-cost no-op inside current month; ensures fresh monthly PIT-40 before 00:00 UTC on 1st of month
+          await engine.refreshMonthlyPitUniverse().catch((err) => {
+            console.warn('[Apex v8.0] Pre-scan PIT-40 refresh warning:', err);
           });
           await engine.runHourlyScanCycle();
           if (radarStaggerTimer) clearTimeout(radarStaggerTimer);
@@ -282,11 +299,11 @@ export async function createApexV7Server(
       // Sync Bybit server clock and run initial reconcile before starting dead-man's-switch heartbeat
       void (async () => {
         await client.syncServerTime().catch((err) => {
-          console.warn('[Apex v7.2] Boot server-time sync warning:', err);
+          console.warn('[Apex v8.0] Boot server-time sync warning:', err);
         });
         if (!shuttingDown) {
           await watchdog.reconcileOnce().catch((err) => {
-            console.warn('[Apex v7.2] Boot reconcile warning:', err);
+            console.warn('[Apex v8.0] Boot reconcile warning:', err);
           });
         }
         if (!shuttingDown) {
@@ -297,7 +314,7 @@ export async function createApexV7Server(
 
     if (options.runInitialScan ?? env.RUN_INITIAL_SCAN === 'true') {
       void engine.runHourlyScanCycle().catch((err) => {
-        console.error('[Apex v7.2] Initial scan error:', err);
+        console.error('[Apex v8.0] Initial scan error:', err);
       });
       void radar.runScanCycle().catch((err) => {
         console.warn('[Apex Radar] Initial scan warning:', err);
@@ -307,7 +324,7 @@ export async function createApexV7Server(
     return new Promise((resolve) => {
       httpServer = app.listen(port, '0.0.0.0', () => {
         console.log(
-          `[Apex v7.2] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, breadth=${runtimeConfig.breadthMode}, s4b=${runtimeConfig.s4bEnabled}, s4bAllowLong=${runtimeConfig.s4bAllowLong}, e1MaxPitRank=${runtimeConfig.e1MaxPitRank}, chandelier=${runtimeConfig.chandelierMode}, risk=${runtimeConfig.riskPct}%/${runtimeConfig.s4bRiskPct}%, invVol=${runtimeConfig.inverseVolEnabled}, cppi=${runtimeConfig.cppiMode})`
+          `[Apex v8.0-LEAN] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, pit40=${runtimeConfig.pitUniverseRotationEnabled}, breadth=${runtimeConfig.breadthMode}, s4b=${runtimeConfig.s4bEnabled}, s4bAllowLong=${runtimeConfig.s4bAllowLong}, s4bTtlMin=${Math.round(runtimeConfig.s4bLimitTtlMs / 60_000)}, s4bRollover=${runtimeConfig.s4bRolloverEnabled}, s4bPrio=${runtimeConfig.s4bPriorityAt00Utc}, dynFundingVeto=${runtimeConfig.dynamicFundingSqueezeVetoEnabled}, e1MaxPitRank=${runtimeConfig.e1MaxPitRank}, chandelier=${runtimeConfig.chandelierMode}, risk=${runtimeConfig.riskPct}%/${runtimeConfig.s4bRiskPct}%, invVol=${runtimeConfig.inverseVolEnabled}, cppi=${runtimeConfig.cppiMode})`
         );
         resolve(httpServer as Server);
       });

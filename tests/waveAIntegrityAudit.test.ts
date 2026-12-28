@@ -264,7 +264,7 @@ test('Wave A P0-03: reconcilePlacementIntents stores slDistPct in percentage poi
     const recoveredOrder = store.getOrderByLinkId(linkId);
     assert.ok(recoveredOrder, 'Expected orphan placement intent to be recovered into orders');
     assert.equal(recoveredOrder.slDistPct, 10, 'slDistPct must be in percentage points (10.0), not fraction (0.10)');
-    assert.equal(computeZeroLiqLeverage(recoveredOrder.slDistPct, 10), 6);
+    assert.equal(computeZeroLiqLeverage(recoveredOrder.slDistPct, 10), 5);
   } finally {
     store.close();
   }
