@@ -74,6 +74,7 @@ export interface BybitTickerBbo {
   markPrice: number;
   fundingRate?: number;
   fundingIntervalHour?: number;
+  turnover24h?: number;
 }
 
 export interface BybitClosedPnlItem {
@@ -922,6 +923,7 @@ export class BybitV5Client {
     const markPrice = parseBybitPositiveNumber(item.markPrice) ?? 0;
     const fundingRate = parseBybitNumber(item.fundingRate);
     const fundingIntervalHour = parseBybitPositiveNumber(item.fundingIntervalHour);
+    const turnover24h = parseBybitPositiveNumber(item.turnover24h);
     if (bid1Price <= 0 || ask1Price <= 0) return null;
     return {
       symbol: String(item.symbol ?? symbol),
@@ -931,6 +933,7 @@ export class BybitV5Client {
       markPrice,
       ...(fundingRate !== null ? { fundingRate } : {}),
       ...(fundingIntervalHour !== null ? { fundingIntervalHour } : {}),
+      ...(turnover24h !== null ? { turnover24h } : {}),
     };
   }
 
@@ -944,6 +947,7 @@ export class BybitV5Client {
         markPrice?: string;
         fundingRate?: string;
         fundingIntervalHour?: string | number;
+        turnover24h?: string | number;
       }>;
     }>('GET', '/v5/market/tickers', { category: 'linear' }, false);
 
@@ -957,6 +961,7 @@ export class BybitV5Client {
       const markPrice = parseBybitPositiveNumber(item.markPrice) ?? 0;
       const fundingRate = parseBybitNumber(item.fundingRate);
       const fundingIntervalHour = parseBybitPositiveNumber(item.fundingIntervalHour);
+      const turnover24h = parseBybitPositiveNumber(item.turnover24h);
       // Fail-closed: NEVER spoof missing bid1/ask1 with lastPrice/markPrice (OPT-02 empty-book guard)
       if (bid1Price <= 0 || ask1Price <= 0) continue;
       out.set(sym, {
@@ -967,6 +972,7 @@ export class BybitV5Client {
         markPrice: markPrice > 0 ? markPrice : lastPrice || bid1Price,
         ...(fundingRate !== null ? { fundingRate } : {}),
         ...(fundingIntervalHour !== null ? { fundingIntervalHour } : {}),
+        ...(turnover24h !== null ? { turnover24h } : {}),
       });
     }
     return out;

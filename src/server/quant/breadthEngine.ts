@@ -59,7 +59,8 @@ function computeMedianFloat64InPlace(values: Float64Array, count: number): numbe
  */
 export function computeCausalMarketVolRatio(
   barsBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>,
-  targetBarOpenTimeMs?: number
+  targetBarOpenTimeMs?: number,
+  universeSymbols: readonly string[] = APEX_V7_UNIVERSE
 ): CausalMarketVolRatioResult {
   const ONE_HOUR_MS = 3_600_000;
   const MAX_STALENESS_MS = 24 * ONE_HOUR_MS;
@@ -71,10 +72,11 @@ export function computeCausalMarketVolRatio(
     cursor: number;
   }
 
+  const normalizedUniverse = Array.from(new Set(universeSymbols.map(normalizeBybitSymbol)));
+
   let anchorTsMs = targetBarOpenTimeMs ?? 0;
   if (targetBarOpenTimeMs === undefined) {
-    for (const rawSym of APEX_V7_UNIVERSE) {
-      const symbol = normalizeBybitSymbol(rawSym);
+    for (const symbol of normalizedUniverse) {
       const rawBars = barsBySymbol.get(symbol);
       if (!rawBars || rawBars.length < VOL_WINDOW_HOURS + 1) continue;
       const lastTs = rawBars[rawBars.length - 1].open_time;
@@ -88,8 +90,7 @@ export function computeCausalMarketVolRatio(
   const prepared: PreparedSqPrefix[] = [];
   let maxAvailable = 0;
 
-  for (const rawSym of APEX_V7_UNIVERSE) {
-    const symbol = normalizeBybitSymbol(rawSym);
+  for (const symbol of normalizedUniverse) {
     const rawBars = barsBySymbol.get(symbol);
     if (!rawBars || rawBars.length < VOL_WINDOW_HOURS + 1) continue;
 
@@ -217,9 +218,11 @@ export function computeCausalMarketVolRatio(
 export function computeCausalBreadthSnapshot(
   barsBySymbol: ReadonlyMap<string, readonly OhlcvBar[]>,
   targetBarOpenTimeMs?: number,
-  mode: BreadthMode = 'ALL40_40PCT'
+  mode: BreadthMode = 'ALL40_40PCT',
+  universeSymbols: readonly string[] = APEX_V7_UNIVERSE
 ): BreadthSnapshot {
   const MAX_STALENESS_MS = 24 * 3_600_000;
+  const normalizedUniverse = Array.from(new Set(universeSymbols.map(normalizeBybitSymbol)));
   const symbols: SymbolBreadthStatus[] = [];
   let all40BullCount = 0;
   let all40TotalCount = 0;
@@ -228,8 +231,7 @@ export function computeCausalBreadthSnapshot(
   let latestBarOpenTimeMs = targetBarOpenTimeMs ?? 0;
 
   if (targetBarOpenTimeMs === undefined) {
-    for (const rawSym of APEX_V7_UNIVERSE) {
-      const symbol = normalizeBybitSymbol(rawSym);
+    for (const symbol of normalizedUniverse) {
       const rawBars = barsBySymbol.get(symbol);
       if (!rawBars || rawBars.length < BREADTH_EMA_LENGTH) continue;
       const lastTs = rawBars[rawBars.length - 1].open_time;
@@ -238,8 +240,7 @@ export function computeCausalBreadthSnapshot(
   }
   const freshnessAnchorMs = targetBarOpenTimeMs ?? latestBarOpenTimeMs;
 
-  for (const rawSym of APEX_V7_UNIVERSE) {
-    const symbol = normalizeBybitSymbol(rawSym);
+  for (const symbol of normalizedUniverse) {
     const rawBars = barsBySymbol.get(symbol);
     if (!rawBars || rawBars.length < BREADTH_EMA_LENGTH) continue;
 
@@ -301,7 +302,8 @@ export function computeCausalBreadthSnapshot(
 
   const { marketVolRatio24v30d, inverseVolMultiplier } = computeCausalMarketVolRatio(
     barsBySymbol,
-    targetBarOpenTimeMs
+    targetBarOpenTimeMs,
+    normalizedUniverse
   );
 
   return {

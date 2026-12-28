@@ -266,7 +266,7 @@ test('T1 (S4B_XSEC Sensor + GUARD-2 Rule #2): fires only at 00:00 UTC, ranks 40 
     assert.equal(sig.passesE1Pure, true);
     assert.equal(sig.htfTrend, 'BULL');
     assert.equal(sig.entryTsMs, targetEntryTsMs);
-    assert.equal(sig.limitTtlMsOverride, 120 * 60_000);
+    assert.equal(sig.limitTtlMsOverride, 60 * 60_000);
     assert.equal(sig.timeStopHoursOverride, 120);
     assert.equal(sig.trailROverride, 1.6);
     assert.equal(sig.activationROverride, 0.6);

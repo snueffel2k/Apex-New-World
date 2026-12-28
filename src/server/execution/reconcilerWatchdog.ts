@@ -585,6 +585,7 @@ export class ReconcilerWatchdog {
       inverseVolMultiplier,
       cppiMultiplier,
       effectiveRiskMultiplier,
+      activeUniverse: this.engine.getActiveUniverseDiagnostics(config),
     };
   }
 
@@ -1395,6 +1396,8 @@ export class ReconcilerWatchdog {
       trailR: resolvePosTrailR(order, config),
       activationR: resolvePosActivationR(order, config),
       timeStopHours: resolvePosTimeStopHours(order, config),
+      timeStopAnchorMs: order.signalEntryTsMs ?? nowMs,
+      rolloverCount: 0,
       riskUsd: actualRiskUsd > 0 ? actualRiskUsd : order.riskUsd,
       slDistPct: order.slDistPct,
       leverage: livePos.leverage > 0 ? livePos.leverage : computeZeroLiqLeverage(order.slDistPct),
@@ -1574,6 +1577,8 @@ export class ReconcilerWatchdog {
         trailR: resolvePosTrailR(order, config),
         activationR: resolvePosActivationR(order, config),
         timeStopHours: resolvePosTimeStopHours(order, config),
+        timeStopAnchorMs: order.signalEntryTsMs ?? fillTsMs,
+        rolloverCount: 0,
         riskUsd: order.riskUsd,
         slDistPct: order.slDistPct,
         leverage: computeZeroLiqLeverage(order.slDistPct),
@@ -1686,7 +1691,8 @@ export class ReconcilerWatchdog {
 
       const posTimeStopHours = resolvePosTimeStopHours(pos, config);
       const timeStopMs = posTimeStopHours * ONE_HOUR_MS;
-      if (exitPrice === null && nowMs - pos.openedAtMs >= timeStopMs) {
+      const timeStopAnchorMs = pos.timeStopAnchorMs ?? pos.openedAtMs;
+      if (exitPrice === null && nowMs - timeStopAnchorMs >= timeStopMs) {
         const lastBar =
           postEntryBars[postEntryBars.length - 1] ??
           bars.filter((b) => b.open_time + ONE_HOUR_MS <= nowMs).pop();
@@ -2681,6 +2687,8 @@ export class ReconcilerWatchdog {
               trailR: resolvePosTrailR(order, config),
               activationR: resolvePosActivationR(order, config),
               timeStopHours: resolvePosTimeStopHours(order, config),
+              timeStopAnchorMs: order.signalEntryTsMs ?? order.createdAtMs,
+              rolloverCount: 0,
               riskUsd: scaledRiskUsd > 0 ? scaledRiskUsd : order.riskUsd,
               slDistPct: order.slDistPct,
               leverage: firstMatch.leverage > 0 ? firstMatch.leverage : computeZeroLiqLeverage(order.slDistPct),
@@ -2821,6 +2829,8 @@ export class ReconcilerWatchdog {
               trailR: resolvePosTrailR(order, config),
               activationR: resolvePosActivationR(order, config),
               timeStopHours: resolvePosTimeStopHours(order, config),
+              timeStopAnchorMs: order.signalEntryTsMs ?? order.createdAtMs,
+              rolloverCount: 0,
               riskUsd: scaledRiskUsd > 0 ? scaledRiskUsd : order.riskUsd,
               slDistPct: order.slDistPct,
               leverage: computeZeroLiqLeverage(order.slDistPct),
@@ -3385,11 +3395,12 @@ export class ReconcilerWatchdog {
             }
           }
 
-          // 2. Per-sleeve Time-Stop (140h E1 / 120h S4B) with flat verification, partial-fill retry, 110017 SL-race safety & closed-pnl grace
+          // 2. Per-sleeve Time-Stop (140h E1 / 120h S4B) anchored to signalEntryTsMs / S4B rollover anchor (OPT-03 / NEW-04)
           const posTimeStopHours = resolvePosTimeStopHours(pos, config);
           const timeStopReason = `TIME_STOP_${posTimeStopHours}H`;
           const timeStopMs = posTimeStopHours * ONE_HOUR_MS;
-          if (nowMs - pos.openedAtMs >= timeStopMs) {
+          const timeStopAnchorMs = pos.timeStopAnchorMs ?? pos.openedAtMs;
+          if (nowMs - timeStopAnchorMs >= timeStopMs) {
             const spec = await this.engine.resolveInstrumentSpec(
               pos.symbol,
               options.instrumentOverrides

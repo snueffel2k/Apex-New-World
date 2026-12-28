@@ -226,10 +226,19 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       return;
     }
     const symbol = normalizeBybitSymbol(rawSymbol);
-    if (!/^[A-Z0-9]{2,20}USDT$/.test(symbol) || !ALLOWED_KLINE_SYMBOLS.has(symbol)) {
+    const isDynamicAllowed =
+      ALLOWED_KLINE_SYMBOLS.has(symbol) ||
+      deps.engine.getActiveUniverseSymbols().includes(symbol) ||
+      deps.store
+        .getOpenPositions()
+        .some((p) => normalizeBybitSymbol(p.symbol) === symbol) ||
+      deps.store
+        .getClosedPositions(100)
+        .some((p) => normalizeBybitSymbol(p.symbol) === symbol);
+    if (!/^[A-Z0-9]{2,20}USDT$/.test(symbol) || !isDynamicAllowed) {
       res.status(400).json({
         ok: false,
-        error: `Symbol not in Apex v7 universe: ${symbol}`,
+        error: `Symbol not in Apex active universe: ${symbol}`,
       });
       return;
     }
@@ -1104,6 +1113,18 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           s4bMaxSlPct: nextConfig.s4bMaxSlPct,
           htfSuperTrendFactor: nextConfig.htfSuperTrendFactor,
           htfAdxThreshold: nextConfig.htfAdxThreshold,
+          ...(nextConfig.s4bRolloverEnabled !== undefined
+            ? { s4bRolloverEnabled: nextConfig.s4bRolloverEnabled }
+            : {}),
+          ...(nextConfig.dynamicFundingSqueezeVetoEnabled !== undefined
+            ? { dynamicFundingSqueezeVetoEnabled: nextConfig.dynamicFundingSqueezeVetoEnabled }
+            : {}),
+          ...(nextConfig.pitUniverseRotationEnabled !== undefined
+            ? { pitUniverseRotationEnabled: nextConfig.pitUniverseRotationEnabled }
+            : {}),
+          ...(nextConfig.s4bPriorityAt00Utc !== undefined
+            ? { s4bPriorityAt00Utc: nextConfig.s4bPriorityAt00Utc }
+            : {}),
         },
         nextConfig.bybitEnvironment
       );

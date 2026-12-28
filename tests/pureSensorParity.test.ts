@@ -104,7 +104,7 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(DEFAULT_RUNTIME_CONFIG.chandelierMode, 'BAR_1H_MARK');
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bRebalanceUtcHour, 0);
   assert.equal(DEFAULT_RUNTIME_CONFIG.limitTtlMs, 45 * 60_000);
-  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bLimitTtlMs, 120 * 60_000);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bLimitTtlMs, 60 * 60_000);
   assert.equal(DEFAULT_RUNTIME_CONFIG.timeStopHours, 140);
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bTimeStopHours, 120);
   assert.equal(DEFAULT_RUNTIME_CONFIG.trailR, 1.4);
@@ -115,6 +115,10 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(DEFAULT_RUNTIME_CONFIG.cppiMode, 'OFF');
   assert.equal(DEFAULT_RUNTIME_CONFIG.e1AdverseFundingVetoBps, 2.0);
   assert.equal(DEFAULT_RUNTIME_CONFIG.s4bMaxSlPct, 4.5);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bRolloverEnabled, true);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.dynamicFundingSqueezeVetoEnabled, true);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.pitUniverseRotationEnabled, true);
+  assert.equal(DEFAULT_RUNTIME_CONFIG.s4bPriorityAt00Utc, true);
 
   const cfg = loadRuntimeConfigFromEnv({});
   assert.equal(cfg.executionMode, 'SHADOW');
@@ -135,7 +139,7 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(cfg.s4bMaxSlots, 2);
   assert.equal(cfg.s4bMaxSameDir, 2);
   assert.equal(cfg.limitTtlMs, 45 * 60_000);
-  assert.equal(cfg.s4bLimitTtlMs, 120 * 60_000);
+  assert.equal(cfg.s4bLimitTtlMs, 60 * 60_000);
   assert.equal(cfg.timeStopHours, 140);
   assert.equal(cfg.s4bTimeStopHours, 120);
   assert.equal(cfg.trailR, 1.4);
@@ -150,6 +154,10 @@ test('Universe & RuntimeConfig defaults, fail-closed BYBIT_ENV, and liveExecutio
   assert.equal(cfg.maxEquityDdPct, 25.0);
   assert.equal(cfg.htfSuperTrendFactor, 2.5);
   assert.equal(cfg.htfAdxThreshold, 20.0);
+  assert.equal(cfg.s4bRolloverEnabled, true);
+  assert.equal(cfg.dynamicFundingSqueezeVetoEnabled, true);
+  assert.equal(cfg.pitUniverseRotationEnabled, true);
+  assert.equal(cfg.s4bPriorityAt00Utc, true);
 
   // P0-7: Fail-closed on typo in BYBIT_ENV
   assert.throws(() => resolveBybitEnvironment({ BYBIT_ENV: 'BYBIT_DEMO' }), /Invalid BYBIT_ENV/);

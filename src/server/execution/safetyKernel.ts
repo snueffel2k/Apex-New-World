@@ -122,7 +122,8 @@ export function computeZeroLiqLeverage(slDistPct: number, maxLeverage = 10): num
   if (!Number.isFinite(slDistPct) || slDistPct <= 0) {
     throw new Error(`computeZeroLiqLeverage: slDistPct must be > 0 (got ${slDistPct})`);
   }
-  const zeroLiqCap = Math.floor(65 / slDistPct);
+  // [M-20] Conservative 55/SL cap guarantees >= 3.0-7.5% buffer above liquidation even under 2.5% Altcoin Tier-1 MMR
+  const zeroLiqCap = Math.floor(55 / slDistPct);
   const hardMax = Number.isFinite(maxLeverage) && maxLeverage > 0 ? Math.min(10, Math.floor(maxLeverage)) : 10;
   return Math.max(1, Math.min(hardMax, zeroLiqCap));
 }
@@ -615,3 +616,69 @@ export function evaluateAdverseFundingVeto(params: {
     reason: null,
   };
 }
+
+export interface DynamicFundingSqueezeVetoResult {
+  blocked: boolean;
+  fundingIntervalMin: number;
+  fundingRateBps: number | null;
+  reason: string | null;
+}
+
+/**
+ * [NEW-02 / M-15] Zero-DoF live squeeze shield for BOTH sleeves (E1 + S4B):
+ * Bybit compresses funding intervals from 480m (8h) to 120m (2h) or 60m (1h) during extreme short/long squeezes.
+ * Blocks SHORT entries when fundingIntervalMin <= 120 and fundingRate < 0 (shorts paying extreme squeeze carry),
+ * and blocks LONG entries when fundingIntervalMin <= 120 and fundingRate > +0.0003 (> +3bp per 1h/2h settlement).
+ */
+export function evaluateDynamicFundingSqueezeVeto(params: {
+  side: SignalDirection;
+  fundingRateDecimal: number | null | undefined;
+  fundingIntervalMin: number | null | undefined;
+  enabled?: boolean;
+}): DynamicFundingSqueezeVetoResult {
+  const effectiveIntervalMin =
+    typeof params.fundingIntervalMin === 'number' &&
+    Number.isFinite(params.fundingIntervalMin) &&
+    params.fundingIntervalMin > 0
+      ? params.fundingIntervalMin
+      : 480;
+
+  const rateValid =
+    typeof params.fundingRateDecimal === 'number' && Number.isFinite(params.fundingRateDecimal);
+  const fundingRateBps = rateValid ? Number((params.fundingRateDecimal! * 10_000).toFixed(3)) : null;
+
+  if (params.enabled === false || effectiveIntervalMin > 120 || !rateValid) {
+    return {
+      blocked: false,
+      fundingIntervalMin: effectiveIntervalMin,
+      fundingRateBps,
+      reason: null,
+    };
+  }
+
+  if (params.side === 'SHORT' && params.fundingRateDecimal! < 0) {
+    return {
+      blocked: true,
+      fundingIntervalMin: effectiveIntervalMin,
+      fundingRateBps,
+      reason: `DYNAMIC_FUNDING_SQUEEZE_VETO_${effectiveIntervalMin}M_${fundingRateBps!.toFixed(2)}BP`,
+    };
+  }
+
+  if (params.side === 'LONG' && params.fundingRateDecimal! > 0.0003) {
+    return {
+      blocked: true,
+      fundingIntervalMin: effectiveIntervalMin,
+      fundingRateBps,
+      reason: `DYNAMIC_FUNDING_SQUEEZE_VETO_${effectiveIntervalMin}M_+${fundingRateBps!.toFixed(2)}BP`,
+    };
+  }
+
+  return {
+    blocked: false,
+    fundingIntervalMin: effectiveIntervalMin,
+    fundingRateBps,
+    reason: null,
+  };
+}
+

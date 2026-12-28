@@ -155,6 +155,8 @@ export interface OrderRecord {
   entryOrderType?: EntryOrderType | null;
   entrySpreadBps?: number | null;
   fillDelayMs?: number | null;
+  /** Signal bar close timestamp (`signal.entryTsMs`) for OPT-03 signal-anchored time-stop. */
+  signalEntryTsMs?: number | null;
 }
 
 export type PositionStatus = 'OPEN' | 'CLOSED';
@@ -174,6 +176,10 @@ export interface PositionRecord {
   trailR?: number;
   activationR?: number;
   timeStopHours?: number;
+  /** OPT-03 / NEW-04: Anchor timestamp for Time-Stop (initialized from signalEntryTsMs, extended on S4B rollover; never mutates openedAtMs). */
+  timeStopAnchorMs?: number | null;
+  /** NEW-04: Number of same-symbol S4B rollovers applied to this open position. */
+  rolloverCount?: number;
   riskUsd: number;
   slDistPct: number;
   leverage: number;
@@ -232,6 +238,16 @@ export interface SleevePerfStats {
   fillRatePct: number | null;
 }
 
+export interface ActiveUniverseDiagnostics {
+  mode: 'PIT_40' | 'STATIC_40';
+  monthKey: string | null;
+  computedAtMs: number | null;
+  count: number;
+  symbols: string[];
+  added: string[];
+  removed: string[];
+}
+
 export interface RuntimeDiagnostics {
   walletMarginSchemaVerified: boolean;
   oneWayModeVerified: boolean;
@@ -249,6 +265,7 @@ export interface RuntimeDiagnostics {
   inverseVolMultiplier?: number;
   cppiMultiplier?: number;
   effectiveRiskMultiplier?: number;
+  activeUniverse?: ActiveUniverseDiagnostics;
 }
 
 export interface RuntimeConfig {
@@ -296,6 +313,14 @@ export interface RuntimeConfig {
   shadowEquityUsd: number;
   bybitTestnet: boolean;
   bybitEnvironment: BybitEnvironment;
+  /** NEW-04: Extend S4B open position Time-Stop anchor on matching same-symbol S4B signal (never widens SL). */
+  s4bRolloverEnabled?: boolean;
+  /** NEW-02 / M-15: Block entries on 1h/2h dynamic funding squeeze contracts (fundingIntervalMin <= 120). */
+  dynamicFundingSqueezeVetoEnabled?: boolean;
+  /** M-18: Live monthly causal PIT-40 universe rotation (180d first-candle maturity + 40/50 hysteresis). */
+  pitUniverseRotationEnabled?: boolean;
+  /** M-14: Scarcity-based 00:00 UTC priority placing S4B_XSEC ahead of E1_PURE. */
+  s4bPriorityAt00Utc?: boolean;
 }
 
 export interface ApiStateResponse {
