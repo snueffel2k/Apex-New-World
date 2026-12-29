@@ -21,6 +21,8 @@ export interface InvariantViolation {
 
 export class FormalInvariantOracle {
   private readonly tightestSlByPosKey = new Map<string, { side: 'Buy' | 'Sell'; stopLoss: number }>();
+  private readonly verifiedClosedIds = new Set<string>();
+  private lastUnscopedCheckMs = -Infinity;
   public readonly violations: InvariantViolation[] = [];
 
   public recordViolation(code: InvariantViolation['code'], message: string, timestampMs: number): void {
@@ -40,9 +42,11 @@ export class FormalInvariantOracle {
     maxEntryFreshnessMs?: number;
     alertTimestampsByKey?: ReadonlyMap<string, number[]>;
     checkExactPnlConservation?: boolean;
+    incrementalClosedCheck?: boolean;
   }): InvariantViolation[] {
     const { twin, store, watchdog, config } = params;
     const nowMs = twin.nowMs;
+    const incremental = Boolean(params.incrementalClosedCheck) && !params.checkExactPnlConservation;
     const found: InvariantViolation[] = [];
     const push = (code: InvariantViolation['code'], message: string) => {
       const v: InvariantViolation = { code, message, timestampMs: nowMs };
@@ -53,17 +57,33 @@ export class FormalInvariantOracle {
     const envScope = config.bybitEnvironment;
     const openDbPositions = store.getOpenPositions('AUTO_LIVE', envScope);
     const pendingDbOrders = store.getPendingOrders('AUTO_LIVE', envScope);
-    const closedDbPositions = store.getClosedPositions(10_000, 'AUTO_LIVE', envScope);
+    const closedDbPositions = store.getClosedPositions(
+      incremental ? 25 : 10_000,
+      'AUTO_LIVE',
+      envScope
+    );
 
     // INV-09: Verify zero cross-environment rows (including unscoped 'ALL') leaked into AUTO_LIVE envScope
-    const unscoped = store.countUnscopedAutoLiveRows();
-    if (unscoped.orders > 0 || unscoped.positions > 0 || unscoped.phantoms > 0) {
-      push(
-        'INV_09_ENV_STATE_CONTAMINATION',
-        `Detected unscoped bybitEnv=ALL AUTO_LIVE rows in SQLite (orders=${unscoped.orders}, positions=${unscoped.positions}, phantoms=${unscoped.phantoms}) in active env=${envScope}!`
-      );
+    if (!incremental || nowMs - this.lastUnscopedCheckMs >= 24 * 3_600_000) {
+      this.lastUnscopedCheckMs = nowMs;
+      const unscoped = store.countUnscopedAutoLiveRows();
+      if (unscoped.orders > 0 || unscoped.positions > 0 || unscoped.phantoms > 0) {
+        push(
+          'INV_09_ENV_STATE_CONTAMINATION',
+          `Detected unscoped bybitEnv=ALL AUTO_LIVE rows in SQLite (orders=${unscoped.orders}, positions=${unscoped.positions}, phantoms=${unscoped.phantoms}) in active env=${envScope}!`
+        );
+      }
     }
-    for (const p of [...openDbPositions, ...closedDbPositions]) {
+    for (const p of openDbPositions) {
+      if (!p.bybitEnv || p.bybitEnv === 'ALL' || p.bybitEnv !== envScope) {
+        push(
+          'INV_09_ENV_STATE_CONTAMINATION',
+          `AUTO_LIVE position ${p.id} has invalid/unscoped bybitEnv=${String(p.bybitEnv)} in active env=${envScope}!`
+        );
+      }
+    }
+    for (const p of closedDbPositions) {
+      if (incremental && this.verifiedClosedIds.has(p.id)) continue;
       if (!p.bybitEnv || p.bybitEnv === 'ALL' || p.bybitEnv !== envScope) {
         push(
           'INV_09_ENV_STATE_CONTAMINATION',
@@ -196,12 +216,17 @@ export class FormalInvariantOracle {
     // INV-02: Apex's own orders + internal system TP/SL orders must NEVER trigger foreignBotDetected!
     const snap = watchdog.getCachedLiveSnapshot(60_000, nowMs);
     if (snap && snap.foreignBotDetected) {
-      const allOrdersAreOurs = Array.from(twin.orders.values()).every(
-        (o) =>
-          o.stopOrderType !== '' ||
-          o.orderLinkId.startsWith('v7-') ||
-          (o.orderStatus !== 'New' && o.orderStatus !== 'PartiallyFilled')
-      );
+      let allOrdersAreOurs = true;
+      for (const o of twin.getActiveOrders()) {
+        if (
+          o.stopOrderType === '' &&
+          !o.orderLinkId.startsWith('v7-') &&
+          (o.orderStatus === 'New' || o.orderStatus === 'PartiallyFilled')
+        ) {
+          allOrdersAreOurs = false;
+          break;
+        }
+      }
       const trackedSymbols = new Set<string>([
         ...openDbPositions.map((p) => p.symbol),
         ...pendingDbOrders.map((o) => o.symbol),
@@ -220,13 +245,17 @@ export class FormalInvariantOracle {
     // INV-03: Portfolio slot, directional bounds & cross-sleeve symbol uniqueness
     const liveExPositions = Array.from(twin.positions.values()).filter((p) => p.size > 0);
     const livePosSymbols = new Set(liveExPositions.map((p) => p.symbol));
-    const activeExEntryOrders = Array.from(twin.orders.values()).filter(
-      (o) =>
+    const activeExEntryOrders: Array<{ side: 'Buy' | 'Sell' }> = [];
+    for (const o of twin.getActiveOrders()) {
+      if (
         o.stopOrderType === '' &&
         !o.reduceOnly &&
         (o.orderStatus === 'New' || o.orderStatus === 'PartiallyFilled') &&
         !livePosSymbols.has(o.symbol)
-    );
+      ) {
+        activeExEntryOrders.push(o);
+      }
+    }
     const effectiveMaxOpenSlots = config.s4bEnabled
       ? config.maxOpenSlots
       : Math.min(config.maxOpenSlots, config.e1MaxSlots);
@@ -323,7 +352,7 @@ export class FormalInvariantOracle {
     }
 
     // INV-05: No resting PartiallyFilled entry order left open on exchange if its partial position already stopped out!
-    for (const ord of twin.orders.values()) {
+    for (const ord of twin.getActiveOrders()) {
       if (
         ord.stopOrderType === '' &&
         !ord.reduceOnly &&
@@ -342,7 +371,7 @@ export class FormalInvariantOracle {
     // INV-06: No freshly placed PENDING_LIMIT or immediate FILLED (e.g. IOC_LIMIT) order created from a stale signal (> maxEntryFreshnessMs)
     const maxFreshMs = params.maxEntryFreshnessMs ?? 25 * 60_000;
     const recentDbOrders = store
-      .getRecentOrders(50, 'AUTO_LIVE', envScope)
+      .getRecentOrders(incremental ? 10 : 50, 'AUTO_LIVE', envScope)
       .filter((o) => o.status === 'PENDING_LIMIT' || o.status === 'FILLED');
     const ordersToCheck = new Map<string, (typeof pendingDbOrders)[number]>();
     for (const ord of pendingDbOrders) ordersToCheck.set(ord.orderLinkId, ord);
@@ -362,6 +391,7 @@ export class FormalInvariantOracle {
 
     // INV-07: Finite, non-NaN accounting on all closed positions
     for (const c of closedDbPositions) {
+      if (incremental && this.verifiedClosedIds.has(c.id)) continue;
       if (
         !Number.isFinite(c.riskUsd) ||
         c.riskUsd <= 0 ||
@@ -377,6 +407,8 @@ export class FormalInvariantOracle {
           'INV_07_INVALID_FINITE_ACCOUNTING',
           `Closed position ${c.id} (${c.symbol}) has corrupted accounting: pnl=${c.realisedPnlUsd}, risk=${c.riskUsd}, trueR=${c.trueR}, exit=${c.exitPrice}`
         );
+      } else if (c.bybitEnv === envScope) {
+        this.verifiedClosedIds.add(c.id);
       }
     }
 

@@ -178,3 +178,82 @@ test('Gate 2 Full-Stack Production Default Gate: AUTO_LIVE (POST_ONLY + BYBIT_LA
     `Expected positive True-R on synthetic bull-market hidden divergences, got ${prodRes.totalTrueR.toFixed(2)}R`
   );
 });
+
+test('Regression (Flaw #3): fullStackReplay treats Closed snapshot contracts with future deliveryTimeMs as causally Trading before delisting, settles at deliveryTimeMs, and blocks after delisting', async () => {
+  const mkt = buildSyntheticHiddenBullMarket();
+  // Pick a symbol that naturally triggers E1_PURE in the synthetic bull market and give it a
+  // snapshot `contractStatus: 'Closed'` (as stored in PIT DBs after delisting) with a future `deliveryTimeMs`.
+  const targetSym = mkt.symbols[0];
+  const deliveryMs = mkt.endMs - 48 * ONE_HOUR_MS;
+  const instruments = new Map(
+    mkt.symbols.map((sym) => [
+      sym,
+      {
+        symbol: sym,
+        minQty: 0.001,
+        qtyStep: 0.001,
+        tickSize: 0.01,
+        minNotionalUsd: 5,
+        maxLeverage: 10,
+        fundingIntervalMin: 480,
+        contractStatus: sym === targetSym ? ('Closed' as const) : ('Trading' as const),
+        isPreListing: false,
+      },
+    ])
+  );
+
+  // Without deliveryTimeBySymbol, a permanently Closed contract MUST stay blocked fail-closed (NEW-01).
+  const blockedRes = await runFullStackReplay({
+    symbols: mkt.symbols,
+    bars1hBySymbol: mkt.bars1hBySymbol,
+    instruments,
+    startMs: mkt.startMs,
+    endMs: mkt.endMs,
+    initialEquityUsd: 10_000,
+    passBarsDirectlyToScan: true,
+    configOverrides: {
+      executionMode: 'AUTO_LIVE',
+      breadthMode: 'MAJ10_50PCT',
+      entryOrderType: 'IOC_LIMIT',
+      chandelierMode: 'BAR_1H_MARK',
+      riskPct: 1.0,
+      e1MaxPitRank: 0,
+    },
+  });
+  assert.equal(
+    blockedRes.closedPositions.filter((p) => p.symbol === targetSym).length,
+    0,
+    'Closed contract without future deliveryTimeMs must remain blocked fail-closed'
+  );
+
+  // With future deliveryTimeMs > startMs, targetSym WAS causally Trading before deliveryMs and MUST trade!
+  const causalRes = await runFullStackReplay({
+    symbols: mkt.symbols,
+    bars1hBySymbol: mkt.bars1hBySymbol,
+    instruments,
+    deliveryTimeBySymbol: new Map([[targetSym, deliveryMs]]),
+    startMs: mkt.startMs,
+    endMs: mkt.endMs,
+    initialEquityUsd: 10_000,
+    passBarsDirectlyToScan: true,
+    configOverrides: {
+      executionMode: 'AUTO_LIVE',
+      breadthMode: 'MAJ10_50PCT',
+      entryOrderType: 'IOC_LIMIT',
+      chandelierMode: 'BAR_1H_MARK',
+      riskPct: 1.0,
+      e1MaxPitRank: 0,
+    },
+  });
+  const targetTrades = causalRes.closedPositions.filter((p) => p.symbol === targetSym);
+  assert.ok(
+    targetTrades.length >= 1,
+    `Expected causally Trading contract ${targetSym} to execute trades before deliveryTimeMs, got 0`
+  );
+  assert.ok(
+    targetTrades.every((p) => p.openedAtMs < deliveryMs),
+    `Expected NO entries on ${targetSym} at or after deliveryTimeMs`
+  );
+  assert.equal(causalRes.violations.length, 0, 'Expected 0 oracle violations across causal delisting lifecycle');
+});
+

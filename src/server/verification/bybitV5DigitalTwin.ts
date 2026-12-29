@@ -177,6 +177,42 @@ function roundStep(value: number, step: number): number {
  *    `110072` duplicate `orderLinkId` after socket drops, `EC_PostOnlyWillTakeLiquidity`, queue-priority adverse selection,
  *    and `LastPrice` vs `MarkPrice` wick divergence.
  */
+function isOpenOrderStatus(status: TwinInternalOrder['orderStatus']): boolean {
+  return status === 'New' || status === 'PartiallyFilled' || status === 'Untriggered';
+}
+
+class IndexedTwinOrderMap extends Map<string, TwinInternalOrder> {
+  public readonly active = new Map<string, TwinInternalOrder>();
+
+  public override set(key: string, value: TwinInternalOrder): this {
+    super.set(key, value);
+    if (isOpenOrderStatus(value.orderStatus)) {
+      this.active.set(key, value);
+    } else {
+      this.active.delete(key);
+    }
+    return this;
+  }
+
+  public override delete(key: string): boolean {
+    this.active.delete(key);
+    return super.delete(key);
+  }
+
+  public override clear(): void {
+    this.active.clear();
+    super.clear();
+  }
+
+  public syncStatus(ord: TwinInternalOrder): void {
+    if (isOpenOrderStatus(ord.orderStatus)) {
+      this.active.set(ord.orderId, ord);
+    } else {
+      this.active.delete(ord.orderId);
+    }
+  }
+}
+
 export class BybitV5DigitalTwin {
   public nowMs: number;
   public walletBalanceUsd: number;
@@ -218,7 +254,7 @@ export class BybitV5DigitalTwin {
   public readonly leverageBySymbol = new Map<string, number>();
   public readonly tradeModeBySymbol = new Map<string, 0 | 1>();
 
-  public readonly orders = new Map<string, TwinInternalOrder>(); // keyed by orderId
+  public readonly orders = new IndexedTwinOrderMap(); // keyed by orderId
   public readonly orderIdByLinkId = new Map<string, string>();
   public readonly positions = new Map<string, TwinOpenPosition>(); // keyed by symbol
   public readonly closedPnlHistory: TwinClosedPnlRecord[] = [];
@@ -226,6 +262,30 @@ export class BybitV5DigitalTwin {
   public readonly requestLog: Array<{ tsMs: number; method: string; endpoint: string; retCode: number }> = [];
   private readonly faults: TwinFaultRule[] = [];
   private seq = 1;
+  private lastClosedPnlUpdatedTime = -Infinity;
+  private closedPnlMonotonic = true;
+  private lastFundingTxTime = -Infinity;
+  private fundingMonotonic = true;
+
+  public getActiveOrders(): Iterable<TwinInternalOrder> {
+    return this.orders.active.values();
+  }
+
+  public hasUnsettledClosedPnl(nowMs = this.nowMs): boolean {
+    if (this.closedPnlHistory.length === 0) return false;
+    if (this.closedPnlSettlementDelayMs <= 0 && this.closedPnlMonotonic) {
+      const last = this.closedPnlHistory[this.closedPnlHistory.length - 1];
+      if (last.visibleAtMs <= nowMs) return false;
+    }
+    for (let i = this.closedPnlHistory.length - 1; i >= 0; i--) {
+      const rec = this.closedPnlHistory[i];
+      if (rec.visibleAtMs > nowMs) return true;
+      if (this.closedPnlMonotonic && rec.updatedTime + this.closedPnlSettlementDelayMs <= nowMs) {
+        break;
+      }
+    }
+    return false;
+  }
 
   constructor(opts: BybitV5DigitalTwinOptions = {}) {
     this.nowMs = opts.nowMs ?? Date.UTC(2026, 10, 25, 0, 0, 0);
@@ -378,7 +438,7 @@ export class BybitV5DigitalTwin {
     }
 
     let totalOrderImUsd = 0;
-    for (const ord of this.orders.values()) {
+    for (const ord of this.orders.active.values()) {
       if (ord.stopOrderType !== '' || ord.reduceOnly) continue;
       if (ord.orderStatus !== 'New' && ord.orderStatus !== 'PartiallyFilled') continue;
       if (ord.leavesQty <= 0) continue;
@@ -489,7 +549,7 @@ export class BybitV5DigitalTwin {
     const feeRate = opts?.feeRate ?? this.delistingFeeRate;
     const cancelledPendingOrderIds: string[] = [];
 
-    for (const ord of this.orders.values()) {
+    for (const ord of Array.from(this.orders.active.values())) {
       if (ord.symbol !== norm) continue;
       if (
         ord.orderStatus === 'New' ||
@@ -500,6 +560,7 @@ export class BybitV5DigitalTwin {
         ord.leavesQty = 0;
         ord.rejectReason = 'CONTRACT_DELISTED';
         ord.updatedTime = this.nowMs;
+        this.orders.syncStatus(ord);
         if (ord.orderLinkId) {
           cancelledPendingOrderIds.push(ord.orderLinkId);
         }
@@ -571,6 +632,11 @@ export class BybitV5DigitalTwin {
     this.walletBalanceUsd = Number((this.walletBalanceUsd + rounded).toFixed(6));
     pos.accumulatedFundingUsd = Number((pos.accumulatedFundingUsd + rounded).toFixed(6));
     pos.cumRealisedPnl = Number((pos.cumRealisedPnl + rounded).toFixed(6));
+    if (tsMs < this.lastFundingTxTime) {
+      this.fundingMonotonic = false;
+    } else {
+      this.lastFundingTxTime = tsMs;
+    }
     this.fundingHistory.push({
       id: `fund_${norm}_${tsMs}_${this.seq++}`,
       symbol: norm,
@@ -604,7 +670,7 @@ export class BybitV5DigitalTwin {
       if (mode === 'ADVERSE_FIRST' || mode === 'FAVORABLE_FIRST') {
         let activeSide: 'Buy' | 'Sell' | null = this.positions.get(norm)?.side ?? null;
         if (!activeSide) {
-          for (const ord of this.orders.values()) {
+          for (const ord of this.orders.active.values()) {
             if (
               ord.symbol === norm &&
               ord.stopOrderType === '' &&
@@ -660,7 +726,7 @@ export class BybitV5DigitalTwin {
 
     // 1. Check resting Limit orders for fill (requires price crossing limitPrice by queueCrossBps)
     const crossFrac = this.postOnlyQueueCrossBps / 10_000;
-    for (const ord of Array.from(this.orders.values())) {
+    for (const ord of Array.from(this.orders.active.values())) {
       if (ord.symbol !== norm || ord.stopOrderType !== '') continue;
       if (ord.orderStatus !== 'New' && ord.orderStatus !== 'PartiallyFilled') continue;
       if (ord.leavesQty <= 0) continue;
@@ -801,6 +867,7 @@ export class BybitV5DigitalTwin {
     ord.leavesQty = Math.max(0, Number((ord.qty - newCum).toFixed(10)));
     ord.orderStatus = ord.leavesQty > 1e-9 ? 'PartiallyFilled' : 'Filled';
     ord.updatedTime = this.nowMs;
+    this.orders.syncStatus(ord);
 
     const feeRate = this.resolveFeeRate(ord.symbol, isMaker);
     const execFeeUsd = Number((fillPrice * fillQty * feeRate).toFixed(6));
@@ -901,6 +968,11 @@ export class BybitV5DigitalTwin {
     const closedPnl = Number((grossPnl - proratedOpenFee - closeFee + proratedFunding).toFixed(6));
     const closeSide: 'Buy' | 'Sell' = pos.side === 'Buy' ? 'Sell' : 'Buy';
 
+    if (this.nowMs < this.lastClosedPnlUpdatedTime) {
+      this.closedPnlMonotonic = false;
+    } else {
+      this.lastClosedPnlUpdatedTime = this.nowMs;
+    }
     this.closedPnlHistory.push({
       symbol: pos.symbol,
       orderId: closeOrderId,
@@ -940,7 +1012,9 @@ export class BybitV5DigitalTwin {
    * Automatically removes them when the position closes.
    */
   private syncSystemConditionalOrders(symbol: string): void {
-    for (const [id, ord] of Array.from(this.orders.entries())) {
+    this.orders.delete(`sys_sl_${symbol}`);
+    this.orders.delete(`sys_ts_${symbol}`);
+    for (const [id, ord] of Array.from(this.orders.active.entries())) {
       if (ord.symbol === symbol && ord.stopOrderType !== '') {
         this.orders.delete(id);
       }
@@ -1586,16 +1660,30 @@ export class BybitV5DigitalTwin {
       updatedTime: String(o.updatedTime),
     });
 
-    const all = Array.from(this.orders.values());
-    const filtered = all.filter((o) => {
-      if (normSym && o.symbol !== normSym) return false;
-      if (orderLinkId && o.orderLinkId !== orderLinkId) return false;
-      if (orderId && o.orderId !== orderId) return false;
+    let candidates: Iterable<TwinInternalOrder>;
+    if (orderId) {
+      const hit = this.orders.get(orderId);
+      candidates = hit ? [hit] : [];
+    } else if (orderLinkId) {
+      const resolved = this.orderIdByLinkId.get(orderLinkId);
+      const hit = resolved ? this.orders.get(resolved) : undefined;
+      candidates = hit ? [hit] : this.orders.values();
+    } else if (openOnly === 1 || openOnly === 2) {
+      candidates = this.orders.values();
+    } else {
+      candidates = this.orders.active.values();
+    }
+
+    const filtered: TwinInternalOrder[] = [];
+    for (const o of candidates) {
+      if (normSym && o.symbol !== normSym) continue;
+      if (orderLinkId && o.orderLinkId !== orderLinkId) continue;
+      if (orderId && o.orderId !== orderId) continue;
 
       if (!orderLinkId && !orderId) {
-        if (orderFilter === 'Order' && o.stopOrderType !== '') return false;
+        if (orderFilter === 'Order' && o.stopOrderType !== '') continue;
         if ((orderFilter === 'StopOrder' || orderFilter === 'tpslOrder') && o.stopOrderType === '') {
-          return false;
+          continue;
         }
       }
 
@@ -1603,10 +1691,9 @@ export class BybitV5DigitalTwin {
         o.orderStatus === 'New' ||
         o.orderStatus === 'PartiallyFilled' ||
         o.orderStatus === 'Untriggered';
-      if (openOnly === 0) return isOpen;
-      if (openOnly === 1 || openOnly === 2) return !isOpen;
-      return isOpen;
-    });
+      const matches = openOnly === 0 ? isOpen : openOnly === 1 || openOnly === 2 ? !isOpen : isOpen;
+      if (matches) filtered.push(o);
+    }
 
     return this.reply(method, '/v5/order/realtime', 0, 'OK', {
       category: 'linear',
@@ -1800,6 +1887,7 @@ export class BybitV5DigitalTwin {
         internal.orderStatus = 'Cancelled';
         internal.leavesQty = 0;
         internal.updatedTime = this.nowMs;
+        this.orders.syncStatus(internal);
       }
     } else if (tif === 'PostOnly') {
       const wouldTake = side === 'Buy' ? price >= quote.ask1Price - 1e-12 : price <= quote.bid1Price + 1e-12;
@@ -1809,6 +1897,7 @@ export class BybitV5DigitalTwin {
         internal.leavesQty = 0;
         internal.rejectReason = 'EC_PostOnlyWillTakeLiquidity';
         internal.updatedTime = this.nowMs;
+        this.orders.syncStatus(internal);
       }
     } else if (tif === 'IOC') {
       const slipFrac = this.marketSlippageBps / 10_000;
@@ -1824,6 +1913,7 @@ export class BybitV5DigitalTwin {
         internal.leavesQty = 0;
         internal.rejectReason = 'EC_NoImmediateQtyToFill';
         internal.updatedTime = this.nowMs;
+        this.orders.syncStatus(internal);
       }
     } else {
       // GTC Limit: if marketable right now, fill as taker; else rest on book
@@ -1871,6 +1961,7 @@ export class BybitV5DigitalTwin {
     ord.orderStatus = 'Cancelled';
     ord.leavesQty = 0;
     ord.updatedTime = this.nowMs;
+    this.orders.syncStatus(ord);
     return this.reply(method, endpoint, 0, 'OK', { orderId: ord.orderId, orderLinkId: ord.orderLinkId });
   }
 
@@ -1903,14 +1994,19 @@ export class BybitV5DigitalTwin {
     }
 
     // Bybit V5 error 110059: cannot modify TP/SL while a partially filled open order with attached SL still rests!
-    const hasPartialOpenWithTpSl = Array.from(this.orders.values()).some(
-      (o) =>
+    let hasPartialOpenWithTpSl = false;
+    for (const o of this.orders.active.values()) {
+      if (
         o.symbol === sym &&
         o.stopOrderType === '' &&
         o.orderStatus === 'PartiallyFilled' &&
         o.leavesQty > 0 &&
         o.attachedStopLoss > 0
-    );
+      ) {
+        hasPartialOpenWithTpSl = true;
+        break;
+      }
+    }
     if (hasPartialOpenWithTpSl) {
       return this.reply(
         method,
@@ -2060,16 +2156,31 @@ export class BybitV5DigitalTwin {
       startMs = endMs - SEVEN_DAYS_MS;
     }
 
-    const matching = this.closedPnlHistory
-      .filter(
-        (c) =>
-          c.visibleAtMs <= this.nowMs &&
-          (!normSym || c.symbol === normSym) &&
-          c.updatedTime >= startMs &&
-          c.updatedTime <= endMs
-      )
-      .sort((a, b) => b.updatedTime - a.updatedTime)
-      .slice(0, limit);
+    const matching: TwinClosedPnlRecord[] = [];
+    if (this.closedPnlMonotonic) {
+      for (let i = this.closedPnlHistory.length - 1; i >= 0; i--) {
+        const c = this.closedPnlHistory[i];
+        if (c.updatedTime < startMs) break;
+        if (c.visibleAtMs <= this.nowMs && (!normSym || c.symbol === normSym) && c.updatedTime <= endMs) {
+          matching.push(c);
+          if (matching.length >= limit) break;
+        }
+      }
+      matching.sort((a, b) => b.updatedTime - a.updatedTime);
+    } else {
+      matching.push(
+        ...this.closedPnlHistory
+          .filter(
+            (c) =>
+              c.visibleAtMs <= this.nowMs &&
+              (!normSym || c.symbol === normSym) &&
+              c.updatedTime >= startMs &&
+              c.updatedTime <= endMs
+          )
+          .sort((a, b) => b.updatedTime - a.updatedTime)
+          .slice(0, limit)
+      );
+    }
 
     const list = matching.map((c) => ({
       symbol: c.symbol,
@@ -2128,9 +2239,23 @@ export class BybitV5DigitalTwin {
       return this.reply(method, endpoint, 0, 'OK', { list: [], nextPageCursor: '' });
     }
 
-    const allMatching = this.fundingHistory
-      .filter((f) => f.transactionTime >= startMs && f.transactionTime <= endMs)
-      .sort((a, b) => b.transactionTime - a.transactionTime || b.id.localeCompare(a.id));
+    const allMatching: TwinFundingRecord[] = [];
+    if (this.fundingMonotonic) {
+      for (let i = this.fundingHistory.length - 1; i >= 0; i--) {
+        const f = this.fundingHistory[i];
+        if (f.transactionTime < startMs) break;
+        if (f.transactionTime <= endMs) {
+          allMatching.push(f);
+        }
+      }
+      allMatching.sort((a, b) => b.transactionTime - a.transactionTime || b.id.localeCompare(a.id));
+    } else {
+      allMatching.push(
+        ...this.fundingHistory
+          .filter((f) => f.transactionTime >= startMs && f.transactionTime <= endMs)
+          .sort((a, b) => b.transactionTime - a.transactionTime || b.id.localeCompare(a.id))
+      );
+    }
     const matching = allMatching.slice(offset, offset + limit);
     const nextOffset = offset + matching.length;
     const nextPageCursor = nextOffset < allMatching.length ? String(nextOffset) : '';
