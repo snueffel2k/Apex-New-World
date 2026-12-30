@@ -228,6 +228,32 @@ export async function runFullStackReplay(
   const lastPriceWickBps = opts.lastPriceWickBps ?? presetCal?.lastPriceWickBps ?? 0;
   const exitOnlyWick = opts.exitOnlyWick ?? presetCal?.exitOnlyWick;
 
+  const deliveryMap = new Map<string, number>();
+  if (opts.deliveryTimeBySymbol) {
+    for (const [k, v] of opts.deliveryTimeBySymbol.entries()) {
+      if (Number.isFinite(v) && v > 0) deliveryMap.set(normalizeBybitSymbol(k), v);
+    }
+  }
+  const alignedStart = Math.ceil(opts.startMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+  const alignedEnd = Math.floor(opts.endMs / ONE_HOUR_MS) * ONE_HOUR_MS;
+
+  // Causal instrument specs: a contract whose snapshot status is 'Closed' today but whose
+  // `deliveryTimeMs` lies strictly in the future relative to `alignedStart` WAS actively
+  // `'Trading'` until `deliveryTimeMs`. Passing future `'Closed'` status into `ExecutionEngineV7`
+  // retroactively triggers `NEW-01_CONTRACT_NOT_TRADING` years before delisting (survivorship bias).
+  const causalInstruments = opts.instruments ? new Map<string, BybitInstrumentSpec>() : undefined;
+  if (opts.instruments && causalInstruments) {
+    for (const [rawSym, spec] of opts.instruments.entries()) {
+      const sym = normalizeBybitSymbol(rawSym);
+      const deliveryMs = deliveryMap.get(sym);
+      const causallyTrading =
+        spec.contractStatus === 'Closed' &&
+        deliveryMs !== undefined &&
+        deliveryMs > alignedStart;
+      causalInstruments.set(sym, causallyTrading ? { ...spec, contractStatus: 'Trading' } : { ...spec });
+    }
+  }
+
   const twin = new BybitV5DigitalTwin({
     ...(presetCal
       ? {
@@ -247,7 +273,7 @@ export async function runFullStackReplay(
     ...opts.twinOptions,
     initialEquityUsd,
     nowMs: opts.startMs,
-    instruments: opts.instruments,
+    instruments: causalInstruments,
   });
 
   const barIndexMap1h = new Map<string, Map<number, OhlcvBar>>();
@@ -376,41 +402,33 @@ export async function runFullStackReplay(
       const idx = binarySearchBarAtOrBefore(all, curHourOpen);
       if (idx < 0) continue;
       const startIdx = Math.max(0, idx - windowBars);
-      const slice = all.slice(startIdx, idx + 1).map((b) => {
-        if (b.open_time === curHourOpen && formingStage === 'OPEN') {
-          return {
-            open_time: b.open_time,
-            open: b.open,
-            high: b.open,
-            low: b.open,
-            close: b.open,
+      const slice = all.slice(startIdx, idx + 1);
+      if (formingStage === 'OPEN' && slice.length > 0) {
+        const last = slice[slice.length - 1];
+        if (last.open_time === curHourOpen) {
+          slice[slice.length - 1] = {
+            open_time: last.open_time,
+            open: last.open,
+            high: last.open,
+            low: last.open,
+            close: last.open,
             volume: 0,
           };
         }
-        return b;
-      });
+      }
       out.set(sym, slice);
     }
     return out;
   };
 
-  const alignedStart = Math.ceil(opts.startMs / ONE_HOUR_MS) * ONE_HOUR_MS;
-  const alignedEnd = Math.floor(opts.endMs / ONE_HOUR_MS) * ONE_HOUR_MS;
-
   // Track latest causal funding rate & interval per symbol (default +1.0 bp = 0.0001, 480m) across the replay timeline
   const lastFundingBySymbol = new Map<string, number>();
   const lastIntervalMinBySymbol = new Map<string, number>();
   const delistedSet = new Set<string>();
-  const deliveryMap = new Map<string, number>();
-  if (opts.deliveryTimeBySymbol) {
-    for (const [k, v] of opts.deliveryTimeBySymbol.entries()) {
-      if (Number.isFinite(v) && v > 0) deliveryMap.set(normalizeBybitSymbol(k), v);
-    }
-  }
 
   for (const sym of symbols) {
     let seedRate = 0.0001;
-    let seedIntervalMin = opts.instruments?.get(sym)?.fundingIntervalMin ?? 480;
+    let seedIntervalMin = causalInstruments?.get(sym)?.fundingIntervalMin ?? 480;
     const derivedIntervalPoints: TwinFundingIntervalPoint[] = [];
 
     const symFunding = opts.fundingBySymbol?.get(sym);
@@ -452,27 +470,28 @@ export async function runFullStackReplay(
     twin.setFundingRate(sym, seedRate, seedIntervalMin);
   }
 
+  const envScopeStatic = config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+
   try {
     for (let hourOpenMs = alignedStart; hourOpenMs <= alignedEnd; hourOpenMs += ONE_HOUR_MS) {
       twin.nowMs = hourOpenMs;
-
-      // 1. Set exact hour-boundary quotes from the just-closed (hourOpenMs - 1h) bar's close
       const prevBarOpenMs = hourOpenMs - ONE_HOUR_MS;
-      for (const sym of symbols) {
-        if (delistedSet.has(sym)) continue;
-        const prevBar = barIndexMap1h.get(sym)?.get(prevBarOpenMs);
-        const curBar = barIndexMap1h.get(sym)?.get(hourOpenMs);
-        const refPrice = prevBar?.close ?? curBar?.open;
-        if (refPrice !== undefined && refPrice > 0) {
-          twin.setPriceQuote(sym, refPrice, refPrice);
-        }
 
-        // 1b. Native deliveryTime delisting settlement (before funding/reconcile/scan on or after deliveryTime)
-        const deliveryMs = deliveryMap.get(sym);
-        if (deliveryMs !== undefined && hourOpenMs >= deliveryMs) {
+      // 1a. Native deliveryTime delisting settlement (check only symbols with scheduled deliveryTimeMs)
+      if (deliveryMap.size > 0) {
+        for (const [sym, deliveryMs] of deliveryMap.entries()) {
+          if (delistedSet.has(sym) || hourOpenMs < deliveryMs) continue;
+          const prevBar = barIndexMap1h.get(sym)?.get(prevBarOpenMs);
+          const curBar = barIndexMap1h.get(sym)?.get(hourOpenMs);
+          const refPrice = prevBar?.close ?? curBar?.open;
+          if (refPrice !== undefined && refPrice > 0) {
+            twin.setPriceQuote(sym, refPrice, refPrice);
+          }
           delistedSet.add(sym);
-          const envScopeDelist =
-            config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
+          const curSpec = causalInstruments?.get(sym);
+          if (curSpec && causalInstruments) {
+            causalInstruments.set(sym, { ...curSpec, contractStatus: 'Closed' });
+          }
           if (config.executionMode === 'AUTO_LIVE') {
             twin.delistSymbol(sym, {
               tsMs: hourOpenMs,
@@ -481,7 +500,7 @@ export async function runFullStackReplay(
               feeRate: opts.delistingFeeRate,
             });
           }
-          for (const ord of store.getPendingOrders(config.executionMode, envScopeDelist)) {
+          for (const ord of store.getPendingOrders(config.executionMode, envScopeStatic)) {
             if (normalizeBybitSymbol(ord.symbol) === sym) {
               store.updateOrderStatus({
                 orderLinkId: ord.orderLinkId,
@@ -494,8 +513,35 @@ export async function runFullStackReplay(
         }
       }
 
-      // 2. Causally sync ticker fundingRate & fundingIntervalHour on Digital Twin for ALL active symbols
-      //    and apply real historical funding settlements on open live positions at hour boundary
+      // Check whether this hour needs quotes/funding synced into Digital Twin
+      const openPosStart = store.getOpenPositions(config.executionMode, envScopeStatic);
+      const pendingStart = store.getPendingOrders(config.executionMode, envScopeStatic);
+      const hasActiveState =
+        openPosStart.length > 0 || pendingStart.length > 0 || twin.positions.size > 0;
+      const isS4bRebalanceHourEarly =
+        config.s4bEnabled &&
+        new Date(hourOpenMs).getUTCHours() === config.s4bRebalanceUtcHour;
+      const needsTwinSync =
+        hasActiveState ||
+        !opts.activeSignalHours ||
+        opts.activeSignalHours.has(hourOpenMs) ||
+        isS4bRebalanceHourEarly;
+
+      // 1b. Set exact hour-boundary quotes when active or scanning
+      if (needsTwinSync) {
+        for (const sym of symbols) {
+          if (delistedSet.has(sym)) continue;
+          const prevBar = barIndexMap1h.get(sym)?.get(prevBarOpenMs);
+          const curBar = barIndexMap1h.get(sym)?.get(hourOpenMs);
+          const refPrice = prevBar?.close ?? curBar?.open;
+          if (refPrice !== undefined && refPrice > 0) {
+            twin.setPriceQuote(sym, refPrice, refPrice);
+          }
+        }
+      }
+
+      // 2. Causally track historical funding rates & intervals, apply settlements on open positions,
+      //    and sync ticker fundingRate/fundingIntervalHour into Digital Twin whenever active or scanning
       for (const sym of symbols) {
         if (delistedSet.has(sym)) continue;
         const explicitIv = opts.fundingIntervalBySymbol?.get(sym)?.get(hourOpenMs);
@@ -503,29 +549,38 @@ export async function runFullStackReplay(
           lastIntervalMinBySymbol.set(sym, explicitIv);
         }
         const hourRate = opts.fundingBySymbol?.get(sym)?.get(hourOpenMs);
-        const causalIv =
-          explicitIv ??
-          twin.resolveFundingIntervalMin(sym, hourOpenMs) ??
-          lastIntervalMinBySymbol.get(sym) ??
-          480;
-        lastIntervalMinBySymbol.set(sym, causalIv);
         if (hourRate !== undefined && Number.isFinite(hourRate)) {
           lastFundingBySymbol.set(sym, hourRate);
-          twin.setFundingRate(sym, hourRate, causalIv);
-          if (config.executionMode === 'AUTO_LIVE' && twin.positions.has(sym) && hourRate !== 0) {
+        }
+        if (needsTwinSync) {
+          const causalIv =
+            explicitIv ??
+            twin.resolveFundingIntervalMin(sym, hourOpenMs) ??
+            lastIntervalMinBySymbol.get(sym) ??
+            480;
+          lastIntervalMinBySymbol.set(sym, causalIv);
+          const effectiveRate =
+            hourRate !== undefined && Number.isFinite(hourRate)
+              ? hourRate
+              : (lastFundingBySymbol.get(sym) ?? 0.0001);
+          twin.setFundingRate(sym, effectiveRate, causalIv);
+          if (
+            hourRate !== undefined &&
+            Number.isFinite(hourRate) &&
+            config.executionMode === 'AUTO_LIVE' &&
+            twin.positions.has(sym) &&
+            hourRate !== 0
+          ) {
             twin.applyFundingRate(sym, hourRate, hourOpenMs);
           }
-        } else {
-          const currentRate = lastFundingBySymbol.get(sym) ?? 0.0001;
-          twin.setFundingRate(sym, currentRate, causalIv);
         }
       }
 
       // 3. At XX:00:03 UTC: Reconcile closed-1h-bar BAR_1H_MARK Chandelier ratchets & Time-Stops BEFORE new scan!
       twin.nowMs = hourOpenMs + 3_000;
       const activeForMorningRec = new Set<string>([
-        ...store.getOpenPositions(config.executionMode, config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined).map((p) => p.symbol),
-        ...store.getPendingOrders(config.executionMode, config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined).map((o) => o.symbol),
+        ...openPosStart.map((p) => p.symbol),
+        ...pendingStart.map((o) => o.symbol),
         ...twin.positions.keys(),
       ]);
       if (activeForMorningRec.size > 0) {
@@ -533,7 +588,7 @@ export async function runFullStackReplay(
         await watchdog.reconcileOnce({
           nowMs: twin.nowMs,
           bars1hBySymbol: visMorning,
-          instrumentOverrides: opts.instruments,
+          instrumentOverrides: causalInstruments,
         });
       }
 
@@ -598,7 +653,7 @@ export async function runFullStackReplay(
             bars1hBySymbol: direct1h,
             bars4hBySymbol: direct4h,
             macroEvents: opts.macroEvents,
-            instrumentOverrides: opts.instruments,
+            instrumentOverrides: causalInstruments,
             pitRankBySymbol,
             klineRollRetryDelayMs: 0,
             postOnlyVerifyDelayMs: 0,
@@ -618,7 +673,7 @@ export async function runFullStackReplay(
           await watchdog.reconcileOnce({
             nowMs: twin.nowMs,
             bars1hBySymbol: buildVisibleBarsMap(activePostScan, twin.nowMs, 'OPEN'),
-            instrumentOverrides: opts.instruments,
+            instrumentOverrides: causalInstruments,
           });
           oracle.assertPostReconcileInvariants({
             twin,
@@ -627,6 +682,7 @@ export async function runFullStackReplay(
             config,
             initialEquityUsd,
             alertTimestampsByKey,
+            incrementalClosedCheck: true,
           });
         }
       }
@@ -634,7 +690,8 @@ export async function runFullStackReplay(
       // 5b. At XX:00:30 UTC: Expire any multi-hour TTL pending orders (e.g. S4B 120m placed 2h prior at 00:00:05)
       //     BEFORE stepping the new hour's intrabar range so they cannot leak into a 3rd hour!
       const envScopeLoop = config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined;
-      const expiringAtBoundary = store.getPendingOrders(config.executionMode, envScopeLoop).filter((o) => {
+      const pendingBefore30 = store.getPendingOrders(config.executionMode, envScopeLoop);
+      const expiringAtBoundary = pendingBefore30.filter((o) => {
         const orderTtlMs =
           o.limitTtlMs ?? (o.sleeve === 'S4B_XSEC' ? config.s4bLimitTtlMs : config.limitTtlMs);
         return hourOpenMs + 30_000 - o.createdAtMs >= orderTtlMs;
@@ -645,7 +702,7 @@ export async function runFullStackReplay(
         await watchdog.reconcileOnce({
           nowMs: twin.nowMs,
           bars1hBySymbol: buildVisibleBarsMap(expiringSyms, twin.nowMs, 'OPEN'),
-          instrumentOverrides: opts.instruments,
+          instrumentOverrides: causalInstruments,
         });
         if (config.executionMode === 'AUTO_LIVE') {
           oracle.assertPostReconcileInvariants({
@@ -655,27 +712,23 @@ export async function runFullStackReplay(
             config,
             initialEquityUsd,
             alertTimestampsByKey,
+            incrementalClosedCheck: true,
           });
         }
       }
 
       // 6. Step intrabar OHLC progression across active symbols (`XX:00:30 .. XX:35:00`)
+      const openDbPreStep = store.getOpenPositions(config.executionMode, envScopeLoop);
+      const pendingPreStep =
+        expiringAtBoundary.length > 0
+          ? store.getPendingOrders(config.executionMode, envScopeLoop)
+          : pendingBefore30;
       const activeIntrabar = new Set<string>([
-        ...store
-          .getOpenPositions(
-            config.executionMode,
-            config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined
-          )
-          .map((p) => p.symbol),
-        ...store
-          .getPendingOrders(
-            config.executionMode,
-            config.executionMode === 'AUTO_LIVE' ? config.bybitEnvironment : undefined
-          )
-          .map((o) => o.symbol),
+        ...openDbPreStep.map((p) => p.symbol),
+        ...pendingPreStep.map((o) => o.symbol),
         ...twin.positions.keys(),
       ]);
-      for (const ord of twin.orders.values()) {
+      for (const ord of twin.getActiveOrders()) {
         if (ord.stopOrderType === '' && (ord.orderStatus === 'New' || ord.orderStatus === 'PartiallyFilled')) {
           activeIntrabar.add(ord.symbol);
         }
@@ -699,10 +752,11 @@ export async function runFullStackReplay(
           }
         }
         twin.nowMs = hourOpenMs + 35 * 60_000;
+        const visFullBar = buildVisibleBarsMap(activeIntrabar, twin.nowMs, 'FULL_BAR');
         await watchdog.reconcileOnce({
           nowMs: twin.nowMs,
-          bars1hBySymbol: buildVisibleBarsMap(activeIntrabar, twin.nowMs, 'FULL_BAR'),
-          instrumentOverrides: opts.instruments,
+          bars1hBySymbol: visFullBar,
+          instrumentOverrides: causalInstruments,
         });
         if (config.executionMode === 'AUTO_LIVE') {
           oracle.assertPostReconcileInvariants({
@@ -712,25 +766,63 @@ export async function runFullStackReplay(
             config,
             initialEquityUsd,
             alertTimestampsByKey,
+            incrementalClosedCheck: true,
           });
         }
 
-        // 7. At XX:46:00 UTC (> 45m TTL): Cancel stale resting POST_ONLY orders & settle delayed closed-pnl
-        twin.nowMs = hourOpenMs + 46 * 60_000;
-        await watchdog.reconcileOnce({
-          nowMs: twin.nowMs,
-          bars1hBySymbol: buildVisibleBarsMap(activeIntrabar, twin.nowMs, 'FULL_BAR'),
-          instrumentOverrides: opts.instruments,
-        });
+        // 7. At XX:46:00 UTC (> 45m TTL): Cancel stale resting POST_ONLY orders & settle delayed closed-pnl.
+        //    Fast-skip ONLY when provably a no-op (zero pending orders, zero active exchange entry orders,
+        //    zero unsettled closed-pnl, DB/exchange position counts equal, zero forced exits, zero imminent time-stop).
+        const ts46Ms = hourOpenMs + 46 * 60_000;
+        const pendingAfter35 = store.getPendingOrders(config.executionMode, envScopeLoop);
+        const openAfter35 = store.getOpenPositions(config.executionMode, envScopeLoop);
+        let hasActiveExEntry = false;
         if (config.executionMode === 'AUTO_LIVE') {
-          oracle.assertPostReconcileInvariants({
-            twin,
-            store,
-            watchdog,
-            config,
-            initialEquityUsd,
-            alertTimestampsByKey,
+          for (const ord of twin.getActiveOrders()) {
+            if (
+              ord.stopOrderType === '' &&
+              !ord.reduceOnly &&
+              (ord.orderStatus === 'New' || ord.orderStatus === 'PartiallyFilled')
+            ) {
+              hasActiveExEntry = true;
+              break;
+            }
+          }
+        }
+        const hasImminentTimeStop = openAfter35.some((p) => {
+          const tsHours =
+            p.timeStopHours ??
+            (p.sleeve === 'S4B_XSEC' ? config.s4bTimeStopHours : config.timeStopHours);
+          if (!tsHours || tsHours <= 0) return false;
+          const anchor = p.timeStopAnchorMs && p.timeStopAnchorMs > 0 ? p.timeStopAnchorMs : p.openedAtMs;
+          return anchor + tsHours * ONE_HOUR_MS <= ts46Ms;
+        });
+        const needs46Reconcile =
+          pendingAfter35.length > 0 ||
+          hasActiveExEntry ||
+          hasImminentTimeStop ||
+          openAfter35.some((p) => watchdog.hasActiveForcedExit(p.id)) ||
+          (config.executionMode === 'AUTO_LIVE' &&
+            (openAfter35.length !== twin.positions.size || twin.hasUnsettledClosedPnl(ts46Ms)));
+
+        twin.nowMs = ts46Ms;
+        if (needs46Reconcile) {
+          await watchdog.reconcileOnce({
+            nowMs: twin.nowMs,
+            bars1hBySymbol: visFullBar,
+            instrumentOverrides: causalInstruments,
           });
+          if (config.executionMode === 'AUTO_LIVE') {
+            oracle.assertPostReconcileInvariants({
+              twin,
+              store,
+              watchdog,
+              config,
+              initialEquityUsd,
+              alertTimestampsByKey,
+              incrementalClosedCheck: true,
+            });
+          }
         }
       }
 
@@ -768,7 +860,7 @@ export async function runFullStackReplay(
         twin.nowMs += Math.max(5_000, twin.closedPnlSettlementDelayMs + 2_000);
         await watchdog.reconcileOnce({
           nowMs: twin.nowMs,
-          instrumentOverrides: opts.instruments,
+          instrumentOverrides: causalInstruments,
         });
         oracle.assertPostReconcileInvariants({
           twin,
