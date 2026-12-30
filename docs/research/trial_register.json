@@ -1,8 +1,8 @@
 {
   "schema_version": "2.0.0",
   "schemaVersion": 2,
-  "K": 7,
-  "updated_at": "2026-12-27T21:45:00.000Z",
+  "K": 10,
+  "updated_at": "2026-12-30T19:40:00.000Z",
   "baseline_ref": "artifacts/trial_register.json",
   "k_eff_accounting": {
     "k_eff_legacy_v71_estimate": [
@@ -2265,6 +2265,129 @@
       "dsr": null,
       "diagnostics": {
         "failure_reason": "Reactivated shorts too early in bull regimes; worst Era 1 OOS (-27.51R, PF 0.864) and triggered 25% kill-switch in Era 0 2021 C2."
+      }
+    },
+    {
+      "trial_id": "K8_WAVE1_HS3_1_BULL_RS_COMP_BREAKOUT",
+      "k_index": 8,
+      "phase": "SLEEVE3_WAVE1_ERA2_DISCOVERY",
+      "sleeve": "H_S3_1_BULL_RS_COMP",
+      "created_at": "2026-12-30T15:30:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "spec_sha256": "2747f601045d71c523c2f7e2ada3870541eb7df6d72114641cf2fcd84be42787",
+      "parameter_delta": {
+        "regimeGate": "all40BullShare>0.55 && maj10BullShare>0.50",
+        "rsTopFrac14dVsBtc": 0.25,
+        "volCompAtr6OverAtr42Max": 0.75,
+        "breakoutBars4h": 18,
+        "maxFunding8hBps": 5.0,
+        "slAtrMult4hClamp": "2.0*[2%,6%]",
+        "trail": "0.6R/1.6R",
+        "timeStopHours": 120,
+        "s3MaxSlots": 2
+      },
+      "hypothesis": "Bull-regime cross-sectional RS-14d top-quartile altcoins breaking out of 4h volatility compression with non-overheated funding capture bull-drought alpha orthogonal to E1_PURE and S4B_SHORT.",
+      "status": "FAST_FAIL_ERA2",
+      "holdout_unlocked": false,
+      "metrics": {
+        "era2_2000_c1_n": 21,
+        "era2_2000_c1_net_r": -17.19,
+        "era2_2000_c1_avg_r": -0.8186,
+        "era2_2000_c1_pf": 0.109,
+        "era2_2000_c1_ex_top3_r": -18.7,
+        "era2_700_lot_drop_pct": 0.0,
+        "era2_plateau_pos_pct": 0.0,
+        "era2_sub5_sr_lift": -0.315,
+        "era2_sub5_base_rej": 0,
+        "era2_corr_vs_e1": -0.0157
+      },
+      "dsr": null,
+      "diagnostics": {
+        "failure_reason": "Unconditional 0bp forward drift deeply negative (+4h -1.26%, +24h -4.23%, +120h -6.19%); 0/8 plateau neighbors positive. Era 1 OOS & Era 0 kept sealed."
+      }
+    },
+    {
+      "trial_id": "K9_WAVE1_HS3_2_MICRO_WASHOUT_SNAPBACK",
+      "k_index": 9,
+      "phase": "SLEEVE3_WAVE1_ERA2_DISCOVERY",
+      "sleeve": "H_S3_2_MICRO_WASHOUT",
+      "created_at": "2026-12-30T15:30:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "spec_sha256": "2747f601045d71c523c2f7e2ada3870541eb7df6d72114641cf2fcd84be42787",
+      "parameter_delta": {
+        "antiKnifeGate": "all40BullShare>0.40 && ret30d>-25%",
+        "oiDrop24hMaxPct": -8.0,
+        "basis4hMaxBps": -5.0,
+        "antiCrowdingAcctRatio": "avg<=0.65 || delta24h<=0",
+        "stabilizationTrigger": "4h_close>open",
+        "slAtrMult4hClamp": "2.0*[2%,7%]",
+        "trail": "0.6R/1.4R",
+        "timeStopHours": 72,
+        "s3MaxSlots": 2
+      },
+      "hypothesis": "Long snapback after forced 24h leverage washout (OI drop + negative perp-spot basis + non-crowded retail ratio + green 4h close) captures Bull/Chop pullbacks while filtering falling knives.",
+      "status": "FAST_FAIL_ERA2",
+      "holdout_unlocked": false,
+      "metrics": {
+        "era2_2000_c1_n": 62,
+        "era2_2000_c1_net_r": -0.94,
+        "era2_2000_c1_avg_r": -0.0152,
+        "era2_2000_c1_pf": 0.971,
+        "era2_2000_c1_ex_top3_r": -12.67,
+        "era2_2000_realistic_net_r": 0.31,
+        "era2_700_lot_drop_pct": 0.0,
+        "era2_plateau_pos_pct": 25.0,
+        "era2_sub5_sr_lift": -0.299,
+        "era2_sub5_base_rej": 0,
+        "era2_corr_vs_e1": 0.129
+      },
+      "dsr": null,
+      "diagnostics": {
+        "failure_reason": "Short-lived +12h raw bounce (+1.04%) decays by +24h; +1.74R gross wiped out by -2.73R C1 VIP-0 fees; exTop3=-12.67R and 2/8 plateau positive (0/8 with exTop3>0). Era 1 OOS & Era 0 kept sealed."
+      }
+    },
+    {
+      "trial_id": "K10_WAVE1_HS3_3_XSEC_FUNDING_CARRY_PAIR",
+      "k_index": 10,
+      "phase": "SLEEVE3_WAVE1_ERA2_DISCOVERY",
+      "sleeve": "H_S3_3_XSEC_CARRY",
+      "created_at": "2026-12-30T15:30:00Z",
+      "is_neighbor_check": false,
+      "preset": "C1_VIP0_BASE",
+      "spec_sha256": "2747f601045d71c523c2f7e2ada3870541eb7df6d72114641cf2fcd84be42787",
+      "parameter_delta": {
+        "pairStructure": "ALT_SHORT_VS_ALT_LONG (ALT_VS_BTC failed Gate-0 100% $700 lot-drop)",
+        "minSpread3d8hBps": 3.5,
+        "holdHours": 336,
+        "pairSlPct": 10.0,
+        "legHwSlPct": 15.0,
+        "atomicSlots": 2
+      },
+      "hypothesis": "Market-neutral 2-leg funding-carry pair (short highest 3d-avg funding alt vs long lowest funding alt in PIT-40) harvests leverage demand during quiet bull/chop droughts.",
+      "status": "FAST_FAIL_ERA2",
+      "holdout_unlocked": false,
+      "metrics": {
+        "era2_2000_c1_n": 108,
+        "era2_2000_c1_net_r": 9.25,
+        "era2_2000_c1_avg_r": 0.0857,
+        "era2_2000_c1_pf": 1.157,
+        "era2_2000_c1_ex_top3_r": -7.92,
+        "era2_2000_c1_funding_r": 5.54,
+        "era2_2000_c1_fee_r": -5.15,
+        "era2_realized_carry_to_fee_mult": 1.08,
+        "era2_early_stopout_pct": 85.2,
+        "era2_700_lot_drop_pct": 0.0,
+        "era2_plateau_pos_pct": 100.0,
+        "era2_plateau_extop3_pos_pct": 0.0,
+        "era2_sub5_sr_lift": -0.481,
+        "era2_true_uncoupled_sr_lift": 0.013,
+        "era2_sub5_base_rej": 0
+      },
+      "dsr": null,
+      "diagnostics": {
+        "failure_reason": "85.2% early price-noise stop-outs cut hold from 14d to 4.84d and crushed realized carry/fee multiple from Gate-0 3.04x to 1.08x (+0.39R net carry over 24M); standalone +9.25R entirely from 3 price-dispersion outliers (exTop3=-7.92R, 0/6 plateau exTop3>0); atomic 2-slot SUBORDINATE_5 collapses (-23.83R, UW 360d) and even true uncoupled worsens MaxDD/UW/G5. Era 1 OOS & Era 0 kept sealed."
       }
     }
   ]
