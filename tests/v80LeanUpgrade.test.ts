@@ -742,9 +742,9 @@ test('v8.0-LEAN T5 (M-11 + M-14): S4B rejects non-negative SHORT scores and rank
 });
 
 // ============================================================================
-// T6: [M-20] MMR Leverage Hardening + Governance Trial Register Integrity (K=7 vs artifacts K=0)
+// T6: [M-20] MMR Leverage Hardening + Governance Trial Register Integrity (append-only docs K>=10 vs artifacts K=0)
 // ============================================================================
-test('v8.0-LEAN T6 (M-20 + Governance): computeZeroLiqLeverage uses 55/slDistPct and trial registers preserve K=7 (docs) and K=0 (artifacts)', () => {
+test('v8.0-LEAN T6 (M-20 + Governance): computeZeroLiqLeverage uses 55/slDistPct and trial registers preserve append-only K>=10 (docs) and K=0 (artifacts)', () => {
   assert.equal(computeZeroLiqLeverage(5.0), 10);
   assert.equal(computeZeroLiqLeverage(6.0), 9);
   assert.equal(computeZeroLiqLeverage(6.4), 8);
@@ -754,11 +754,32 @@ test('v8.0-LEAN T6 (M-20 + Governance): computeZeroLiqLeverage uses 55/slDistPct
 
   const docsRegister = JSON.parse(
     fs.readFileSync(path.resolve('docs/research/trial_register.json'), 'utf8')
-  ) as { K: number; trials: Array<{ trial_id: string; status: string }> };
-  assert.equal(docsRegister.K, 7);
+  ) as {
+    K: number;
+    trials: Array<{
+      trial_id: string;
+      k_index?: number | null;
+      status: string;
+      holdout_unlocked?: boolean;
+    }>;
+  };
+  const maxKIndex = docsRegister.trials.reduce(
+    (mx, t) => (typeof t.k_index === 'number' ? Math.max(mx, t.k_index) : mx),
+    0
+  );
+  assert.ok(docsRegister.K >= 10, `Expected append-only docs trial_register K >= 10 (got ${docsRegister.K})`);
+  assert.equal(docsRegister.K, maxKIndex, 'docs/research/trial_register.json header K must match max(k_index)');
+
   const v80Trial = docsRegister.trials.find((t) => t.trial_id === 'K3_V80_LEAN_B0_HARDENED_PIT40');
   assert.ok(v80Trial, 'Expected K3_V80_LEAN_B0_HARDENED_PIT40 in docs/research/trial_register.json');
   assert.equal(v80Trial.status, 'PROMOTED_V80_LEAN');
+
+  for (const k of [8, 9, 10]) {
+    const w1 = docsRegister.trials.find((t) => t.k_index === k);
+    assert.ok(w1, `Expected Wave-1 K=${k} entry in docs/research/trial_register.json`);
+    assert.equal(w1.status, 'FAST_FAIL_ERA2');
+    assert.equal(w1.holdout_unlocked, false);
+  }
 
   const artifactsRegister = JSON.parse(
     fs.readFileSync(path.resolve('artifacts/trial_register.json'), 'utf8')
