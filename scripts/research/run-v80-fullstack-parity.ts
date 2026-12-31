@@ -893,6 +893,87 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (mode === 'era0-med180') {
+    const startMs = parseDateMs('2021-01-01');
+    const endMs = parseDateMs('2022-11-30T23:00:00Z');
+    console.log(`[ERA0-MED180] Loading ${values.db} (minMat=90d, medTurn=180d, M-14 ON)...`);
+    const data = loadPitDataset(
+      values.db ?? 'data/research_era0_binance_2021.sqlite',
+      startMs,
+      endMs,
+      90,
+      undefined,
+      180
+    );
+    const regimeMap = buildDailyRegimeMap(data);
+    const cfg = buildV80LeanConfig({ s4bPriorityAt00Utc: true });
+    const activeSignalHours = buildActiveSignalHoursSuperset(data, cfg);
+    console.log(`[ERA0-MED180] Symbols=${data.symbols.length} activeSignalHours=${activeSignalHours.size}`);
+
+    const allCells: Array<{ eq: number; preset: CostPresetId; tag: string; fileTag: string }> = [
+      { eq: 2000, preset: 'C1_VIP0_BASE', tag: 'era0_med180_2000_c1', fileTag: 'c1' },
+      { eq: 2000, preset: 'C2_POST_CASCADE', tag: 'era0_med180_2000_c2', fileTag: 'c2' },
+      { eq: 700, preset: 'C1_VIP0_BASE', tag: 'era0_med180_700_c1', fileTag: 'c1_700' },
+      { eq: 700, preset: 'C2_POST_CASCADE', tag: 'era0_med180_700_c2', fileTag: 'c2_700' },
+    ];
+    const filterSet = values.cells
+      ? new Set(values.cells.split(',').map((s) => s.trim()).filter(Boolean))
+      : null;
+    const cells = filterSet ? allCells.filter((c) => filterSet.has(c.tag)) : allCells;
+    const results: Record<string, unknown> = {
+      generatedAtUtc: new Date().toISOString(),
+      scheduleHash: data.pitSchedule.scheduleHash,
+      universeCount: data.symbols.length,
+      activeSignalHoursCount: activeSignalHours.size,
+      cells: {},
+    };
+    const summaryPath = path.join(outDir, 'era0_med180_matrix_summary.json');
+
+    for (const cell of cells) {
+      const t0 = Date.now();
+      const res = await runFullStackReplay({
+        symbols: data.symbols,
+        pitUniverseResolver: (tsMs: number) => resolvePitUniverseForTs(data.pitSchedule, tsMs),
+        pitRankResolver: (tsMs: number) => resolvePitRankMapForTs(data.pitSchedule, tsMs),
+        bars1hBySymbol: data.bars1hBySymbol,
+        bars4hBySymbol: data.bars4hBySymbol,
+        fundingBySymbol: data.fundingBySymbol,
+        deliveryTimeBySymbol: data.deliveryTimeBySymbol,
+        instruments: data.instruments,
+        startMs,
+        endMs,
+        initialEquityUsd: cell.eq,
+        slippagePreset: cell.preset,
+        passBarsDirectlyToScan: true,
+        exitOnlyWick: true,
+        activeSignalHours,
+        configOverrides: cfg,
+      });
+      const elapsedSec = Number(((Date.now() - t0) / 1000).toFixed(2));
+      const summary = summarizeCell(cell.tag, res, startMs, endMs, cell.eq, cell.preset, 15, 10_000);
+      (results.cells as Record<string, unknown>)[cell.tag] = { ...summary, elapsedSec };
+      console.log(
+        `[ERA0-MED180 ${cell.tag}] elapsed=${elapsedSec}s trades=${res.totalTrades} (E1=${summary.e1Trades}:${summary.e1NetTrueR}R/PF${summary.e1Pf} / S4B=${summary.s4bTrades}:${summary.s4bNetTrueR}R/PF${summary.s4bPf}) portR=${summary.netPortfolioR}R SR=${summary.sharpeAnn} eq=$${res.finalEquityUsd.toFixed(2)} dd=${res.maxDrawdownPct.toFixed(2)}% G5=${summary.g5ProbDd25Pct}% violations=${res.violations.length}`
+      );
+      exportCanonicalTradesCsv(
+        path.join(outDir, `v80_lean_trades_era0_med180_${cell.fileTag}.csv`),
+        res,
+        regimeMap,
+        'ERA0'
+      );
+      exportCanonicalDailyCsv(
+        path.join(outDir, `v80_lean_daily_returns_era0_med180_${cell.fileTag}.csv`),
+        res,
+        regimeMap,
+        startMs,
+        endMs,
+        'ERA0'
+      );
+      fs.writeFileSync(summaryPath, JSON.stringify(results, null, 2));
+    }
+    return;
+  }
+
   if (mode === 'full48m') {
     const startMs = parseDateMs('2022-12-01');
     const endMs = parseDateMs('2026-12-01');

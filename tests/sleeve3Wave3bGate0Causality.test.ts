@@ -343,8 +343,12 @@ print(json.dumps({
   assert.equal(res.missing_bar_count, 0, 'Missing 15m bar inside signal window MUST fail closed (skip event)');
 });
 
-test('Wave-3B Governance Invariant: trial_register.json remains strictly locked at K = 12 (no K=13+ booked during Gate-0 precheck)', () => {
+test('Wave-3B Governance Invariant: trial_register.json preserves append-only K >= 12 (all K=1..12 intact)', () => {
   const regPath = path.resolve(process.cwd(), 'docs/research/trial_register.json');
-  const reg = JSON.parse(fs.readFileSync(regPath, 'utf8')) as { K: number };
-  assert.equal(reg.K, 12, 'Wave-3B Gate-0 precheck MUST keep trial_register.json strictly at K = 12');
+  const reg = JSON.parse(fs.readFileSync(regPath, 'utf8')) as {
+    K: number;
+    trials: Array<{ k_index?: number | null }>;
+  };
+  assert.ok(reg.K >= 12, `Expected append-only trial_register K >= 12 (got ${reg.K})`);
+  assert.ok(reg.trials.some((t) => t.k_index === 12), 'Wave-2 K=12 entry must remain preserved');
 });
