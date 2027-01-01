@@ -12,5 +12,7 @@ data/*.sqlite-shm
 data/*.sqlite-wal
 data/*.sqlite.tmp
 data/backups/
+data/k13f_status.json
+data/k13f_status.json.tmp.*
 backups/
 .DS_Store
