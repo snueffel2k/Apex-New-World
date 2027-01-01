@@ -2008,7 +2008,7 @@ export class ExecutionEngineV7 {
       try {
         // [P1-EL-01] & [P1-CE-04]: Parallelize AUTO_LIVE pre-checks and enforce fail-closed One-Way mode check
         const [wallet, liveOrders, livePositions, posMode] = await Promise.all([
-          this.client.getWalletBalance('USDT'),
+          this.client.getWalletBalance('USDT', { useUtaTotalEquity: config.useUtaTotalEquity }),
           this.client.getOpenOrders(),
           this.client.getPositions(),
           this.client.checkOneWayPositionMode('BTCUSDT'),

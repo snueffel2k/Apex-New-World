@@ -11,8 +11,8 @@ Vor der Implementierung wurden die 4 Pflichtpunkte im bestehenden `v8.0-LEAN`-Co
 
 | # | Prüfpunkt | Verifizierter Befund | Auswirkung / Gate |
 | :-: | :--- | :--- | :--- |
-| **1** | **UTA-Equity-Basis in `v8.0-LEAN`** | **`[P1-LF-03]` in `src/server/execution/bybitV5Client.ts:662-699`:** `getWalletBalance('USDT')` bevorzugt **`coin[USDT].equity`** (Fallback `coin[USDT].walletBalance`) vor `account.totalEquity`. Sowohl Perp-Sizing (`executionEngineV7.ts:2010`) als auch der **30s-Intrabar-Kill-Switch** (`reconcilerWatchdog.ts:2140`) nutzen diesen Wert. | **HARTES LIVE-BLOCKER-GATE:** Ein `30 %`-Spot-Kauf auf demselben UTA senkt `coin[USDT].equity` sofort um `-30 %` (`$700 → $490`) und löst binnen `30 s` den permanenten `SAFE-04` `25 %`-Kill-Switch in `v8.0-LEAN` aus! **Lösung zwingend vor `LIVE` auf demselben UTA** (siehe § 4). |
-| **2** | **`SAFE-04` & Foreign-Bot-Isolierung** | `-4,0R / 24h` (`safetyKernel.ts:337`) summiert **reine Perp-Closed-PnL** (keine Spot-PnL im Zähler), aber der Nenner `baseUnitRiskUsd` schrumpft mit `coin[USDT].equity`. `getPositions()` & `getOpenOrders()` fragen strikt `category: 'linear'` ab (`0` Konflikte mit Spot-Orders). | Keine Foreign-Bot-Fehlalarme durch Spot-Orders; Nenner-Drift wird durch Lösung von Punkt 1 mitbehoben. |
+| **1** | **UTA-Equity-Basis in `v8.0-LEAN`** | **`[P1-LF-03]` in `src/server/execution/bybitV5Client.ts`:** Standardmäßig (`USE_UTA_TOTAL_EQUITY=false`) bevorzugt `getWalletBalance('USDT')` **`coin[USDT].equity`** vor `account.totalEquity`. Mit dem neuen Opt-In **`USE_UTA_TOTAL_EQUITY=true`** (Branch `fix/p1-lf-03-uta-total-equity`) liest `v8.0-LEAN` für `0,50 %`-Sizing, `25 %`-DD-Kill-Switch/HWM und Dashboard-Telemetry strikt **`list[0].totalEquity`** (fail-closed bei fehlendem/`<= 0`/`NaN`-Wert), während freie Perp-Margin (`availableBalanceUsd`) strikt USDT-only bleibt. | **GELÖST PER OPT-IN (Rollout-Gate in § 5 zwingend einhalten):** Ohne `USE_UTA_TOTAL_EQUITY=true` löst ein `30 %`-Spot-Kauf binnen `30 s` den `SAFE-04` `25 %`-Kill-Switch aus. Daher **zuerst** `USE_UTA_TOTAL_EQUITY=true` in `v8.0-LEAN` aktivieren (solange `K13-F` auf `0 % CASH` steht), **erst danach** `K13-F` auf `DEMO_LIVE` / `LIVE` schalten. |
+| **2** | **`SAFE-04` & Foreign-Bot-Isolierung** | `-4,0R / 24h` (`safetyKernel.ts:337`) summiert **ausschließlich geschlossene Perp-PnL** (`realisedPnlUsd` aus `v8.0-LEAN`-SQLite; Spot-PnL geht **nicht** in den Zähler ein). Bei einem `-7 %`-Spot-Tag (`-2,1 %` auf Gesamt-UTA bei `30 %` Spot) bleibt `rolling24hR` ohne Perp-Verluste exakt `0,00R` (und schützt mit `USE_UTA_TOTAL_EQUITY=true` zusätzlich vor falschem Nenner-Schrumpfen). `getPositions()` & `getOpenOrders()` fragen strikt `category: 'linear'` ab (`0` Foreign-Bot-Konflikte). | Verifiziert in `tests/p1Lf03UtaTotalEquity.test.ts` — keine Spot-Fehltrigger für `-4,0R / 24h` und keine Foreign-Bot-Kollisionen. |
 | **3** | **Unseal-Mathematik-Parität** | Verifiziert gegen `scripts/research/k13_k15_lockbox_lib.py`, `wave3b_gate0_lib.py` und `docs/research/atlas/atlas_daily_streams.csv` (`308` Mittwoche): **`rv_12w_ann`** nutzt **Simple Returns (`c_t / c_{t-1} - 1`)**, **`ddof = 1` (`n - 1`)**, **`× sqrt(365)`** auf `84` strikt geschlossenen `1D`-Returns; Tie-Break `btcMom >= goldMom && btcMom > 0 → BTC`. | `0 / 308` Abweichungen bei Asset-Wahl & Zielgewicht in `tests/k13f-sidecar/signalParity.test.ts` (`< 1e-12` gegen Python-Lib). |
 | **4** | **Bybit Demo-Verfügbarkeit (`XAUTUSDT`)** | Live-Check gegen `api-demo.bybit.com`: **`XAUTUSDT` und `BTCUSDT` Spot sind beide `status: "Trading"`** mit identischen Lot-Specs zum Mainnet (`minOrderAmt = 5`, `XAUT` `basePrecision = 0.00001`, `BTC` `basePrecision = 0.000001`, Spread `$0,01`, Live-Klines & Ticker). | Sowohl `SHADOW` (Mainnet-Daten) als auch `DEMO_LIVE` (`api-demo.bybit.com`) sind vollständig nutzbar. |
 
@@ -84,7 +84,20 @@ node --no-warnings -e "import { DatabaseSync } from 'node:sqlite'; const db = ne
 
 ---
 
-## 5. Stufenweiser Soak- & Freigabe-Plan (Kein vorzeitiger Live-Rollout!)
+## 5. Stufenweiser Soak- & Freigabe-Plan (Verbindliche Rollout-Reihenfolge!)
+
+### Pflicht-Rollout-Reihenfolge für gemeinsamen UTA-Betrieb (`[P1-LF-03]`)
+> **WICHTIG:** Vor dem ersten realen `K13-F`-Spot-Kauf (`DEMO_LIVE` oder `LIVE`) auf demselben Bybit-UTA **zwingend** diese 2-Schritt-Reihenfolge einhalten:
+
+1. **Schritt A — Zuerst `USE_UTA_TOTAL_EQUITY="true"` in `v8.0-LEAN` aktivieren (solange `K13-F` auf `0 % CASH` steht):**
+   - Solange `K13-F` keine Spot-Position hält (`0 % CASH` bzw. pausiert/`SHADOW`), gilt `list[0].totalEquity == coin[USDT].equity` — die Umschaltung erzeugt **keinen** HWM-Sprung.
+   - In der `v8.0-LEAN`-`.env` `USE_UTA_TOTAL_EQUITY="true"` setzen und `v8.0-LEAN` geordnet neu starten (nach Merge von `fix/p1-lf-03-uta-total-equity`).
+   - **Verifikation vor Schritt B:**
+     - Boot-Log zeigt `equitySource=UTA_TOTAL_EQUITY`.
+     - `npm run verify:preflight -- --require-keys` zeigt `UTA Wallet & Free-Margin Schema: ... (source=UTA_TOTAL_EQUITY), freeUsdtMargin=$..., schemaVerified=true`.
+     - `/api/state` meldet `safety.equitySource: "UTA_TOTAL_EQUITY"` (Dashboard-Badge **`UTA Total`**).
+2. **Schritt B — Erst danach `K13-F` auf `DEMO_LIVE` (bzw. später `LIVE`) schalten:**
+   - Beim ersten Spot-Kauf (`<= 30 %` `BTCUSDT`/`XAUTUSDT`) bleiben `v8.0-LEAN`s `0,50 %`-Perp-Sizing und `25 %`-DD-HWM stabil auf `list[0].totalEquity`, während `freeUsdtMargin` korrekt USDT-only reduziert wird.
 
 ### Stufe 1 — `SHADOW`-Soak (`>= 4` Mittwoche, empfohlen 4 Wochen)
 - `K13F_MODE="SHADOW"`, `K13F_CONFIRM_LIVE="NO"` (harter Default).
@@ -95,21 +108,19 @@ node --no-warnings -e "import { DatabaseSync } from 'node:sqlite'; const db = ne
   - Idempotenz bei Neustart (`ALREADY_EXECUTED`) und `npm run sidecar:k13f:export-tax-csv` verifiziert.
 
 ### Stufe 2 — `DEMO_LIVE`-Soak (`>= 2` Mittwoche auf `api-demo.bybit.com`)
+- **Voraussetzung:** Schritt A (`USE_UTA_TOTAL_EQUITY="true"` im Demo-`v8.0-LEAN`) zuerst aktivieren und verifizieren, solange `K13-F` auf `0 % CASH` steht!
 - Dedizierten **Demo-Spot-Only-Key** setzen (`K13F_MODE="DEMO_LIVE"`, `K13F_BYBIT_API_KEY`, `K13F_BYBIT_API_SECRET`).
 - **Abnahme-Kriterien:**
   - Echte Spot-Market-Orders (`isLeverage: 0`, `marketUnit: quoteCoin/baseCoin`) auf `BTCUSDT` und `XAUTUSDT` erfolgreich gefüllt.
+  - `v8.0-LEAN` bleibt während aktivem `30 %`-Spot-Bestand ohne Fehl-Trigger (`SAFE-04` unauffällig, konstantes `0,50 %`-Sizing).
   - Sell-Before-Buy-Sequenz (Asset-Switch) sowie Post-Run-Reconciler (`OK`, Drift `< $5,00` inkl. Base-Coin-Fee) live auf Demo bestätigt.
 
-### Stufe 3 — **Pflicht-Voraussetzung für `LIVE` (Hard Blocker-Gate!)**
-> **WARNUNG:** `K13F_MODE=LIVE` **NIEMALS** auf demselben Bybit-UTA neben laufendem `v8.0-LEAN` aktivieren, solange Punkt 1 aus § 1 offen ist!
+### Stufe 3 — Produktions-Freigabe (`LIVE`)
+> **WARNUNG:** `K13F_MODE=LIVE` **NIEMALS** auf demselben Produktions-UTA aktivieren, bevor Schritt A (`USE_UTA_TOTAL_EQUITY="true"` in `v8.0-LEAN`) aktiv & verifiziert ist (oder alternativ ein dedizierter Bybit-Sub-Account genutzt wird)!
 
-Vor der Live-Freigabe genau **eine** der beiden sauberen Architekturentscheidungen umsetzen:
-1. **Option A (Gemeinsames UTA — empfohlene 1:1 Unseal-Kopplung):** Dedizierter separater PR am Perp-Kern (`bybitV5Client.ts`), der per explizitem Opt-In-Flag (`USE_UTA_TOTAL_EQUITY=true`) `account.totalEquity` statt `coin[USDT].equity` für `0,50 %`-Sizing & `SAFE-04` `25 %`-DD nutzt — inklusive vollständiger Digital-Twin- & Regressionstest-Abnahme.
-2. **Option B (Sofort ohne Perp-Kern-Änderung):** Dedizierter **Bybit-Sub-Account** ausschließlich für den `K13-F`-Spot-Sidecar (eigener `30 %`-Topf, `0 %` Interaktion mit `v8.0-LEAN`s `coin[USDT].equity` oder `SAFE-04`).
-
-Erst nach Abnahme von Stufe 1 + Stufe 2 + Stufe 3:
+Erst nach Abnahme von Stufe 1 + Stufe 2 + Schritt A (oder Sub-Account):
 - Doppeltes Opt-In setzen: `K13F_MODE="LIVE"` **UND** `K13F_CONFIRM_LIVE="YES"`.
-- Dedizierten isolierten Sidecar-Service (z. B. eigener Container/systemd-Unit neben `v8.0-LEAN`, niemals im selben Prozess) auf dem VPS starten.
+- Dedizierten isolierten Sidecar-Service (eigener Container mit `read_only`, `0` Ports, separater SQLite, niemals im selben Prozess wie `v8.0-LEAN`) auf dem VPS starten.
 
 ---
 

@@ -71,6 +71,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   dynamicFundingSqueezeVetoEnabled: true,
   pitUniverseRotationEnabled: true,
   s4bPriorityAt00Utc: true,
+  useUtaTotalEquity: false,
 };
 
 export function clampRiskPct(riskPct: number, maxRiskPct = DEFAULT_RUNTIME_CONFIG.maxRiskPct): number {
@@ -363,6 +364,10 @@ export function loadRuntimeConfigFromEnv(
     env.S4B_PRIORITY_AT_00_UTC,
     DEFAULT_RUNTIME_CONFIG.s4bPriorityAt00Utc ?? true
   );
+  const useUtaTotalEquity = parseBooleanEnv(
+    env.USE_UTA_TOTAL_EQUITY,
+    DEFAULT_RUNTIME_CONFIG.useUtaTotalEquity ?? false
+  );
 
   const shadowEquityUsd = Math.max(
     100,
@@ -417,5 +422,6 @@ export function loadRuntimeConfigFromEnv(
     dynamicFundingSqueezeVetoEnabled,
     pitUniverseRotationEnabled,
     s4bPriorityAt00Utc,
+    useUtaTotalEquity,
   };
 }

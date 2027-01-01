@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import https from 'node:https';
-import type { BybitEnvironment, BybitInstrumentSpec, OhlcvBar } from '../../shared/types.ts';
+import type { BybitEnvironment, BybitInstrumentSpec, EquitySource, OhlcvBar } from '../../shared/types.ts';
 
 export type { BybitEnvironment };
 
@@ -142,6 +142,8 @@ export interface BybitV5ClientOptions {
   retryDelayMs?: number;
   transport?: BybitTransport;
   nowFn?: () => number;
+  /** [P1-LF-03 Opt-In] Read list[0].totalEquity for portfolio equity while keeping free margin USDT-only. */
+  useUtaTotalEquity?: boolean;
 }
 
 export class BybitApiError extends Error {
@@ -289,6 +291,7 @@ export class BybitV5Client {
   private readonly retryDelayMs: number;
   private readonly transport: BybitTransport;
   private readonly nowFn: () => number;
+  private readonly useUtaTotalEquity: boolean;
   private serverTimeOffsetMs = 0;
   private syncServerTimeInFlight: Promise<number> | null = null;
   private readonly oneWayModeCache = new Map<
@@ -312,6 +315,11 @@ export class BybitV5Client {
     this.retryDelayMs = options.retryDelayMs ?? 250;
     this.transport = options.transport ?? createIpv4HttpsTransport();
     this.nowFn = options.nowFn ?? (() => Date.now());
+    this.useUtaTotalEquity = options.useUtaTotalEquity === true;
+  }
+
+  public getEquitySource(): EquitySource {
+    return this.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY';
   }
 
   public hasCredentials(): boolean {
@@ -659,12 +667,19 @@ export class BybitV5Client {
     });
   }
 
-  public async getWalletBalance(coin = 'USDT'): Promise<{
+  public async getWalletBalance(
+    coin = 'USDT',
+    options?: { useUtaTotalEquity?: boolean }
+  ): Promise<{
     totalEquityUsd: number;
     availableBalanceUsd: number;
     walletBalanceUsd: number;
     marginSchemaVerified: boolean;
+    equitySource: EquitySource;
   }> {
+    const useUtaTotalEquity = options?.useUtaTotalEquity ?? this.useUtaTotalEquity;
+    const equitySource: EquitySource = useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY';
+
     const res = await this.rawRequest<{
       list?: Array<{
         totalEquity?: string;
@@ -686,7 +701,53 @@ export class BybitV5Client {
 
     const account = res.result?.list?.[0];
     const coinEntry = account?.coin?.find((c) => c.coin === coin);
-    // [P1-LF-03] Prefer target settlement coin (USDT) equity/walletBalance over multi-coin account totals
+
+    const coinExplicitAvail = parseBybitNumber(coinEntry?.availableToWithdraw);
+    const coinPosIm = parseBybitNumber(coinEntry?.totalPositionIM);
+    const coinOrdIm = parseBybitNumber(coinEntry?.totalOrderIM);
+    const locked = parseBybitNumber(coinEntry?.locked) ?? 0;
+    const bonus = parseBybitNumber(coinEntry?.bonus) ?? 0;
+    const hasCoinMarginFields = coinPosIm !== null || coinOrdIm !== null;
+
+    if (useUtaTotalEquity) {
+      // [P1-LF-03 Opt-In] Combined UTA portfolio equity (USDT + K13-F Spot + Perp uPnL) for
+      // 0.50% sizing & 25% DD HWM. Fail-closed if list[0].totalEquity is missing, NaN, or <= 0
+      // so we NEVER silently fall back to 0 or coin[USDT].equity and corrupt HWM.
+      const acctTotalEquity = parseBybitPositiveNumber(account?.totalEquity);
+      if (acctTotalEquity === null) {
+        throw new Error(
+          `USE_UTA_TOTAL_EQUITY fail-closed: Bybit /v5/account/wallet-balance returned missing or invalid list[0].totalEquity (raw="${String(account?.totalEquity ?? '')}"); refusing silent fallback to 0 or coin[${coin}].equity`
+        );
+      }
+
+      // Free USDT margin MUST remain strictly USDT-only — Spot holdings must NEVER be treated as free perp margin!
+      const usdtWalletBalance = Math.max(0, parseBybitNumber(coinEntry?.walletBalance) ?? 0);
+      let availableBalanceUsd: number;
+      if (coinExplicitAvail !== null) {
+        availableBalanceUsd = Math.max(0, coinExplicitAvail);
+      } else if (hasCoinMarginFields) {
+        const totalIm = (coinPosIm ?? 0) + (coinOrdIm ?? 0);
+        availableBalanceUsd = Math.max(
+          0,
+          Number((usdtWalletBalance - totalIm - locked - bonus).toFixed(6))
+        );
+      } else {
+        availableBalanceUsd = Math.max(
+          0,
+          Number((usdtWalletBalance - locked - bonus).toFixed(6))
+        );
+      }
+
+      return {
+        totalEquityUsd: acctTotalEquity,
+        availableBalanceUsd: Number.isFinite(availableBalanceUsd) ? availableBalanceUsd : 0,
+        walletBalanceUsd: Number.isFinite(usdtWalletBalance) ? usdtWalletBalance : 0,
+        marginSchemaVerified: coinExplicitAvail !== null || hasCoinMarginFields,
+        equitySource,
+      };
+    }
+
+    // [P1-LF-03 Default] Prefer target settlement coin (USDT) equity/walletBalance over multi-coin account totals
     // so non-USDT collateral (e.g. BTC/ETH spot in UTA) NEVER inflates linear USDT sizing or hides drawdown.
     const totalEquityUsd =
       parseBybitNumber(coinEntry?.equity) ??
@@ -698,17 +759,10 @@ export class BybitV5Client {
       parseBybitNumber(account?.totalWalletBalance) ??
       totalEquityUsd;
 
-    const coinExplicitAvail = parseBybitNumber(coinEntry?.availableToWithdraw);
     const acctExplicitAvail = parseBybitNumber(account?.totalAvailableBalance);
-
-    const coinPosIm = parseBybitNumber(coinEntry?.totalPositionIM);
-    const coinOrdIm = parseBybitNumber(coinEntry?.totalOrderIM);
     const acctIm = parseBybitNumber(account?.totalInitialMargin);
-    const locked = parseBybitNumber(coinEntry?.locked) ?? 0;
-    const bonus = parseBybitNumber(coinEntry?.bonus) ?? 0;
 
     let availableBalanceUsd: number;
-    const hasCoinMarginFields = coinPosIm !== null || coinOrdIm !== null;
     const hasMarginDeductionFields = hasCoinMarginFields || acctIm !== null;
 
     if (coinExplicitAvail !== null) {
@@ -738,6 +792,7 @@ export class BybitV5Client {
       walletBalanceUsd: Number.isFinite(walletBalanceUsd) ? walletBalanceUsd : 0,
       marginSchemaVerified:
         coinExplicitAvail !== null || acctExplicitAvail !== null || hasMarginDeductionFields,
+      equitySource,
     };
   }
 

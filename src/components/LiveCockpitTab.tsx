@@ -469,7 +469,32 @@ export function LiveCockpitTab({
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Equity ({config.executionMode})</span>
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <span>Equity ({config.executionMode})</span>
+              {config.executionMode === 'AUTO_LIVE' && (() => {
+                const eqSource =
+                  safety.equitySource ??
+                  diagnostics?.equitySource ??
+                  (config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY');
+                const isUtaTotal = eqSource === 'UTA_TOTAL_EQUITY';
+                return (
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      isUtaTotal
+                        ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300'
+                        : 'border-slate-700 bg-slate-950/70 text-slate-200'
+                    }`}
+                    title={
+                      isUtaTotal
+                        ? 'Bybit V5 UTA list[0].totalEquity (USDT + Spot + Perp uPnL); freie Perp-Margin bleibt strikt USDT-only'
+                        : 'Bybit V5 coin[USDT].equity (Standard ohne Spot-Kombination)'
+                    }
+                  >
+                    {isUtaTotal ? 'UTA Total' : 'USDT Coin'}
+                  </span>
+                );
+              })()}
+            </span>
             <TrendingUp className="h-4 w-4 text-emerald-400" />
           </div>
           <div className="mt-1.5 font-mono text-2xl font-bold text-slate-100">

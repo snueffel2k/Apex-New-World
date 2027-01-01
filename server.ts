@@ -86,6 +86,7 @@ export async function createApexV7Server(
     liveExecutionPermitted: livePermitted,
     bybitEnvironment,
     bybitTestnet: bybitEnvironment === 'TESTNET',
+    useUtaTotalEquity: envConfig.useUtaTotalEquity,
   };
 
   const getConfig = (): RuntimeConfig => runtimeConfig;
@@ -100,6 +101,7 @@ export async function createApexV7Server(
       apiSecret: env.BYBIT_API_SECRET,
       environment: bybitEnvironment,
       testnet: bybitEnvironment === 'TESTNET',
+      useUtaTotalEquity: envConfig.useUtaTotalEquity,
     });
 
   const engine = new ExecutionEngineV7({
@@ -324,7 +326,7 @@ export async function createApexV7Server(
     return new Promise((resolve) => {
       httpServer = app.listen(port, '0.0.0.0', () => {
         console.log(
-          `[Apex v8.0-LEAN] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, pit40=${runtimeConfig.pitUniverseRotationEnabled}, breadth=${runtimeConfig.breadthMode}, s4b=${runtimeConfig.s4bEnabled}, s4bAllowLong=${runtimeConfig.s4bAllowLong}, s4bTtlMin=${Math.round(runtimeConfig.s4bLimitTtlMs / 60_000)}, s4bRollover=${runtimeConfig.s4bRolloverEnabled}, s4bPrio=${runtimeConfig.s4bPriorityAt00Utc}, dynFundingVeto=${runtimeConfig.dynamicFundingSqueezeVetoEnabled}, e1MaxPitRank=${runtimeConfig.e1MaxPitRank}, chandelier=${runtimeConfig.chandelierMode}, risk=${runtimeConfig.riskPct}%/${runtimeConfig.s4bRiskPct}%, invVol=${runtimeConfig.inverseVolEnabled}, cppi=${runtimeConfig.cppiMode})`
+          `[Apex v8.0-LEAN] Pure Quant listening on http://0.0.0.0:${port} (env=${runtimeConfig.bybitEnvironment}, mode=${runtimeConfig.executionMode}, equitySource=${runtimeConfig.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY'}, pit40=${runtimeConfig.pitUniverseRotationEnabled}, breadth=${runtimeConfig.breadthMode}, s4b=${runtimeConfig.s4bEnabled}, s4bAllowLong=${runtimeConfig.s4bAllowLong}, s4bTtlMin=${Math.round(runtimeConfig.s4bLimitTtlMs / 60_000)}, s4bRollover=${runtimeConfig.s4bRolloverEnabled}, s4bPrio=${runtimeConfig.s4bPriorityAt00Utc}, dynFundingVeto=${runtimeConfig.dynamicFundingSqueezeVetoEnabled}, e1MaxPitRank=${runtimeConfig.e1MaxPitRank}, chandelier=${runtimeConfig.chandelierMode}, risk=${runtimeConfig.riskPct}%/${runtimeConfig.s4bRiskPct}%, invVol=${runtimeConfig.inverseVolEnabled}, cppi=${runtimeConfig.cppiMode})`
         );
         resolve(httpServer as Server);
       });

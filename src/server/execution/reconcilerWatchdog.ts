@@ -3,6 +3,7 @@ import https from 'node:https';
 import type {
   BybitEnvironment,
   BybitInstrumentSpec,
+  EquitySource,
   OhlcvBar,
   OrderRecord,
   PositionRecord,
@@ -62,6 +63,7 @@ export interface LiveAccountSnapshot {
   totalEquityUsd: number;
   availableBalanceUsd: number;
   walletMarginSchemaVerified: boolean;
+  equitySource?: EquitySource;
   oneWayModeVerified: boolean;
   marginMode: string;
   isolatedMarginVerified: boolean;
@@ -585,6 +587,7 @@ export class ReconcilerWatchdog {
       inverseVolMultiplier,
       cppiMultiplier,
       effectiveRiskMultiplier,
+      equitySource: config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY',
       activeUniverse: this.engine.getActiveUniverseDiagnostics(config),
     };
   }
@@ -625,7 +628,7 @@ export class ReconcilerWatchdog {
           : Promise.resolve([]),
         this.client.getPositions(),
         config.executionMode === 'AUTO_LIVE'
-          ? this.client.getWalletBalance('USDT')
+          ? this.client.getWalletBalance('USDT', { useUtaTotalEquity: config.useUtaTotalEquity })
           : Promise.resolve(null),
         this.client.getAccountInfo().catch(() => null),
         // [P1-CE-04] Fail-closed: never assume One-Way Mode if checkOneWayPositionMode fails
@@ -664,6 +667,8 @@ export class ReconcilerWatchdog {
         totalEquityUsd: wallet?.totalEquityUsd ?? 0,
         availableBalanceUsd: wallet?.availableBalanceUsd ?? 0,
         walletMarginSchemaVerified: wallet?.marginSchemaVerified ?? true,
+        equitySource:
+          wallet?.equitySource ?? (config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY'),
         oneWayModeVerified: posMode.oneWayMode,
         marginMode,
         isolatedMarginVerified,
@@ -2121,13 +2126,19 @@ export class ReconcilerWatchdog {
     const pendingLiveBeforeSnapshot = this.store.getPendingOrders('AUTO_LIVE', envScope);
     const intentsBeforeSnapshot = this.store.getPlacementIntents('AUTO_LIVE', envScope);
 
+    let walletFetchError: string | null = null;
     const [openOrders, stopOrders, livePositions, wallet, accountInfo, posMode] = await Promise.all([
       this.client.getOpenOrders(),
       openAutoLivePos.length > 0
         ? this.client.getOpenOrders(undefined, { orderFilter: 'StopOrder' }).catch(() => [])
         : Promise.resolve([]),
       this.client.getPositions(),
-      this.client.getWalletBalance('USDT'),
+      this.client
+        .getWalletBalance('USDT', { useUtaTotalEquity: config.useUtaTotalEquity })
+        .catch((err) => {
+          walletFetchError = err instanceof Error ? err.message : String(err);
+          return null;
+        }),
       this.client.getAccountInfo().catch(() => null),
       // [P1-CE-04] Fail-closed: never assume One-Way Mode on API error
       this.client.checkOneWayPositionMode('BTCUSDT').catch((err) => ({
@@ -2137,7 +2148,11 @@ export class ReconcilerWatchdog {
       })),
     ]);
 
-    if (wallet.totalEquityUsd > 0) {
+    if (wallet === null) {
+      result.warnings.push(
+        `AUTO_LIVE wallet equity check skipped (fail-closed — HWM preserved): ${walletFetchError ?? 'missing wallet response'}`
+      );
+    } else if (wallet.totalEquityUsd > 0) {
       this.store.setPeakEquityUsd(wallet.totalEquityUsd, 'AUTO_LIVE', envScope);
       // [P1-GAP-03] Intrabar SAFE-04 25% Equity DD Kill-Switch check every 30s (never wait up to 59m for next hourly scan)
       const peakEquityUsd = this.store.getPeakEquityUsd('AUTO_LIVE', envScope) ?? wallet.totalEquityUsd;
@@ -2146,7 +2161,7 @@ export class ReconcilerWatchdog {
           (((peakEquityUsd - wallet.totalEquityUsd) / peakEquityUsd) * 100).toFixed(4)
         );
         if (ddPct >= config.maxEquityDdPct) {
-          const reason = `SAFE-04 Intrabar Watchdog: Equity drawdown ${ddPct.toFixed(2)}% breached kill-switch ${config.maxEquityDdPct.toFixed(2)}% ($${wallet.totalEquityUsd.toFixed(2)} vs peak $${peakEquityUsd.toFixed(2)})`;
+          const reason = `SAFE-04 Intrabar Watchdog: Equity drawdown ${ddPct.toFixed(2)}% breached kill-switch ${config.maxEquityDdPct.toFixed(2)}% ($${wallet.totalEquityUsd.toFixed(2)} vs peak $${peakEquityUsd.toFixed(2)}, equitySource=${wallet.equitySource})`;
           const ks = this.store.getKillSwitchState('AUTO_LIVE', envScope);
           if (!ks.halted) {
             this.store.setKillSwitchState(true, reason, nowMs, {
@@ -2173,6 +2188,7 @@ export class ReconcilerWatchdog {
 
     // Runtime self-audit check: if live positions/orders exist on UTA Isolated, availableBalance should reflect margin lock!
     if (
+      wallet !== null &&
       (livePositions.length > 0 || openOrders.length > 0) &&
       !wallet.marginSchemaVerified
     ) {
@@ -2203,9 +2219,11 @@ export class ReconcilerWatchdog {
       openOrders,
       stopOrders,
       livePositions,
-      totalEquityUsd: wallet.totalEquityUsd,
-      availableBalanceUsd: wallet.availableBalanceUsd,
-      walletMarginSchemaVerified: wallet.marginSchemaVerified,
+      totalEquityUsd: wallet ? wallet.totalEquityUsd : (this.cachedLiveSnapshot?.totalEquityUsd ?? 0),
+      availableBalanceUsd: wallet ? wallet.availableBalanceUsd : 0,
+      walletMarginSchemaVerified: wallet ? wallet.marginSchemaVerified : false,
+      equitySource:
+        wallet?.equitySource ?? (config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY'),
       oneWayModeVerified: posMode.oneWayMode,
       marginMode,
       isolatedMarginVerified: accountInfo !== null && (utaIsolated || classicIsolated),

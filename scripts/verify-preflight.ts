@@ -221,7 +221,8 @@ async function runPreflight(): Promise<void> {
 
   const entryE1 = config.e1EntryOrderType ?? config.entryOrderType;
   const entryS4b = config.s4bEntryOrderType ?? config.entryOrderType;
-  const configSummary = `BYBIT_ENV=${bybitEnv}, mode=${config.executionMode}, entry=(E1:${entryE1}/S4B:${entryS4b}), chandelier=${config.chandelierMode}, riskPct=${config.riskPct}%, s4b=${config.s4bEnabled}, s4bRisk=${config.s4bRiskPct}%, s4bAllowLong=${config.s4bAllowLong}, e1MaxPitRank=${config.e1MaxPitRank}, invVol=${config.inverseVolEnabled}, cppi=${config.cppiMode}, guard2=(fund>=${config.e1AdverseFundingVetoBps}bp, s4bSL<=${config.s4bMaxSlPct}%)`;
+  const equitySource = config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY';
+  const configSummary = `BYBIT_ENV=${bybitEnv}, mode=${config.executionMode}, equitySource=${equitySource}, entry=(E1:${entryE1}/S4B:${entryS4b}), chandelier=${config.chandelierMode}, riskPct=${config.riskPct}%, s4b=${config.s4bEnabled}, s4bRisk=${config.s4bRiskPct}%, s4bAllowLong=${config.s4bAllowLong}, e1MaxPitRank=${config.e1MaxPitRank}, invVol=${config.inverseVolEnabled}, cppi=${config.cppiMode}, guard2=(fund>=${config.e1AdverseFundingVetoBps}bp, s4bSL<=${config.s4bMaxSlPct}%)`;
 
   checks.push({
     gate: 'ENV & Risk Bounds',
@@ -278,6 +279,7 @@ async function runPreflight(): Promise<void> {
     apiKey: process.env.BYBIT_API_KEY,
     apiSecret: process.env.BYBIT_API_SECRET,
     environment: bybitEnv,
+    useUtaTotalEquity: config.useUtaTotalEquity,
   });
 
   let specsBySym = new Map<string, BybitInstrumentSpec>();
@@ -403,7 +405,7 @@ async function runPreflight(): Promise<void> {
     try {
       const [acctInfo, wallet, posMode, openOrders, livePositions] = await Promise.all([
         client.getAccountInfo({ force: true }),
-        client.getWalletBalance('USDT'),
+        client.getWalletBalance('USDT', { useUtaTotalEquity: config.useUtaTotalEquity }),
         client.checkOneWayPositionMode('BTCUSDT', { force: true }),
         client.getOpenOrders(),
         client.getPositions(),
@@ -429,7 +431,7 @@ async function runPreflight(): Promise<void> {
       checks.push({
         gate: 'UTA Wallet & Free-Margin Schema',
         ok: wallet.totalEquityUsd > 0 && wallet.marginSchemaVerified,
-        detail: `equity=$${wallet.totalEquityUsd.toFixed(2)}, freeMargin=$${wallet.availableBalanceUsd.toFixed(2)}, schemaVerified=${wallet.marginSchemaVerified}`,
+        detail: `equity=$${wallet.totalEquityUsd.toFixed(2)} (source=${wallet.equitySource}), freeUsdtMargin=$${wallet.availableBalanceUsd.toFixed(2)}, schemaVerified=${wallet.marginSchemaVerified}`,
         fatal: wallet.totalEquityUsd <= 0 || !wallet.marginSchemaVerified,
       });
 

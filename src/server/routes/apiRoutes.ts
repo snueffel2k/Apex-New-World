@@ -526,7 +526,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
               ? deps.client.getOpenOrders(undefined, { orderFilter: 'StopOrder' }).catch(() => [])
               : Promise.resolve([]),
             config.executionMode === 'AUTO_LIVE'
-              ? deps.client.getWalletBalance('USDT')
+              ? deps.client.getWalletBalance('USDT', { useUtaTotalEquity: config.useUtaTotalEquity })
               : Promise.resolve(null),
             deps.client.getAccountInfo().catch(() => null),
           ]);
@@ -692,6 +692,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       foreignBotDetails,
       isolatedMarginVerified,
       circuitBreakerResetAtMs: cbResetAtMs,
+      equitySource: config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY',
     };
 
     const payload: ApiStateResponse = {
@@ -1061,7 +1062,9 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
           if (body.resetPeakEquity === true || existingPeak === null) {
             let liveEquity: number | null = null;
             try {
-              const wb = await deps.client.getWalletBalance('USDT');
+              const wb = await deps.client.getWalletBalance('USDT', {
+                useUtaTotalEquity: nextConfig.useUtaTotalEquity,
+              });
               if (wb.totalEquityUsd > 0) liveEquity = wb.totalEquityUsd;
             } catch {
               // Will baseline on first successful wallet sync

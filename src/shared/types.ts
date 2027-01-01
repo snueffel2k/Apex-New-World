@@ -18,6 +18,7 @@ export type ExecutionMode = 'SHADOW' | 'AUTO_LIVE';
 export type EntryOrderType = 'IOC_LIMIT' | 'POST_ONLY';
 export type ChandelierMode = 'BAR_1H_MARK' | 'BYBIT_LASTPRICE_TICK';
 export type CppiMode = 'OFF' | 'STD';
+export type EquitySource = 'USDT_COIN_EQUITY' | 'UTA_TOTAL_EQUITY';
 
 export interface PureSignalV7 {
   id: string;
@@ -222,6 +223,8 @@ export interface SafetyStatus {
   foreignBotDetails: string | null;
   isolatedMarginVerified: boolean;
   circuitBreakerResetAtMs?: number | null;
+  /** [P1-LF-03] Active portfolio equity source (`USDT_COIN_EQUITY` default vs opt-in `UTA_TOTAL_EQUITY`). */
+  equitySource?: EquitySource;
 }
 
 export interface SleevePerfStats {
@@ -266,6 +269,7 @@ export interface RuntimeDiagnostics {
   cppiMultiplier?: number;
   effectiveRiskMultiplier?: number;
   activeUniverse?: ActiveUniverseDiagnostics;
+  equitySource?: EquitySource;
 }
 
 export interface RuntimeConfig {
@@ -321,6 +325,8 @@ export interface RuntimeConfig {
   pitUniverseRotationEnabled?: boolean;
   /** M-14: Scarcity-based 00:00 UTC priority placing S4B_XSEC ahead of E1_PURE. */
   s4bPriorityAt00Utc?: boolean;
+  /** [P1-LF-03 Opt-In] Read combined UTA list[0].totalEquity for sizing & 25% DD HWM while keeping free margin USDT-only. */
+  useUtaTotalEquity?: boolean;
 }
 
 export interface ApiStateResponse {
