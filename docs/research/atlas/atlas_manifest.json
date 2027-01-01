@@ -1,0 +1,313 @@
+{
+  "schema_version": "1.0",
+  "generated_at_utc": "2027-01-01T19:35:47Z",
+  "source_branch": "research/atlas-6y-data-export",
+  "git_commit_sha": "8d6f6cadc2700e148cc534bfaa65bbbd612bc047",
+  "k_trials": 15,
+  "row_count": 2161,
+  "date_start": "2021-01-01",
+  "date_end": "2026-12-01",
+  "csv_filename": "atlas_daily_streams.csv",
+  "csv_size_bytes": 488027,
+  "csv_size_kb": 476.59,
+  "column_count": 27,
+  "columns": [
+    "date",
+    "era",
+    "regime",
+    "e1_r",
+    "s4b_r",
+    "k13f_btc_ret",
+    "k13f_gold_ret",
+    "k13f_weight_btc",
+    "k13f_weight_gold",
+    "perp_margin_used_pct",
+    "fees_r",
+    "all40_bull_share",
+    "e1_r_c2",
+    "s4b_r_c2",
+    "e1_trades_closed",
+    "s4b_trades_closed",
+    "timestop_exits",
+    "k13f_btc_mom",
+    "k13f_gold_mom",
+    "k13f_btc_rv12w",
+    "k13f_gold_rv12w",
+    "k13f_is_rebalance_day",
+    "k13f_turnover_pct",
+    "k13f_spot_sell_event",
+    "intra_dd_excursion_pct",
+    "ref_v8_equity_2k_c1",
+    "ref_k13f_coupled_equity_2k_c1"
+  ],
+  "column_units": {
+    "e1_r": "SOD-equity-anchored daily net Portfolio-R (1R = 0.50% of start-of-day equity)",
+    "s4b_r": "SOD-equity-anchored daily net Portfolio-R (1R = 0.50% of start-of-day equity)",
+    "e1_r_c2": "SOD-equity-anchored daily net Portfolio-R under C2 Stress",
+    "s4b_r_c2": "SOD-equity-anchored daily net Portfolio-R under C2 Stress",
+    "fees_r": "Daily C1 perp fees + slippage >= 0 expressed in SOD-equity-anchored R",
+    "k13f_btc_ret": "Decimal simple 1D return (Close_t / Close_{t-1} - 1)",
+    "k13f_gold_ret": "Decimal simple 1D return (Close_t / Close_{t-1} - 1)",
+    "k13f_weight_btc": "Effective post-rebalance portfolio weight fraction [0.0, 0.30]",
+    "k13f_weight_gold": "Effective post-rebalance portfolio weight fraction [0.0, 0.30]",
+    "perp_margin_used_pct": "Max daily Isolated-Margin utilization as equity fraction [0.0, 1.0]",
+    "all40_bull_share": "Strictly causal 00:00 UTC breadth fraction [0.0, 1.0]",
+    "k13f_btc_mom": "Strictly causal 00:00 UTC 4W/8W/12W equal-weighted return composite (decimal)",
+    "k13f_gold_mom": "Strictly causal 00:00 UTC 4W/8W/12W equal-weighted return composite (decimal)",
+    "k13f_btc_rv12w": "Strictly causal 00:00 UTC annualized 12W realized volatility (simple returns, ddof=1, sqrt(365))",
+    "k13f_gold_rv12w": "Strictly causal 00:00 UTC annualized 12W realized volatility (simple returns, ddof=1, sqrt(365))",
+    "k13f_turnover_pct": "Actual daily spot turnover (buy+sell notional / eq_00) as equity fraction >= 0",
+    "intra_dd_excursion_pct": "Daily max intraday low deviation below close <= 0 as decimal fraction",
+    "ref_v8_equity_2k_c1": "USD equity of canonical v8.0-LEAN pure replay ($2,000 start per era block: Era 0, 48M)",
+    "ref_k13f_coupled_equity_2k_c1": "USD equity of canonical v8.0-LEAN + K13-F coupled replay ($2,000 start per era block: Era 0, 48M)"
+  },
+  "notes": {
+    "era_boundary_note": "Era 0 med180 (2021-01-01..2022-11-30) and 48M (2022-12-01..2026-12-01) are independent canonical replays each starting at $2,000.00; spot 1D returns use each era's own Close_{t-1} to avoid cross-exchange Binance/Bybit seam artifacts.",
+    "r_anchoring_note": "Daily e1_r/s4b_r are anchored to start-of-day equity (prev_eod_eq * 0.005) rather than per-trade open equity so compounding `eq_t = eq_{t-1} * (1 + 0.005 * (e1_r + s4b_r))` reproduces canonical full-stack equity with 0.00 pp drift. (Trade-level 48M sum is +145.83R vs SOD-anchored +143.96R.)",
+    "k13f_sharpe_convention_note": "k13_k15_lockbox_lib.py:1099 computes Sharpe from `eod_eq / sod_eq - 1` (open-mark SOD equity), yielding 48M SR=1.642 and Era0 SR=1.237 (0.000 drift). Close-to-Close Sharpe computed directly from `ref_k13f_coupled_equity_2k_c1` (`eod_eq[t] / eod_eq[t-1] - 1`) is 48M SR=1.652 (+0.010) and Era0 SR=1.253 (+0.016) due to tiny overnight BTC/PAXG open-vs-prev-close gaps; final equity, intraday DD, and max UW days match identically (0.00 drift).",
+    "era0_trace_diagnostics": {
+      "max_trace_eq_drift_usd": 0.0,
+      "max_raw_w_btc": 0.10892,
+      "max_raw_w_gold": 0.31428,
+      "days_exceeding_30pct_btc": 0,
+      "days_exceeding_30pct_gold": 98
+    },
+    "m48_trace_diagnostics": {
+      "max_trace_eq_drift_usd": 0.0,
+      "max_raw_w_btc": 0.20872,
+      "max_raw_w_gold": 0.321872,
+      "days_exceeding_30pct_btc": 0,
+      "days_exceeding_30pct_gold": 219
+    },
+    "c2_v8_reconstruction_check": {
+      "era0_med180": {
+        "final_equity_usd": 2434.37,
+        "return_pct": 21.72,
+        "sharpe": 0.873,
+        "close_max_dd_pct": 10.59,
+        "max_uw_days": 165
+      },
+      "full48m": {
+        "final_equity_usd": 2981.81,
+        "return_pct": 49.09,
+        "sharpe": 0.724,
+        "close_max_dd_pct": 13.65,
+        "max_uw_days": 388
+      }
+    },
+    "stress_date_checks": {
+      "2021-05-19": {
+        "date": "2021-05-19",
+        "regime": "BEAR_LOW_BREADTH",
+        "k13f_weight_btc": "0.000000",
+        "k13f_weight_gold": "0.300000",
+        "intra_dd_excursion_pct": "-0.003545",
+        "ref_v8_equity_2k_c1": "1914.331740",
+        "ref_k13f_coupled_equity_2k_c1": "1995.102348"
+      },
+      "2023-06-06": {
+        "date": "2023-06-06",
+        "regime": "BEAR_LOW_BREADTH",
+        "k13f_weight_btc": "0.109392",
+        "k13f_weight_gold": "0.000000",
+        "intra_dd_excursion_pct": "-0.008052",
+        "ref_v8_equity_2k_c1": "2079.158222",
+        "ref_k13f_coupled_equity_2k_c1": "2181.304614"
+      }
+    }
+  },
+  "eras": {
+    "ERA0_MED180": {
+      "date_start": "2021-01-01",
+      "date_end": "2022-11-30",
+      "row_count": 699,
+      "source": "Binance 2021-2022 SQLite + run-v80-fullstack-parity.ts --mode era0-med180"
+    },
+    "ERA1": {
+      "date_start": "2022-12-01",
+      "date_end": "2024-11-30",
+      "row_count": 731,
+      "source": "Bybit PIT-40 48M canonical replay (v80_lean_*_48m_*)"
+    },
+    "ERA2": {
+      "date_start": "2024-12-01",
+      "date_end": "2026-12-01",
+      "row_count": 731,
+      "source": "Bybit PIT-40 48M canonical replay (v80_lean_*_48m_*)"
+    }
+  },
+  "parity_checks": {
+    "status": "PASS",
+    "max_abs_return_drift_pp": 0.0,
+    "max_abs_sharpe_drift": 0.0,
+    "thresholds": {
+      "return_pp": 0.1,
+      "sharpe": 0.005,
+      "close_dd_pp": 0.1
+    },
+    "items": [
+      {
+        "name": "era0_med180_v8_2k_c1_from_r",
+        "reconstructed_from_csv": {
+          "final_equity_usd": 2643.53,
+          "return_pct": 32.18,
+          "sharpe": 1.207,
+          "close_max_dd_pct": 9.03,
+          "max_uw_days": 136
+        },
+        "official_unseal_ref": {
+          "final_equity_usd": 2643.53,
+          "return_pct": 32.18,
+          "sharpe": 1.207,
+          "close_max_dd_pct": 9.03,
+          "max_uw_days": 136
+        },
+        "drift_return_pp": 0.0,
+        "drift_sharpe": 0.0,
+        "drift_close_dd_pp": 0.0,
+        "pass": true
+      },
+      {
+        "name": "era0_med180_v8_2k_c1_from_ref_col",
+        "reconstructed_from_csv": {
+          "final_equity_usd": 2643.53,
+          "return_pct": 32.18,
+          "sharpe": 1.207,
+          "close_max_dd_pct": 9.03,
+          "intraday_max_dd_pct": 9.13,
+          "max_uw_days": 136
+        },
+        "official_unseal_ref": {
+          "final_equity_usd": 2643.53,
+          "return_pct": 32.18,
+          "sharpe": 1.207,
+          "close_max_dd_pct": 9.03,
+          "max_uw_days": 136
+        },
+        "drift_return_pp": 0.0,
+        "drift_sharpe": 0.0,
+        "drift_close_dd_pp": 0.0,
+        "pass": true
+      },
+      {
+        "name": "era0_med180_k13f_coupled_2k_c1_sod",
+        "reconstructed_from_csv": {
+          "final_equity_usd": 2705.14,
+          "return_pct": 35.26,
+          "sharpe": 1.237,
+          "close_max_dd_pct": 9.84,
+          "intraday_max_dd_pct": 9.87,
+          "max_uw_days": 163
+        },
+        "official_unseal_ref": {
+          "final_equity_usd": 2705.14,
+          "return_pct": 35.26,
+          "sharpe": 1.237,
+          "close_max_dd_pct": 9.84,
+          "intraday_max_dd_pct": 9.87,
+          "max_uw_days": 163
+        },
+        "drift_return_pp": 0.0,
+        "drift_sharpe": 0.0,
+        "drift_close_dd_pp": 0.0,
+        "pass": true
+      },
+      {
+        "name": "full48m_v8_2k_c1_from_r",
+        "reconstructed_from_csv": {
+          "final_equity_usd": 3920.54,
+          "return_pct": 96.03,
+          "sharpe": 1.167,
+          "close_max_dd_pct": 12.08,
+          "max_uw_days": 307
+        },
+        "official_unseal_ref": {
+          "final_equity_usd": 3920.54,
+          "return_pct": 96.03,
+          "sharpe": 1.167,
+          "close_max_dd_pct": 12.08,
+          "max_uw_days": 307
+        },
+        "drift_return_pp": 0.0,
+        "drift_sharpe": 0.0,
+        "drift_close_dd_pp": 0.0,
+        "pass": true
+      },
+      {
+        "name": "full48m_v8_2k_c1_from_ref_col",
+        "reconstructed_from_csv": {
+          "final_equity_usd": 3920.54,
+          "return_pct": 96.03,
+          "sharpe": 1.167,
+          "close_max_dd_pct": 12.08,
+          "intraday_max_dd_pct": 12.25,
+          "max_uw_days": 307
+        },
+        "official_unseal_ref": {
+          "final_equity_usd": 3920.54,
+          "return_pct": 96.03,
+          "sharpe": 1.167,
+          "close_max_dd_pct": 12.08,
+          "max_uw_days": 307
+        },
+        "drift_return_pp": 0.0,
+        "drift_sharpe": 0.0,
+        "drift_close_dd_pp": 0.0,
+        "pass": true
+      },
+      {
+        "name": "full48m_k13f_coupled_2k_c1_sod",
+        "reconstructed_from_csv": {
+          "final_equity_usd": 5495.89,
+          "return_pct": 174.79,
+          "sharpe": 1.642,
+          "close_max_dd_pct": 11.97,
+          "intraday_max_dd_pct": 12.68,
+          "max_uw_days": 235
+        },
+        "official_unseal_ref": {
+          "final_equity_usd": 5495.89,
+          "return_pct": 174.79,
+          "sharpe": 1.642,
+          "close_max_dd_pct": 11.97,
+          "intraday_max_dd_pct": 12.68,
+          "max_uw_days": 235
+        },
+        "drift_return_pp": 0.0,
+        "drift_sharpe": 0.0,
+        "drift_close_dd_pp": 0.0,
+        "pass": true
+      }
+    ],
+    "csv_close_to_close_k13f_comparison": {
+      "era0_med180_k13f_c2c": {
+        "final_equity_usd": 2705.14,
+        "return_pct": 35.26,
+        "sharpe": 1.253,
+        "close_max_dd_pct": 9.78,
+        "intraday_max_dd_pct": 9.87,
+        "max_uw_days": 163
+      },
+      "full48m_k13f_c2c": {
+        "final_equity_usd": 5495.89,
+        "return_pct": 174.79,
+        "sharpe": 1.652,
+        "close_max_dd_pct": 11.97,
+        "intraday_max_dd_pct": 12.68,
+        "max_uw_days": 235
+      }
+    },
+    "canonical_simulator_conservation": {
+      "era0_med180": {
+        "max_joint_drift_usd": 1.3642420526593924e-12,
+        "max_standalone_drift_usd": 1.3642420526593924e-12,
+        "ok": true
+      },
+      "full48m": {
+        "max_joint_drift_usd": 7.275957614183426e-12,
+        "max_standalone_drift_usd": 1.3642420526593924e-12,
+        "ok": true
+      }
+    }
+  }
+}
