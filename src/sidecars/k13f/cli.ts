@@ -1,10 +1,14 @@
-import 'dotenv/config';
+import fs from 'node:fs';
 import { BybitSpotClient } from './bybitSpotClient.ts';
 import { loadK13fConfig } from './config.ts';
 import { K13fNotifier } from './notifier.ts';
 import { K13fSidecarRunner } from './runner.ts';
 import { computeNextWednesdayRunUtcMs, K13fScheduler } from './scheduler.ts';
 import { K13fSqliteStore } from './sqliteStore.ts';
+
+if (fs.existsSync('.env')) {
+  process.loadEnvFile?.('.env');
+}
 
 function parseCliArgs(argv: string[]): {
   runOnce: boolean;

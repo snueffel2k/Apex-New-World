@@ -1,9 +1,12 @@
-import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import { K13fSqliteStore } from './sqliteStore.ts';
 import { computeTaxLedgerSummary, exportTaxLedgerToCsv } from './taxLedger.ts';
 import type { K13fMode } from './types.ts';
+
+if (fs.existsSync('.env')) {
+  process.loadEnvFile?.('.env');
+}
 
 function parseArgs(argv: string[]): {
   dbPath: string;
