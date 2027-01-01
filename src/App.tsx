@@ -9,6 +9,7 @@ import type {
   ApiRadarResponse,
   ApiScanResponse,
   ApiStateResponse,
+  K13fSidecarStatusResponse,
   PureSignalV7,
 } from './shared/types.ts';
 
@@ -59,6 +60,7 @@ export default function App() {
   const [positions, setPositions] = useState<ApiPositionsResponse | null>(null);
   const [attribution, setAttribution] = useState<ApiAttributionResponse | null>(null);
   const [radar, setRadar] = useState<ApiRadarResponse | null>(null);
+  const [k13fStatus, setK13fStatus] = useState<K13fSidecarStatusResponse | null>(null);
   const [signals, setSignals] = useState<PureSignalV7[]>([]);
   const [rejectedSignals, setRejectedSignals] = useState<PureSignalV7[]>([]);
   const [authenticated, setAuthenticated] = useState(false);
@@ -136,17 +138,21 @@ export default function App() {
       const tab = opts?.tabOverride ?? activeTabRef.current;
       const needForensics = tab === 'forensics';
       const needRadar = tab === 'radar' || !initialRadarBadgeLoadedRef.current;
+      const needK13f = tab === 'cockpit' || tab === 'safety';
 
-      const [stateRes, authRes, posRes, sigRes, attrRes, radarRes] = await Promise.all([
+      const [stateRes, authRes, posRes, sigRes, attrRes, radarRes, k13fRes] = await Promise.all([
         fetch('/api/state', bgFetchInit),
         fetch('/api/auth/status', bgFetchInit),
         needForensics ? fetch('/api/positions', bgFetchInit) : Promise.resolve(null),
         needForensics ? fetch('/api/signals?limit=100', bgFetchInit) : Promise.resolve(null),
         needForensics ? fetch('/api/attribution', bgFetchInit) : Promise.resolve(null),
         needRadar ? fetch('/api/radar?limit=80&summary=1', bgFetchInit) : Promise.resolve(null),
+        needK13f
+          ? fetch('/api/sidecars/k13f/status', bgFetchInit).catch(() => null)
+          : Promise.resolve(null),
       ]);
 
-      const [nextState, nextAuth, nextPos, nextSig, nextAttr, nextRadar] = await Promise.all([
+      const [nextState, nextAuth, nextPos, nextSig, nextAttr, nextRadar, nextK13f] = await Promise.all([
         stateRes.ok ? parseResponseJsonSafe<ApiStateResponse>(stateRes) : Promise.resolve(null),
         authRes.ok
           ? parseResponseJsonSafe<{
@@ -165,6 +171,9 @@ export default function App() {
           : Promise.resolve(null),
         attrRes?.ok ? parseResponseJsonSafe<ApiAttributionResponse>(attrRes) : Promise.resolve(null),
         radarRes?.ok ? parseResponseJsonSafe<ApiRadarResponse>(radarRes) : Promise.resolve(null),
+        k13fRes?.ok
+          ? parseResponseJsonSafe<K13fSidecarStatusResponse>(k13fRes)
+          : Promise.resolve(null),
       ]);
 
       // Discard stale out-of-order responses if a newer (e.g. post-mutation) refresh was issued
@@ -181,6 +190,7 @@ export default function App() {
       if (nextPos) setPositions(nextPos);
       if (nextAttr) setAttribution(nextAttr);
       if (nextRadar) setRadar(nextRadar);
+      if (nextK13f) setK13fStatus(nextK13f);
       if (nextSig) {
         setSignals(nextSig.signals ?? []);
         setRejectedSignals(nextSig.rejectedSignals ?? []);
@@ -218,7 +228,7 @@ export default function App() {
   }, [refreshAll]);
 
   useEffect(() => {
-    if (activeTab === 'forensics' || activeTab === 'radar') {
+    if (activeTab === 'forensics' || activeTab === 'radar' || activeTab === 'safety') {
       void refreshAll({ force: true, tabOverride: activeTab });
     }
   }, [activeTab, refreshAll]);
@@ -388,8 +398,8 @@ export default function App() {
       <header className="border-b border-slate-800 bg-slate-950/90 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 min-w-9 items-center justify-center rounded-lg bg-emerald-500/15 px-1.5 font-mono text-xs font-bold text-emerald-400 ring-1 ring-emerald-500/30">
-              v7.2
+            <div className="flex h-8 min-w-9 items-center justify-center rounded-lg bg-emerald-500/15 px-2 font-mono text-xs font-bold text-emerald-400 ring-1 ring-emerald-500/30 whitespace-nowrap">
+              v8.0-LEAN
             </div>
             <h1 className="text-base font-bold tracking-tight text-slate-100">Apex</h1>
           </div>
@@ -500,6 +510,7 @@ export default function App() {
         {activeTab === 'cockpit' && (
           <LiveCockpitTab
             state={state}
+            k13fStatus={k13fStatus}
             authenticated={authenticated}
             onToggleKillSwitch={handleToggleKillSwitch}
             onOpenPinModal={() => setPinModalOpen(true)}
@@ -516,6 +527,7 @@ export default function App() {
           {activeTab === 'forensics' && (
             <ScannerForensicsTab
               breadth={state?.breadth ?? null}
+              e1PitTop15Symbols={state?.e1PitTop15Symbols}
               signals={signals}
               rejectedSignals={rejectedSignals}
               positions={positions}
@@ -542,6 +554,7 @@ export default function App() {
           {activeTab === 'safety' && (
             <SafetySettingsTab
               state={state}
+              k13fStatus={k13fStatus}
               authenticated={authenticated}
               authConfigured={authConfigured}
               totpEnabled={totpEnabled}
@@ -633,7 +646,7 @@ export default function App() {
       </dialog>
       <footer className="border-t border-slate-800/80 bg-slate-950/70">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs text-slate-400">
-          <span className="font-mono text-[11px] text-slate-500">Apex v7.2 Pure Quant</span>
+          <span className="font-mono text-[11px] text-slate-500">Apex v8.0-LEAN</span>
           <label
             className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-slate-200 hover:border-slate-500"
             title="UI-Theme auswählen"

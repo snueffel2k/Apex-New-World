@@ -48,6 +48,10 @@ import {
   BearPennantRadarService,
   computeRadarJournalStats,
 } from '../radar/bearPennantRadar.ts';
+import {
+  readK13fSidecarStatus,
+  readK13fTaxLedgerCsv,
+} from '../sidecars/k13fReadOnlyReader.ts';
 
 export interface ApiRoutesDeps {
   store: SqliteStoreV7;
@@ -62,6 +66,9 @@ export interface ApiRoutesDeps {
   getTotpSecret?: () => string | undefined;
   rateLimiter?: DualPinRateLimiter;
   requireAuthForReads?: boolean;
+  k13fSqliteDbPath?: string;
+  k13fStatusJsonPath?: string;
+  k13fMinFreeUsdtPct?: number;
 }
 
 const OWNER_SESSION_REVOKED_KV_KEY = 'owner_session_revoked_before_ms';
@@ -130,6 +137,7 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       ok: healthy,
       service: 'apex-v7-pure-quant',
       version: '7.2.0',
+      appVersion: 'v8.0-LEAN',
       executionMode: config.executionMode,
       bybitEnvironment: config.bybitEnvironment,
       dbOk,
@@ -695,13 +703,29 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       equitySource: config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY',
     };
 
+    let e1PitTop15Symbols: string[] | undefined;
+    const rawPitSnap = deps.store.getKv<{ ranks?: Record<string, number> }>(
+      `e1_pit_rank_snapshot_v1:${config.bybitEnvironment}`
+    );
+    if (rawPitSnap?.ranks && typeof rawPitSnap.ranks === 'object') {
+      const top15 = Object.entries(rawPitSnap.ranks)
+        .filter(([, rank]) => typeof rank === 'number' && Number.isFinite(rank) && rank >= 1 && rank <= 15)
+        .sort((a, b) => a[1] - b[1])
+        .map(([sym]) => normalizeBybitSymbol(sym));
+      if (top15.length > 0) {
+        e1PitTop15Symbols = top15;
+      }
+    }
+
     const payload: ApiStateResponse = {
       ok: true,
+      appVersion: 'v8.0-LEAN',
       timestampMs: nowMs,
       config,
       safety,
       diagnostics: deps.watchdog?.getRuntimeDiagnostics(),
       breadth: deps.store.getLatestBreadthSnapshot(),
+      ...(e1PitTop15Symbols ? { e1PitTop15Symbols } : {}),
       macroStandDown: evaluateMacroStandDown(nowMs),
       openPositions: enrichedOpenPositions,
       pendingOrders,
@@ -1328,6 +1352,69 @@ export function createApiRouter(deps: ApiRoutesDeps): Router {
       const status = msg.includes('nicht gefunden') ? 404 : 502;
       res.status(status).json({ ok: false, error: msg });
     }
+  });
+
+  // --- Read-Only K13-F Spot Sidecar Dashboard Endpoints (0% Order Execution) ---
+  router.get('/sidecars/k13f/status', maybeRequireReadAuth, (_req: Request, res: Response) => {
+    try {
+      const statusPayload = readK13fSidecarStatus({
+        sqliteDbPath: deps.k13fSqliteDbPath,
+        statusJsonPath: deps.k13fStatusJsonPath,
+        minFreeUsdtPct: deps.k13fMinFreeUsdtPct,
+      });
+      res.status(200).json(statusPayload);
+    } catch {
+      res.status(200).json({
+        ok: true,
+        available: false,
+        reason: 'SIDECAR_NOT_INITIALIZED',
+      });
+    }
+  });
+
+  router.get('/sidecars/k13f/tax-csv', requireOwnerPin, (req: Request, res: Response) => {
+    const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+    if (fetchSite === 'cross-site') {
+      res.status(403).json({ ok: false, error: 'Cross-site CSV export blocked' });
+      return;
+    }
+
+    const rawMode = typeof req.query.mode === 'string' ? req.query.mode.trim().toUpperCase() : '';
+    let modeFilter: 'SHADOW' | 'DEMO_LIVE' | 'LIVE' | 'ALL' = 'ALL';
+    if (rawMode !== '') {
+      if (rawMode === 'SHADOW' || rawMode === 'DEMO_LIVE' || rawMode === 'LIVE' || rawMode === 'ALL') {
+        modeFilter = rawMode;
+      } else {
+        res.status(400).json({ ok: false, error: 'Ungültiger mode-Filter (erlaubt: SHADOW, DEMO_LIVE, LIVE, ALL)' });
+        return;
+      }
+    }
+
+    const rawYear = typeof req.query.year === 'string' ? req.query.year.trim() : '';
+    if (rawYear !== '' && !/^\d{4}$/.test(rawYear)) {
+      res.status(400).json({ ok: false, error: 'Ungültiges year-Format (erwartet YYYY)' });
+      return;
+    }
+    const yearFilter = rawYear !== '' ? Number(rawYear) : undefined;
+
+    const { csv } = readK13fTaxLedgerCsv({
+      sqliteDbPath: deps.k13fSqliteDbPath,
+      mode: modeFilter,
+      year: yearFilter,
+    });
+
+    const scopeParts = [
+      modeFilter.toLowerCase(),
+      ...(yearFilter !== undefined ? [String(yearFilter)] : []),
+    ];
+    const scopeLabel = scopeParts.join('-').replace(/[^a-z0-9_-]/g, '');
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="apex-k13f-tax-ledger-${scopeLabel || 'all'}.csv"`
+    );
+    res.status(200).send(csv);
   });
 
   return router;

@@ -331,11 +331,13 @@ export interface RuntimeConfig {
 
 export interface ApiStateResponse {
   ok: boolean;
+  appVersion?: string;
   timestampMs: number;
   config: RuntimeConfig;
   safety: SafetyStatus;
   diagnostics?: RuntimeDiagnostics;
   breadth: BreadthSnapshot | null;
+  e1PitTop15Symbols?: string[];
   macroStandDown: MacroStandDownStatus;
   openPositions: PositionRecord[];
   pendingOrders: OrderRecord[];
@@ -707,4 +709,76 @@ export interface ApiRadarResponse {
   journalStats: RadarJournalStats;
 }
 
+// --- Read-Only K13-F Spot Sidecar Dashboard Integration ---
 
+export type K13fSidecarMode = 'SHADOW' | 'DEMO_LIVE' | 'LIVE';
+
+export interface K13fRebalanceSummaryItem {
+  rebalanceDate: string;
+  mode: K13fSidecarMode;
+  executedAtUtc: string;
+  targetAsset: 'BTC' | 'GOLD' | 'CASH';
+  targetWeightPct: number;
+  btcMomPct: number | null;
+  goldMomPct: number | null;
+  rv12wAnnPct: number | null;
+  utaEquityUsd: number;
+  freeUsdtUsd: number;
+  drawdownPct: number;
+  status: string;
+  blockReason: string | null;
+  reconcileStatus: string | null;
+  reconcileMaxDriftUsd: number | null;
+}
+
+export interface K13fSidecarStatusResponse {
+  ok: boolean;
+  available: boolean;
+  reason?: string;
+  stale?: boolean;
+  mode?: K13fSidecarMode;
+  symbols?: string[];
+  updatedAtUtc?: string | null;
+  currentState?: {
+    targetAsset: 'BTC' | 'GOLD' | 'CASH';
+    targetWeightPct: number;
+    targetNotionalUsd: number | null;
+    actualWeightPct: number | null;
+    reconcilerDriftUsd: number | null;
+  };
+  signal?: {
+    btcMomPct: number | null;
+    goldMomPct: number | null;
+    btcRet28dPct: number | null;
+    btcRet56dPct: number | null;
+    btcRet84dPct: number | null;
+    goldRet28dPct: number | null;
+    goldRet56dPct: number | null;
+    goldRet84dPct: number | null;
+    rv12wAnnPct: number | null;
+    btcRv12wAnnPct: number | null;
+    goldRv12wAnnPct: number | null;
+    volCapScale: number | null;
+  };
+  guards?: {
+    utaEquityUsd: number;
+    freeUsdtUsd: number;
+    freeUsdtPct: number | null;
+    minFreeUsdtPct: number;
+    ddPct: number;
+    killSwitchActive: boolean;
+  };
+  schedule?: {
+    lastRebalanceDate: string | null;
+    lastStatus: string | null;
+    blockReason: string | null;
+    nextRebalanceUtc: string;
+  };
+  taxSummary?: {
+    spotSellEventsYtd: number;
+    totalOrdersYtd: number;
+    taxableDisposalsYtd: number;
+    taxLedgerRowsTotal: number;
+  };
+  recentRebalances?: K13fRebalanceSummaryItem[];
+}

@@ -3,6 +3,7 @@ import {
   Activity,
   AlertOctagon,
   ChevronDown,
+  Coins,
   Layers,
   Maximize2,
   ShieldAlert,
@@ -12,6 +13,8 @@ import {
 import type {
   ApiStateResponse,
   BreadthSnapshot,
+  K13fSidecarMode,
+  K13fSidecarStatusResponse,
   OrderRecord,
   PositionRecord,
   SleeveId,
@@ -26,6 +29,7 @@ const TradeChartModal = lazy(() =>
 
 interface LiveCockpitTabProps {
   state: ApiStateResponse | null;
+  k13fStatus?: K13fSidecarStatusResponse | null;
   authenticated: boolean;
   onToggleKillSwitch: () => Promise<void>;
   onOpenPinModal: () => void;
@@ -37,6 +41,13 @@ function formatUtc(tsMs: number | null): string {
   return new Date(tsMs).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
+function formatIsoShortUtc(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+}
+
 function formatPrice(val: number | null | undefined): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return '—';
   const abs = Math.abs(val);
@@ -45,6 +56,11 @@ function formatPrice(val: number | null | undefined): string {
   if (abs >= 1) return val.toFixed(4);
   if (abs >= 0.01) return val.toFixed(5);
   return val.toFixed(7);
+}
+
+function formatSignedPct(val: number | null | undefined, decimals = 1): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+  return `${val >= 0 ? '+' : ''}${val.toFixed(decimals)}%`;
 }
 
 function formatRemainingTtl(createdAtMs: number, limitTtlMs: number, nowMs: number): string {
@@ -70,6 +86,424 @@ function SleeveBadge({ sleeve }: { sleeve?: SleeveId }) {
   );
 }
 
+function getK13fModeBadge(mode: K13fSidecarMode): { label: string; className: string } {
+  switch (mode) {
+    case 'LIVE':
+      return {
+        label: 'LIVE',
+        className: 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300',
+      };
+    case 'DEMO_LIVE':
+      return {
+        label: 'DEMO_LIVE',
+        className: 'border-amber-500/45 bg-amber-500/15 text-amber-300',
+      };
+    default:
+      return {
+        label: 'SHADOW (VIRTUELL)',
+        className: 'border-sky-500/45 bg-sky-500/15 text-sky-300',
+      };
+  }
+}
+
+function getK13fRebalanceStatusClass(status: string | null | undefined): string {
+  switch (status) {
+    case 'EXECUTED':
+      return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300';
+    case 'NO_OP':
+      return 'border-slate-700 bg-slate-950/70 text-slate-300';
+    case 'CAPPED':
+      return 'border-amber-500/40 bg-amber-500/15 text-amber-300';
+    case 'BLOCKED':
+    case 'FAILED':
+      return 'border-rose-500/40 bg-rose-500/15 text-rose-300';
+    default:
+      return 'border-slate-700 bg-slate-950/70 text-slate-400';
+  }
+}
+
+function K13fSidecarCard({ status }: { status?: K13fSidecarStatusResponse | null }) {
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  if (!status || !status.available) {
+    return (
+      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Coins className="h-4 w-4 text-cyan-400" />
+            <h2 className="text-sm font-semibold text-slate-100">K13-F · Spot Sidecar</h2>
+            <span className="rounded border border-slate-700 bg-slate-950/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-400">
+              READ-ONLY
+            </span>
+          </div>
+          <span className="font-mono text-[11px] text-slate-400">
+            {status?.reason ?? 'SIDECAR_NOT_INITIALIZED'}
+          </span>
+        </div>
+        <p className="mt-1.5 text-xs text-slate-400">
+          Sidecar noch nicht initialisiert — erwartet{' '}
+          <code className="font-mono text-slate-300">data/k13f_sidecar.sqlite</code> oder Status-JSON (kein Einfluss auf den Perp-Kern).
+        </p>
+      </section>
+    );
+  }
+
+  const mode = status.mode ?? 'SHADOW';
+  const modeBadge = getK13fModeBadge(mode);
+  const symbols = status.symbols ?? ['BTCUSDT', 'XAUTUSDT'];
+  const btcSym = symbols[0] ?? 'BTCUSDT';
+  const goldSym = symbols[1] ?? 'XAUTUSDT';
+  const current = status.currentState;
+  const sig = status.signal;
+  const guards = status.guards;
+  const schedule = status.schedule;
+  const tax = status.taxSummary;
+  const recent = status.recentRebalances ?? [];
+
+  const targetAsset = current?.targetAsset ?? 'CASH';
+  const targetLabel =
+    targetAsset === 'BTC' ? btcSym : targetAsset === 'GOLD' ? goldSym : 'CASH (USDT)';
+  const btcMom = sig?.btcMomPct ?? null;
+  const goldMom = sig?.goldMomPct ?? null;
+  const btcLeads =
+    targetAsset === 'BTC' || (btcMom !== null && goldMom !== null && btcMom >= goldMom && btcMom > 0);
+  const goldLeads =
+    targetAsset === 'GOLD' || (btcMom !== null && goldMom !== null && goldMom > btcMom && goldMom > 0);
+
+  const hasProblem = Boolean(
+    guards?.killSwitchActive ||
+      schedule?.lastStatus === 'BLOCKED' ||
+      schedule?.lastStatus === 'FAILED'
+  );
+  const hasWarning = Boolean(
+    status.stale ||
+      schedule?.lastStatus === 'CAPPED' ||
+      (guards?.freeUsdtPct !== null &&
+        guards?.freeUsdtPct !== undefined &&
+        guards.freeUsdtPct < guards.minFreeUsdtPct) ||
+      (current?.reconcilerDriftUsd !== null &&
+        current?.reconcilerDriftUsd !== undefined &&
+        current.reconcilerDriftUsd > 5)
+  );
+  const dotClass = hasProblem
+    ? 'bg-rose-400'
+    : hasWarning
+      ? 'bg-amber-400'
+      : 'bg-emerald-400';
+
+  const freePctLow =
+    guards?.freeUsdtPct !== null &&
+    guards?.freeUsdtPct !== undefined &&
+    guards.freeUsdtPct < guards.minFreeUsdtPct;
+
+  return (
+    <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4 space-y-3">
+      {/* Kopf */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className={`h-2.5 w-2.5 rounded-full ${dotClass}`} aria-hidden="true" />
+          <Coins className="h-4 w-4 text-cyan-400" />
+          <h2 className="text-sm font-semibold text-slate-100">K13-F · Spot Sidecar</h2>
+          <span className={`rounded border px-2 py-0.5 font-mono text-[10px] font-bold ${modeBadge.className}`}>
+            {modeBadge.label}
+          </span>
+          {status.stale && (
+            <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+              STALE (&gt;8d)
+            </span>
+          )}
+          <InfoTip
+            text={
+              mode === 'SHADOW'
+                ? 'Strikt read-only & virtuell: SHADOW-Spot-Bestände werden niemals auf die reale UTA-Equity addiert. 30% Spot-Pot · 4/8/12W Momentum · 20% Vol-Cap · Mi 00:02 UTC.'
+                : 'Read-only Telemetrie des isolierten 1x-Spot-Sidecars (BTCUSDT / XAUTUSDT / USDT). Keine Order-Buttons im Dashboard.'
+            }
+            label="K13-F Info"
+          />
+        </div>
+        <div className="flex items-center gap-1.5 font-mono text-[11px]">
+          <span className={`rounded border px-1.5 py-0.5 ${getK13fRebalanceStatusClass(schedule?.lastStatus)}`}>
+            {schedule?.lastStatus ?? 'WARTET'}
+          </span>
+          <span className="text-slate-400">
+            {symbols.join(' / ')}
+          </span>
+        </div>
+      </div>
+
+      {/* Kernzeile */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+          <div className="text-[10px] text-slate-400">Aktives Asset</div>
+          <div
+            className={`mt-0.5 text-sm font-bold ${
+              targetAsset === 'BTC'
+                ? 'text-emerald-300'
+                : targetAsset === 'GOLD'
+                  ? 'text-amber-300'
+                  : 'text-slate-200'
+            }`}
+          >
+            {targetLabel}
+          </div>
+          {mode === 'SHADOW' && (
+            <div className="text-[10px] text-sky-300">virtuell (getrennt von UTA)</div>
+          )}
+        </div>
+
+        <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
+          <div className="text-[10px] text-slate-400">Zielgewicht</div>
+          <div className="mt-0.5 text-sm font-bold text-slate-100">
+            {(current?.targetWeightPct ?? 0).toFixed(1)}%
+            {current?.targetNotionalUsd !== null && current?.targetNotionalUsd !== undefined && (
+              <span className="ml-1.5 text-xs font-normal text-slate-400">
+                (${current.targetNotionalUsd.toFixed(0)})
+              </span>
+            )}
+          </div>
+          <div className="text-[10px] text-slate-400">
+            Ist:{' '}
+            {current?.actualWeightPct !== null && current?.actualWeightPct !== undefined
+              ? `${current.actualWeightPct.toFixed(1)}%`
+              : '—'}
+          </div>
+        </div>
+
+        <div className="col-span-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono sm:col-span-1">
+          <div className="text-[10px] text-slate-400">Vol-Cap (20% / rv12w)</div>
+          <div className="mt-0.5 text-sm font-bold text-cyan-300">
+            {sig?.volCapScale !== null && sig?.volCapScale !== undefined
+              ? `${sig.volCapScale.toFixed(2)}×`
+              : '—'}
+          </div>
+          <div className="text-[10px] text-slate-400">
+            RV12W:{' '}
+            {sig?.rv12wAnnPct !== null && sig?.rv12wAnnPct !== undefined
+              ? `${sig.rv12wAnnPct.toFixed(1)}%`
+              : '—'}
+          </div>
+        </div>
+      </div>
+
+      {/* Signal-Zeile: BTC 4/8/12W vs XAUT 4/8/12W */}
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div
+          className={`rounded-lg border px-3 py-2 font-mono text-xs ${
+            btcLeads
+              ? 'border-emerald-500/40 bg-emerald-500/10'
+              : 'border-slate-800 bg-slate-950/50'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-slate-200">
+              {btcSym.replace('USDT', '')} 4/8/12W
+              {btcLeads && (
+                <span className="ml-1.5 rounded bg-emerald-500/20 px-1 py-0.5 text-[9px] font-bold text-emerald-300">
+                  FÜHRT
+                </span>
+              )}
+            </span>
+            <span
+              className={`font-bold ${
+                btcMom === null ? 'text-slate-400' : btcMom > 0 ? 'text-emerald-300' : 'text-rose-300'
+              }`}
+            >
+              {formatSignedPct(btcMom, 2)}
+            </span>
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-3 text-[10px] text-slate-400">
+            <span>4W {formatSignedPct(sig?.btcRet28dPct)}</span>
+            <span>8W {formatSignedPct(sig?.btcRet56dPct)}</span>
+            <span>12W {formatSignedPct(sig?.btcRet84dPct)}</span>
+          </div>
+        </div>
+
+        <div
+          className={`rounded-lg border px-3 py-2 font-mono text-xs ${
+            goldLeads
+              ? 'border-amber-500/40 bg-amber-500/10'
+              : 'border-slate-800 bg-slate-950/50'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-slate-200">
+              {goldSym.replace('USDT', '')} 4/8/12W
+              {goldLeads && (
+                <span className="ml-1.5 rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-bold text-amber-300">
+                  FÜHRT
+                </span>
+              )}
+            </span>
+            <span
+              className={`font-bold ${
+                goldMom === null ? 'text-slate-400' : goldMom > 0 ? 'text-emerald-300' : 'text-rose-300'
+              }`}
+            >
+              {formatSignedPct(goldMom, 2)}
+            </span>
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-3 text-[10px] text-slate-400">
+            <span>4W {formatSignedPct(sig?.goldRet28dPct)}</span>
+            <span>8W {formatSignedPct(sig?.goldRet56dPct)}</span>
+            <span>12W {formatSignedPct(sig?.goldRet84dPct)}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Guard-Leiste */}
+      <div className="grid grid-cols-2 gap-2 font-mono text-[11px] sm:grid-cols-4">
+        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-400">
+            Free USDT (Res. {guards?.minFreeUsdtPct ?? 35}%)
+          </div>
+          <div className={`mt-0.5 font-semibold ${freePctLow ? 'text-amber-300' : 'text-emerald-300'}`}>
+            {guards?.freeUsdtPct !== null && guards?.freeUsdtPct !== undefined
+              ? `${guards.freeUsdtPct.toFixed(1)}%`
+              : '—'}
+          </div>
+        </div>
+
+        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-400">Reconciler-Drift</div>
+          <div
+            className={`mt-0.5 font-semibold ${
+              current?.reconcilerDriftUsd !== null &&
+              current?.reconcilerDriftUsd !== undefined &&
+              current.reconcilerDriftUsd > 5
+                ? 'text-rose-300'
+                : 'text-slate-200'
+            }`}
+          >
+            {current?.reconcilerDriftUsd !== null && current?.reconcilerDriftUsd !== undefined
+              ? `$${current.reconcilerDriftUsd.toFixed(2)}`
+              : '—'}
+          </div>
+        </div>
+
+        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-400">Nächster Run</div>
+          <div className="mt-0.5 truncate font-semibold text-slate-200" title={schedule?.nextRebalanceUtc}>
+            {schedule?.nextRebalanceUtc ? formatIsoShortUtc(schedule.nextRebalanceUtc) : 'Mi 00:02 UTC'}
+          </div>
+        </div>
+
+        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-400">§ 23 Events (YTD)</div>
+          <div className="mt-0.5 font-semibold text-slate-200">
+            {tax?.spotSellEventsYtd ?? 0}
+            <span className="ml-1 text-[10px] font-normal text-slate-400">
+              ({tax?.totalOrdersYtd ?? 0} Ord.)
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {schedule?.blockReason && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 font-mono text-[11px] text-amber-200">
+          Hinweis / Guard: {schedule.blockReason}
+        </div>
+      )}
+
+      {/* Aufklappbare Historie (letzte 8 Mittwochs-Rebalances) */}
+      {recent.length > 0 && (
+        <div className="border-t border-slate-800/80 pt-2">
+          <button
+            type="button"
+            onClick={() => setHistoryOpen((v) => !v)}
+            aria-expanded={historyOpen}
+            className="flex w-full cursor-pointer items-center justify-between py-1 text-xs font-medium text-slate-300 hover:text-slate-100"
+          >
+            <span>Letzte {recent.length} Mittwochs-Rebalances</span>
+            <ChevronDown
+              className={`h-4 w-4 text-slate-400 transition-transform duration-200 ${
+                historyOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {historyOpen && (
+            <div className="mt-2">
+              {/* Mobile Cards */}
+              <div className="space-y-1.5 sm:hidden">
+                {recent.map((row) => (
+                  <div
+                    key={row.rebalanceDate}
+                    className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 font-mono text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-200">{row.rebalanceDate}</span>
+                      <span className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${getK13fRebalanceStatusClass(row.status)}`}>
+                        {row.status}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between text-slate-300">
+                      <span>
+                        Ziel: <strong>{row.targetAsset}</strong> ({row.targetWeightPct.toFixed(1)}%)
+                      </span>
+                      <span className="text-slate-400">
+                        Drift {row.reconcileMaxDriftUsd !== null ? `$${row.reconcileMaxDriftUsd.toFixed(2)}` : '—'}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap gap-x-3 text-[10px] text-slate-400">
+                      <span>BTC {formatSignedPct(row.btcMomPct)}</span>
+                      <span>GOLD {formatSignedPct(row.goldMomPct)}</span>
+                      <span>DD {row.drawdownPct.toFixed(1)}%</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop Table */}
+              <div className="hidden overflow-x-auto sm:block">
+                <table className="w-full min-w-[600px] text-left font-mono text-[11px]">
+                  <thead className="border-b border-slate-800 text-[10px] text-slate-400">
+                    <tr>
+                      <th className="py-1.5 pr-3 whitespace-nowrap">Datum</th>
+                      <th className="py-1.5 pr-3 whitespace-nowrap">Ziel</th>
+                      <th className="py-1.5 pr-3 text-right whitespace-nowrap">Gewicht</th>
+                      <th className="py-1.5 pr-3 text-right whitespace-nowrap">BTC Mom</th>
+                      <th className="py-1.5 pr-3 text-right whitespace-nowrap">GOLD Mom</th>
+                      <th className="py-1.5 pr-3 text-right whitespace-nowrap">RV12W</th>
+                      <th className="py-1.5 pr-3 text-right whitespace-nowrap">Drift</th>
+                      <th className="py-1.5 text-right whitespace-nowrap">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {recent.map((row) => (
+                      <tr key={row.rebalanceDate} className="text-slate-200">
+                        <td className="py-1.5 pr-3 whitespace-nowrap">{row.rebalanceDate}</td>
+                        <td className="py-1.5 pr-3 font-bold whitespace-nowrap">{row.targetAsset}</td>
+                        <td className="py-1.5 pr-3 text-right whitespace-nowrap">{row.targetWeightPct.toFixed(1)}%</td>
+                        <td className="py-1.5 pr-3 text-right whitespace-nowrap text-slate-300">
+                          {formatSignedPct(row.btcMomPct)}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right whitespace-nowrap text-slate-300">
+                          {formatSignedPct(row.goldMomPct)}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right whitespace-nowrap text-slate-400">
+                          {row.rv12wAnnPct !== null ? `${row.rv12wAnnPct.toFixed(1)}%` : '—'}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right whitespace-nowrap text-slate-300">
+                          {row.reconcileMaxDriftUsd !== null ? `$${row.reconcileMaxDriftUsd.toFixed(2)}` : '—'}
+                        </td>
+                        <td className="py-1.5 text-right whitespace-nowrap">
+                          <span className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${getK13fRebalanceStatusClass(row.status)}`}>
+                            {row.status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function SleeveTelemetryCard({
   title,
   subtitle,
@@ -83,12 +517,11 @@ function SleeveTelemetryCard({
   accent: 'emerald' | 'violet';
   disabledBadge?: boolean;
 }) {
-  const borderClass =
-    disabledBadge
-      ? 'border-slate-800 bg-slate-900/40 opacity-80'
-      : accent === 'violet'
-        ? 'border-violet-500/30 bg-slate-900/80'
-        : 'border-emerald-500/30 bg-slate-900/80';
+  const borderClass = disabledBadge
+    ? 'border-slate-800 bg-slate-900/40 opacity-80'
+    : accent === 'violet'
+      ? 'border-violet-500/30 bg-slate-900/80'
+      : 'border-emerald-500/30 bg-slate-900/80';
   const titleAccent = accent === 'violet' ? 'text-violet-300' : 'text-emerald-300';
   const pnlColor = stats.realisedPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400';
   const trueRColor = stats.totalTrueR >= 0 ? 'text-emerald-400' : 'text-rose-400';
@@ -108,13 +541,13 @@ function SleeveTelemetryCard({
           )}
           <span className="rounded border border-slate-700 bg-slate-950/70 px-2 py-0.5 font-mono text-[11px] text-slate-200">
             Slots {stats.openCount}/{stats.pendingCount}
-            <span className="ml-1 text-[10px] text-slate-500">(Offen/Pend)</span>
+            <span className="ml-1 text-[10px] text-slate-400">(Offen/Pend)</span>
           </span>
         </div>
       </div>
       <div className="mt-3 grid grid-cols-2 gap-2 font-mono text-xs sm:grid-cols-5">
         <div className="rounded bg-slate-950/60 px-2 py-1.5">
-          <div className="text-[10px] text-slate-500">Closed</div>
+          <div className="text-[10px] text-slate-400">Closed</div>
           <div className="mt-0.5 font-semibold text-slate-200">
             {stats.closedCount}
             {stats.closedCount > 0 && (
@@ -123,19 +556,19 @@ function SleeveTelemetryCard({
           </div>
         </div>
         <div className="rounded bg-slate-950/60 px-2 py-1.5">
-          <div className="text-[10px] text-slate-500">Winrate</div>
+          <div className="text-[10px] text-slate-400">Winrate</div>
           <div className="mt-0.5 font-semibold text-slate-200">
             {stats.winRatePct !== null ? `${stats.winRatePct.toFixed(1)}%` : '—'}
           </div>
         </div>
         <div className="rounded bg-slate-950/60 px-2 py-1.5">
-          <div className="text-[10px] text-slate-500">Total True-R</div>
+          <div className="text-[10px] text-slate-400">Total True-R</div>
           <div className={`mt-0.5 font-semibold ${trueRColor}`}>
             {stats.totalTrueR >= 0 ? `+${stats.totalTrueR.toFixed(2)}R` : `${stats.totalTrueR.toFixed(2)}R`}
           </div>
         </div>
         <div className="rounded bg-slate-950/60 px-2 py-1.5">
-          <div className="text-[10px] text-slate-500">Realised PnL</div>
+          <div className="text-[10px] text-slate-400">Realised PnL</div>
           <div className={`mt-0.5 font-semibold ${pnlColor}`}>
             {stats.realisedPnlUsd >= 0
               ? `+$${stats.realisedPnlUsd.toFixed(2)}`
@@ -143,10 +576,10 @@ function SleeveTelemetryCard({
           </div>
         </div>
         <div className="col-span-2 rounded bg-slate-950/60 px-2 py-1.5 sm:col-span-1">
-          <div className="text-[10px] text-slate-500">Fill-Rate</div>
+          <div className="text-[10px] text-slate-400">Fill-Rate</div>
           <div className="mt-0.5 font-semibold text-slate-200">
             {stats.fillRatePct !== null ? `${stats.fillRatePct.toFixed(0)}%` : '—'}
-            <span className="ml-1 text-[10px] font-normal text-slate-500">
+            <span className="ml-1 text-[10px] font-normal text-slate-400">
               ({stats.filledOrdersCount}/{stats.expiredOrdersCount})
             </span>
           </div>
@@ -163,7 +596,6 @@ function BreadthBar({
   threshold,
   bullCount,
   totalCount,
-  active,
   passesLong,
   passesShort,
 }: {
@@ -173,7 +605,6 @@ function BreadthBar({
   threshold: number;
   bullCount: number;
   totalCount: number;
-  active: boolean;
   passesLong: boolean;
   passesShort: boolean;
 }) {
@@ -181,22 +612,17 @@ function BreadthBar({
   const shortPct = Math.max(0, Math.min(100, shortShare * 100));
   const anyPass = passesLong || passesShort;
   return (
-    <div
-      className={`rounded-lg border p-3 ${
-        active ? 'border-emerald-500/40 bg-slate-900/90' : 'border-slate-800 bg-slate-900/40'
-      }`}
-    >
+    <div className="rounded-lg border border-emerald-500/35 bg-slate-900/90 p-3">
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="font-medium text-slate-200">
           {label}{' '}
-          {active && (
-            <span className="ml-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-              AKTIV
-            </span>
-          )}
+          <span className="ml-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+            AKTIV
+          </span>
         </span>
         <span className={`font-mono font-semibold ${anyPass ? 'text-emerald-400' : 'text-amber-400'}`}>
-          L {longPct.toFixed(1)}% ({bullCount}/{totalCount}) · S {shortPct.toFixed(1)}% ({Math.max(0, totalCount - bullCount)}/{totalCount}) · ≥ {(threshold * 100).toFixed(0)}%
+          L {longPct.toFixed(1)}% ({bullCount}/{totalCount}) · S {shortPct.toFixed(1)}% (
+          {Math.max(0, totalCount - bullCount)}/{totalCount}) · ≥ {(threshold * 100).toFixed(0)}%
         </span>
       </div>
       <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
@@ -212,10 +638,10 @@ function BreadthBar({
         />
       </div>
       <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
-        <span className={passesLong ? 'text-emerald-400' : 'text-slate-500'}>
+        <span className={passesLong ? 'text-emerald-400' : 'text-slate-400'}>
           LONG {passesLong ? 'FREI' : 'GESPERRT'}
         </span>
-        <span className={passesShort ? 'text-rose-400' : 'text-slate-500'}>
+        <span className={passesShort ? 'text-rose-400' : 'text-slate-400'}>
           SHORT {passesShort ? 'FREI' : 'GESPERRT'}
         </span>
       </div>
@@ -223,36 +649,21 @@ function BreadthBar({
   );
 }
 
-function SlotCard({
-  index,
+function ActiveSlotCard({
   position,
   order,
   defaultLimitTtlMs,
   defaultTrailR,
-  s4bEnabled,
   nowMs,
   onInspect,
 }: {
-  index: number;
   position?: PositionRecord;
   order?: OrderRecord;
   defaultLimitTtlMs: number;
   defaultTrailR: number;
-  s4bEnabled: boolean;
   nowMs: number;
   onInspect: (trade: InspectedTrade) => void;
 }) {
-  if (!position && !order) {
-    return (
-      <div className="flex h-36 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/30 text-xs text-slate-500">
-        <span>Slot #{index + 1} Frei</span>
-        <span className="mt-1 text-[11px] text-slate-600">
-          {s4bEnabled ? 'Wartet auf E1_PURE / S4B_XSEC' : 'Wartet auf E1_PURE + Breadth'}
-        </span>
-      </div>
-    );
-  }
-
   if (position) {
     const isLong = position.side === 'LONG';
     const effectiveTrailR = position.trailR ?? defaultTrailR;
@@ -280,7 +691,7 @@ function SlotCard({
             <span className="font-mono text-[11px] text-slate-400">
               {position.leverage}x {position.marginMode === 'ISOLATED_MARGIN' ? 'ISO' : ''}
             </span>
-            <Maximize2 className="h-3.5 w-3.5 text-slate-500 transition-colors group-hover:text-cyan-400" />
+            <Maximize2 className="h-3.5 w-3.5 text-slate-400 transition-colors group-hover:text-cyan-400" />
           </div>
         </div>
         <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
@@ -353,7 +764,7 @@ function SlotCard({
           <span className="font-mono text-[11px] text-amber-300">
             {formatRemainingTtl(order!.createdAtMs, orderTtlMs, nowMs)}
           </span>
-          <Maximize2 className="h-3.5 w-3.5 text-slate-500 transition-colors group-hover:text-amber-300" />
+          <Maximize2 className="h-3.5 w-3.5 text-slate-400 transition-colors group-hover:text-amber-300" />
         </div>
       </div>
       <div className="mt-2.5 grid grid-cols-2 gap-y-1 font-mono text-xs">
@@ -379,18 +790,19 @@ function SlotCard({
 
 export function LiveCockpitTab({
   state,
+  k13fStatus,
   authenticated,
   onToggleKillSwitch,
   onOpenPinModal,
   busyAction,
 }: LiveCockpitTabProps) {
   const [inspectedTrade, setInspectedTrade] = useState<InspectedTrade | null>(null);
-  const [telemetryExpanded, setTelemetryExpanded] = useState(false);
+  const [overviewExpanded, setOverviewExpanded] = useState(false);
 
   if (!state) {
     return (
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-8 text-center text-sm text-slate-400">
-        Lade Apex v7.2 Echtzeit-Status...
+        Lade Apex v8.0-LEAN Echtzeit-Status...
       </div>
     );
   }
@@ -412,72 +824,49 @@ export function LiveCockpitTab({
   ];
   const effectiveMaxSlots = config.s4bEnabled ? config.maxOpenSlots : config.e1MaxSlots;
   const effectiveMaxSameDir = config.s4bEnabled ? config.maxSameDir : config.e1MaxSameDir;
-  const slotCount = Math.max(effectiveMaxSlots, activeSlots.length);
+  const freeSlotCount = Math.max(0, effectiveMaxSlots - activeSlots.length);
+
+  const eqSource =
+    safety.equitySource ??
+    diagnostics?.equitySource ??
+    (config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY');
+  const isUtaTotal = eqSource === 'UTA_TOTAL_EQUITY';
 
   const sleeveStats = diagnostics?.sleeveStats;
-  const volRatio = diagnostics?.marketVolRatio24v30d ?? breadth?.marketVolRatio24v30d;
-  const invVolMult = diagnostics?.inverseVolMultiplier ?? breadth?.inverseVolMultiplier;
-  const cppiMult = diagnostics?.cppiMultiplier;
-  const effectiveRiskMult =
-    diagnostics?.effectiveRiskMultiplier ??
-    (invVolMult !== undefined || cppiMult !== undefined
-      ? (invVolMult ?? 1) * (cppiMult ?? 1)
-      : undefined);
-  const showDualSleeveTelemetry = Boolean(
-    sleeveStats || volRatio !== undefined || invVolMult !== undefined || effectiveRiskMult !== undefined
-  );
+  const activeUniverse = diagnostics?.activeUniverse;
 
   const renderBreadth = (b: BreadthSnapshot | null) => {
     if (!b) {
       return (
-        <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-4 text-xs text-slate-400">
+        <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-3.5 text-xs text-slate-400">
           Noch kein 20d-EMA480 Marktbreiten-Snapshot vorhanden. Starte einen manuellen Scan im Tab „Signale“.
         </div>
       );
     }
     return (
-      <div className="grid gap-3 md:grid-cols-2">
-        <BreadthBar
-          label="ALL40 Breite (EMA 480)"
-          longShare={b.longAlignedAll40}
-          shortShare={b.shortAlignedAll40}
-          threshold={0.4}
-          bullCount={b.all40BullCount}
-          totalCount={b.all40TotalCount}
-          active={config.breadthMode === 'ALL40_40PCT'}
-          passesLong={b.passesLongAll40}
-          passesShort={b.passesShortAll40}
-        />
-        <BreadthBar
-          label="MAJ10 Breite (EMA 480)"
-          longShare={b.longAlignedMaj10}
-          shortShare={b.shortAlignedMaj10}
-          threshold={0.5}
-          bullCount={b.maj10BullCount}
-          totalCount={b.maj10TotalCount}
-          active={config.breadthMode === 'MAJ10_50PCT'}
-          passesLong={b.passesLongMaj10}
-          passesShort={b.passesShortMaj10}
-        />
-      </div>
+      <BreadthBar
+        label="ALL40 Breite (EMA 480)"
+        longShare={b.longAlignedAll40}
+        shortShare={b.shortAlignedAll40}
+        threshold={0.4}
+        bullCount={b.all40BullCount}
+        totalCount={b.all40TotalCount}
+        passesLong={b.passesLongAll40}
+        passesShort={b.passesShortAll40}
+      />
     );
   };
 
   return (
-    <div className="space-y-5">
-      {/* Top KPI Grid */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="inline-flex flex-wrap items-center gap-1.5">
-              <span>Equity ({config.executionMode})</span>
-              {config.executionMode === 'AUTO_LIVE' && (() => {
-                const eqSource =
-                  safety.equitySource ??
-                  diagnostics?.equitySource ??
-                  (config.useUtaTotalEquity ? 'UTA_TOTAL_EQUITY' : 'USDT_COIN_EQUITY');
-                const isUtaTotal = eqSource === 'UTA_TOTAL_EQUITY';
-                return (
+    <div className="space-y-4">
+      {/* Kompakter KPI-Kopf: Equity + SAFE-04 (2 Spalten), darunter GATE-01 + Not-Aus */}
+      <div className="space-y-2.5">
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 sm:p-4">
+            <div className="flex items-start justify-between gap-1 text-[11px] text-slate-400 sm:text-xs">
+              <span className="inline-flex flex-wrap items-center gap-1.5">
+                <span>Equity ({config.executionMode})</span>
+                {config.executionMode === 'AUTO_LIVE' && (
                   <span
                     className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
                       isUtaTotal
@@ -492,82 +881,100 @@ export function LiveCockpitTab({
                   >
                     {isUtaTotal ? 'UTA Total' : 'USDT Coin'}
                   </span>
-                );
-              })()}
-            </span>
-            <TrendingUp className="h-4 w-4 text-emerald-400" />
+                )}
+              </span>
+              <TrendingUp className="hidden h-4 w-4 shrink-0 text-emerald-400 sm:block" />
+            </div>
+            <div className="mt-1 font-mono text-xl font-bold text-slate-100 sm:text-2xl">
+              $
+              {safety.currentEquityUsd.toLocaleString('en-US', {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
+            </div>
+            <div className="mt-1 font-mono text-[10px] text-slate-400 sm:text-[11px]">
+              Peak: ${safety.peakEquityUsd.toFixed(2)} · Risk: E1 {config.riskPct.toFixed(2)}%
+              {config.s4bEnabled ? ` / S4B ${config.s4bRiskPct.toFixed(2)}%` : ''}
+            </div>
           </div>
-          <div className="mt-1.5 font-mono text-2xl font-bold text-slate-100">
-            ${safety.currentEquityUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-          </div>
-          <div className="mt-1 font-mono text-[11px] text-slate-400">
-            Peak: ${safety.peakEquityUsd.toFixed(2)} · Risk: E1 {config.riskPct.toFixed(2)}%
-            {config.s4bEnabled ? ` / S4B ${config.s4bRiskPct.toFixed(2)}%` : ''}
+
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 sm:p-4">
+            <div className="flex items-start justify-between gap-1 text-[11px] text-slate-400 sm:text-xs">
+              <span>SAFE-04 (24h R / DD)</span>
+              <ShieldAlert
+                className={`hidden h-4 w-4 shrink-0 sm:block ${
+                  safety.safeModeHalted ? 'text-rose-400' : 'text-emerald-400'
+                }`}
+              />
+            </div>
+            <div className="mt-1 font-mono text-xl font-bold text-slate-100 sm:text-2xl">
+              {safety.rolling24hR >= 0
+                ? `+${safety.rolling24hR.toFixed(2)}R`
+                : `${safety.rolling24hR.toFixed(2)}R`}
+            </div>
+            <div className="mt-1 font-mono text-[10px] text-slate-400 sm:text-[11px]">
+              Cap: {safety.rolling24hLossCapR.toFixed(1)}R · DD: {safety.drawdownPct.toFixed(2)}% /{' '}
+              {safety.maxEquityDdPct.toFixed(0)}%
+            </div>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>SAFE-04 (24h R / Max DD)</span>
-            <ShieldAlert className={`h-4 w-4 ${safety.safeModeHalted ? 'text-rose-400' : 'text-emerald-400'}`} />
-          </div>
-          <div className="mt-1.5 font-mono text-2xl font-bold text-slate-100">
-            {safety.rolling24hR >= 0 ? `+${safety.rolling24hR.toFixed(2)}R` : `${safety.rolling24hR.toFixed(2)}R`}
-          </div>
-          <div className="mt-1 font-mono text-[11px] text-slate-400">
-            Cap: {safety.rolling24hLossCapR.toFixed(1)}R · DD: {safety.drawdownPct.toFixed(2)}% / {safety.maxEquityDdPct.toFixed(0)}%
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="inline-flex items-center gap-1">
+        {/* Schlanke Status-/Aktionsleiste direkt darunter */}
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2.5">
+            <div className="flex items-center gap-1.5 text-xs text-slate-400">
+              <Zap
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  macroStandDown.active ? 'text-amber-400' : 'text-emerald-400'
+                }`}
+              />
               <span>GATE-01 US-Makro</span>
               <InfoTip text={macroStandDown.reason} label="GATE-01 Details" />
-            </span>
-            <Zap className={`h-4 w-4 ${macroStandDown.active ? 'text-amber-400' : 'text-emerald-400'}`} />
-          </div>
-          <div
-            className={`mt-1.5 font-mono text-lg font-bold ${
-              macroStandDown.active
-                ? 'text-amber-300'
+            </div>
+            <span
+              className={`font-mono text-xs font-bold ${
+                macroStandDown.active
+                  ? 'text-amber-300'
+                  : macroStandDown.scheduleExpired
+                    ? 'text-rose-300'
+                    : 'text-emerald-300'
+              }`}
+            >
+              {macroStandDown.active
+                ? 'STAND-DOWN'
                 : macroStandDown.scheduleExpired
-                  ? 'text-rose-300'
-                  : 'text-emerald-300'
-            }`}
-          >
-            {macroStandDown.active
-              ? 'STAND-DOWN'
-              : macroStandDown.scheduleExpired
-                ? 'ABGELAUFEN'
-                : 'FREI (CLEAR)'}
+                  ? 'ABGELAUFEN'
+                  : 'FREI (CLEAR)'}
+            </span>
           </div>
-        </div>
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="inline-flex items-center gap-1">
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2">
+            <div className="flex items-center gap-1.5 text-xs text-slate-400">
+              <AlertOctagon
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  safety.safeModeHalted ? 'text-rose-400' : 'text-slate-400'
+                }`}
+              />
               <span>Not-Aus</span>
               <InfoTip text={`Letzter Scan: ${formatUtc(lastScanAtMs)}`} label="Scan-Zeit" />
-            </span>
-            <AlertOctagon className={`h-4 w-4 ${safety.safeModeHalted ? 'text-rose-400' : 'text-slate-500'}`} />
+            </div>
+            <button
+              type="button"
+              disabled={busyAction === 'kill'}
+              onClick={() => (authenticated ? void onToggleKillSwitch() : onOpenPinModal())}
+              className={`rounded-lg px-3 py-1.5 text-[11px] font-semibold transition whitespace-nowrap ${
+                safety.safeModeHalted
+                  ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/50 hover:bg-emerald-500/30'
+                  : 'bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/50 hover:bg-rose-500/30'
+              } disabled:opacity-50`}
+            >
+              {busyAction === 'kill'
+                ? 'Aktualisiere...'
+                : safety.safeModeHalted
+                  ? 'Entsperren (PIN)'
+                  : 'NOT-AUS AKTIVIEREN'}
+            </button>
           </div>
-          <button
-            type="button"
-            disabled={busyAction === 'kill'}
-            onClick={() => (authenticated ? void onToggleKillSwitch() : onOpenPinModal())}
-            className={`mt-2 w-full rounded-lg px-3 py-2 text-xs font-semibold transition ${
-              safety.safeModeHalted
-                ? 'bg-emerald-600/20 text-emerald-300 ring-1 ring-emerald-500/50 hover:bg-emerald-600/30'
-                : 'bg-rose-600/20 text-rose-300 ring-1 ring-rose-500/50 hover:bg-rose-600/30'
-            } disabled:opacity-50`}
-          >
-            {busyAction === 'kill'
-              ? 'Aktualisiere...'
-              : safety.safeModeHalted
-                ? 'Kill-Switch entsperren (PIN)'
-                : 'NOT-AUS AKTIVIEREN'}
-          </button>
         </div>
       </div>
 
@@ -577,165 +984,198 @@ export function LiveCockpitTab({
         </div>
       )}
 
-      {/* 20d Market Breadth */}
+      {/* 20d Market Breadth (nur aktives ALL40-Profil) */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Activity className="h-4 w-4 text-emerald-400" />
-            <h2 className="text-sm font-semibold text-slate-100">20d Market Breadth</h2>
-            <InfoTip text={`20d EMA 480h · Aktives Profil: ${config.breadthMode}`} label="Breadth-Info" />
-          </div>
+        <div className="mb-2.5 flex items-center gap-2">
+          <Activity className="h-4 w-4 text-emerald-400" />
+          <h2 className="text-sm font-semibold text-slate-100">20d Market Breadth</h2>
+          <InfoTip
+            text={`20d EMA 480h · Aktives v8.0-LEAN Profil: ${config.breadthMode}`}
+            label="Breadth-Info"
+          />
         </div>
         {renderBreadth(breadth)}
       </section>
 
-      {/* Portfolio Slots */}
+      {/* Verdichtete Perp-Slots */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <h2 className="text-sm font-semibold text-slate-100">
-              Portfolio-Slots ({activeSlots.length}/{effectiveMaxSlots})
+              Perp-Slots ({activeSlots.length}/{effectiveMaxSlots})
             </h2>
             <InfoTip
-              text={`Max ${effectiveMaxSameDir} je Richtung · Order-Präfix: v7-*`}
+              text={`Max ${effectiveMaxSameDir} je Richtung · E1 3/2 · S4B 2/2 · Order-Präfix: v7-*`}
               label="Slot-Limits"
             />
           </div>
+
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+            <div className="flex items-center gap-1" aria-label={`Slot-Auslastung ${activeSlots.length} von ${effectiveMaxSlots}`}>
+              {Array.from({ length: effectiveMaxSlots }, (_, idx) => {
+                const slot = activeSlots[idx];
+                const isPos = Boolean(slot?.position);
+                const isOrd = Boolean(slot?.order);
+                return (
+                  <span
+                    key={idx}
+                    className={`h-2.5 w-6 rounded-full border transition ${
+                      isPos
+                        ? 'border-emerald-400/70 bg-emerald-500/40'
+                        : isOrd
+                          ? 'border-amber-400/70 bg-amber-500/40'
+                          : 'border-slate-700 bg-slate-950/70'
+                    }`}
+                    title={
+                      slot?.position
+                        ? `Slot ${idx + 1}: ${slot.position.symbol} (${slot.position.side})`
+                        : slot?.order
+                          ? `Slot ${idx + 1}: ${slot.order.symbol} (LIMIT)`
+                          : `Slot ${idx + 1}: frei`
+                    }
+                  />
+                );
+              })}
+            </div>
+            <span>
+              {freeSlotCount > 0
+                ? `${freeSlotCount}/${effectiveMaxSlots} frei · wartet auf E1_PURE / S4B_XSEC`
+                : 'Alle Slots belegt'}
+            </span>
+          </div>
         </div>
-        <div className="grid gap-3 md:grid-cols-3">
-          {Array.from({ length: slotCount }, (_, idx) => (
-            <SlotCard
-              key={idx}
-              index={idx}
-              position={activeSlots[idx]?.position}
-              order={activeSlots[idx]?.order}
-              defaultLimitTtlMs={config.limitTtlMs}
-              defaultTrailR={config.trailR}
-              s4bEnabled={config.s4bEnabled}
-              nowMs={timestampMs}
-              onInspect={setInspectedTrade}
-            />
-          ))}
-        </div>
+
+        {activeSlots.length > 0 && (
+          <div className="mt-3 grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {activeSlots.map((slot, idx) => (
+              <ActiveSlotCard
+                key={slot.position?.id ?? slot.order?.id ?? idx}
+                position={slot.position}
+                order={slot.order}
+                defaultLimitTtlMs={config.limitTtlMs}
+                defaultTrailR={config.trailR}
+                nowMs={timestampMs}
+                onInspect={setInspectedTrade}
+              />
+            ))}
+          </div>
+        )}
       </section>
 
-      {/* Dual-Sleeve Telemetrie & Risk-Scaling (eingeklappt per Default, ganz unten) */}
-      {showDualSleeveTelemetry && (
-        <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-          <button
-            type="button"
-            onClick={() => setTelemetryExpanded((v) => !v)}
-            aria-expanded={telemetryExpanded}
-            className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 text-left"
-          >
-            <div className="flex items-center gap-2">
-              <Layers className="h-4 w-4 text-violet-400" />
-              <h2 className="text-sm font-semibold text-slate-100">
-                Dual-Sleeve Telemetrie & Risk-Scaling
-              </h2>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-              <span
-                className={`rounded border px-2 py-0.5 ${
-                  config.s4bEnabled
-                    ? 'border-violet-500/40 bg-violet-500/15 text-violet-300'
-                    : 'border-slate-700 bg-slate-800 text-slate-400'
-                }`}
-              >
-                S4B_XSEC: {config.s4bEnabled ? 'AKTIV' : 'AUS'}
-              </span>
-              <span
-                className={`rounded border px-2 py-0.5 ${
-                  config.inverseVolEnabled
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                    : 'border-slate-700 bg-slate-800 text-slate-400'
-                }`}
-              >
-                InvVol: {config.inverseVolEnabled ? 'AN' : 'AUS'}
-              </span>
-              <span
-                className={`rounded border px-2 py-0.5 ${
-                  config.cppiMode === 'STD'
-                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                    : 'border-slate-700 bg-slate-800 text-slate-400'
-                }`}
-              >
-                CPPI: {config.cppiMode}
-              </span>
-              <ChevronDown
-                className={`ml-1 h-4 w-4 text-slate-400 transition-transform duration-200 ${
-                  telemetryExpanded ? 'rotate-180' : ''
-                }`}
-              />
-            </div>
-          </button>
+      {/* Neue Sleeve-3-Karte: K13-F Spot Sidecar (Read-Only) */}
+      <K13fSidecarCard status={k13fStatus} />
 
-          {telemetryExpanded && (
-            <div className="mt-3">
-              <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
-                  <div className="text-[10px] text-slate-400">24h/30d VolRatio</div>
-                  <div className="mt-0.5 text-sm font-bold text-slate-100">
-                    {volRatio !== undefined ? `${volRatio.toFixed(2)}×` : '—'}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
-                  <div className="text-[10px] text-slate-400">InvVol ×</div>
-                  <div className="mt-0.5 text-sm font-bold text-sky-300">
-                    {invVolMult !== undefined
-                      ? `${invVolMult.toFixed(2)}×`
-                      : config.inverseVolEnabled
-                        ? '1.00×'
-                        : '1.00× (Aus)'}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
-                  <div className="text-[10px] text-slate-400">CPPI ×</div>
-                  <div className="mt-0.5 text-sm font-bold text-amber-300">
-                    {cppiMult !== undefined
-                      ? `${cppiMult.toFixed(2)}×`
-                      : config.cppiMode === 'OFF'
-                        ? '1.00× (OFF)'
-                        : '1.00×'}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 font-mono">
-                  <div className="text-[10px] text-slate-400">Effektiver Risiko-Multiplikator</div>
-                  <div
-                    className={`mt-0.5 text-sm font-bold ${
-                      effectiveRiskMult === undefined
-                        ? 'text-slate-300'
-                        : effectiveRiskMult < 0.85
-                          ? 'text-amber-300'
-                          : 'text-emerald-300'
-                    }`}
-                  >
-                    {effectiveRiskMult !== undefined ? `${effectiveRiskMult.toFixed(2)}×` : '—'}
-                  </div>
+      {/* Schlanke 3-Sleeve-Systemübersicht (eingeklappt per Default) */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+        <button
+          type="button"
+          onClick={() => setOverviewExpanded((v) => !v)}
+          aria-expanded={overviewExpanded}
+          className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 text-left"
+        >
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-violet-400" />
+            <h2 className="text-sm font-semibold text-slate-100">
+              3-Sleeve-Systemübersicht
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+            <span className="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
+              E1_PURE
+            </span>
+            <span
+              className={`rounded border px-2 py-0.5 ${
+                config.s4bEnabled
+                  ? 'border-violet-500/40 bg-violet-500/15 text-violet-300'
+                  : 'border-slate-700 bg-slate-950/60 text-slate-400'
+              }`}
+            >
+              S4B_XSEC
+            </span>
+            <span
+              className={`rounded border px-2 py-0.5 ${
+                k13fStatus?.available
+                  ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300'
+                  : 'border-slate-700 bg-slate-950/60 text-slate-400'
+              }`}
+            >
+              K13-F{k13fStatus?.available ? ` (${k13fStatus.mode ?? 'SHADOW'})` : ''}
+            </span>
+            <span
+              className={`rounded border px-2 py-0.5 ${
+                isUtaTotal
+                  ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300'
+                  : 'border-slate-700 bg-slate-950/70 text-slate-200'
+              }`}
+            >
+              {eqSource}
+            </span>
+            <ChevronDown
+              className={`ml-0.5 h-4 w-4 text-slate-400 transition-transform duration-200 ${
+                overviewExpanded ? 'rotate-180' : ''
+              }`}
+            />
+          </div>
+        </button>
+
+        {overviewExpanded && (
+          <div className="mt-3 space-y-3">
+            <div className="grid gap-2 font-mono text-[11px] sm:grid-cols-3">
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
+                <div className="text-[10px] text-slate-400">Aktive Equity-Quelle</div>
+                <div className={`mt-0.5 font-semibold ${isUtaTotal ? 'text-cyan-300' : 'text-slate-200'}`}>
+                  {eqSource}
                 </div>
               </div>
-
-              {sleeveStats && (
-                <div className="grid gap-3 md:grid-cols-2">
-                  <SleeveTelemetryCard
-                    title="Sleeve 1: E1_PURE (1h H-Div)"
-                    subtitle={`Risk ${config.riskPct.toFixed(2)}% · Trail ${config.trailR.toFixed(1)}R · Max ${config.e1MaxSlots} Slots`}
-                    stats={sleeveStats.E1_PURE}
-                    accent="emerald"
-                  />
-                  <SleeveTelemetryCard
-                    title="Sleeve 2: S4B_XSEC (00:00 UTC)"
-                    subtitle={`Risk ${config.s4bRiskPct.toFixed(2)}% · Trail ${config.s4bTrailR.toFixed(1)}R · Max ${config.s4bMaxSlots} Slots`}
-                    stats={sleeveStats.S4B_XSEC}
-                    accent="violet"
-                    disabledBadge={!config.s4bEnabled}
-                  />
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
+                <div className="text-[10px] text-slate-400">Universum</div>
+                <div className="mt-0.5 font-semibold text-slate-200">
+                  {activeUniverse
+                    ? `${activeUniverse.mode} (${activeUniverse.count}${activeUniverse.monthKey ? ` · ${activeUniverse.monthKey}` : ''})`
+                    : 'PIT-40'}
                 </div>
-              )}
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
+                <div className="text-[10px] text-slate-400">Version</div>
+                <div className="mt-0.5 font-semibold text-emerald-300">
+                  {state.appVersion ?? 'v8.0-LEAN'}
+                </div>
+              </div>
             </div>
-          )}
-        </section>
-      )}
+
+            {sleeveStats && (
+              <div className="grid gap-3 md:grid-cols-2">
+                <SleeveTelemetryCard
+                  title="Sleeve 1: E1_PURE (1h H-Div)"
+                  subtitle={`Risk ${config.riskPct.toFixed(2)}% · Trail ${config.trailR.toFixed(1)}R · Top-${config.e1MaxPitRank || 40} PIT`}
+                  stats={sleeveStats.E1_PURE}
+                  accent="emerald"
+                />
+                <SleeveTelemetryCard
+                  title="Sleeve 2: S4B_XSEC (00:00 UTC)"
+                  subtitle={`Risk ${config.s4bRiskPct.toFixed(2)}% · Trail ${config.s4bTrailR.toFixed(1)}R · SHORT-only`}
+                  stats={sleeveStats.S4B_XSEC}
+                  accent="violet"
+                  disabledBadge={!config.s4bEnabled}
+                />
+              </div>
+            )}
+
+            <div className="rounded-lg border border-cyan-500/25 bg-slate-900/70 p-3 font-mono text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-sans text-xs font-semibold text-cyan-300">
+                  Sleeve 3: K13-F Spot Sidecar (Read-Only · 30% Pot)
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  {k13fStatus?.available
+                    ? `${k13fStatus.mode ?? 'SHADOW'} · ${k13fStatus.currentState?.targetAsset ?? 'CASH'} ${(k13fStatus.currentState?.targetWeightPct ?? 0).toFixed(1)}% · §23 YTD: ${k13fStatus.taxSummary?.spotSellEventsYtd ?? 0}`
+                    : 'Nicht initialisiert'}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
 
       {inspectedTrade && (
         <Suspense fallback={null}>

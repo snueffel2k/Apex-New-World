@@ -175,6 +175,14 @@ export async function createApexV7Server(
       getVaultSecret: options.getVaultSecret ?? (() => env.APEX_VAULT_SECRET),
       getTotpSecret: options.getTotpSecret ?? (() => env.OWNER_TOTP_SECRET),
       requireAuthForReads: String(env.REQUIRE_AUTH_FOR_READS ?? '').trim().toLowerCase() === 'true',
+      k13fSqliteDbPath: (env.K13F_SQLITE_DB_PATH ?? 'data/k13f_sidecar.sqlite').trim() || 'data/k13f_sidecar.sqlite',
+      k13fStatusJsonPath: (env.K13F_STATUS_JSON_PATH ?? 'data/k13f_status.json').trim() || 'data/k13f_status.json',
+      k13fMinFreeUsdtPct: (() => {
+        const raw = env.K13F_MIN_FREE_USDT_PCT?.trim();
+        if (!raw) return 35;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) && parsed >= 0 && parsed <= 95 ? parsed : 35;
+      })(),
     })
   );
 
