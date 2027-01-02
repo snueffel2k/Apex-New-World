@@ -30,6 +30,7 @@ COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/server.ts ./
 COPY --from=builder --chown=node:node /app/src/server ./src/server
 COPY --from=builder --chown=node:node /app/src/shared ./src/shared
+COPY --from=builder --chown=node:node /app/src/sidecars ./src/sidecars
 COPY --from=builder --chown=node:node /app/scripts ./scripts
 
 USER node
